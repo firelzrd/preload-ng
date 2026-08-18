@@ -2,7 +2,7 @@
 
 use crate::domain::{MapSegment, MemStat};
 use crate::error::Error;
-use crate::observation::fanotify_watcher::FanotifyWatcher;
+use crate::observation::fanotify::FanotifyWatcher;
 use crate::observation::{Observation, ObservationEvent, ScanWarning, Scanner};
 use procfs::process::MMapPath;
 use procfs::{Current, Meminfo, page_size, vmstat};
