@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod marks;
 mod mountinfo;
 mod reader;
 
