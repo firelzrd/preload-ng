@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod mountinfo;
 mod reader;
 
 use crate::domain::MapSegment;
