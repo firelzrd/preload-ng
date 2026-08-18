@@ -4,6 +4,10 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use procfs::process::MountInfo;
+use rustc_hash::FxHashSet;
+use tracing::{debug, warn};
+
 /// mountinfo の `major:minor` フィールドを解いたもの。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DevId {
@@ -65,26 +69,38 @@ fn octal_escape(bytes: &[u8]) -> Option<u8> {
     u8::try_from(value).ok()
 }
 
-use procfs::process::MountInfo;
-use rustc_hash::FxHashSet;
-use tracing::warn;
-
 /// `/proc/filesystems` を読めなかったときに使う最小の nodev 集合。
 ///
 /// 空集合にすると疑似ファイルシステムまでマークしてしまい、イベントが溢れる。
 const FALLBACK_NODEV: &[&str] = &[
     "autofs",
+    "bdev",
+    "binfmt_misc",
     "bpf",
     "cgroup",
     "cgroup2",
+    "cifs",
+    "configfs",
     "debugfs",
     "devpts",
     "devtmpfs",
+    "ecryptfs",
+    "efivarfs",
     "fuse",
+    "fusectl",
+    "hugetlbfs",
     "mqueue",
+    "nfs",
+    "nfs4",
     "overlay",
+    "pipefs",
     "proc",
+    "pstore",
+    "ramfs",
+    "resctrl",
     "securityfs",
+    "smb3",
+    "sockfs",
     "sysfs",
     "tmpfs",
     "tracefs",
@@ -98,7 +114,7 @@ const FALLBACK_NODEV: &[&str] = &[
 const ALWAYS_MARK_FS: &[&str] = &["zfs"];
 
 /// `/proc/filesystems` が nodev と分類したファイルシステム名の集合。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct NodevSet(FxHashSet<String>);
 
 impl NodevSet {
@@ -114,6 +130,14 @@ impl NodevSet {
         Self(set)
     }
 
+    /// `/proc/filesystems` が読めなかったときに使う最小の nodev 集合を作る。
+    ///
+    /// `FALLBACK_NODEV` をそのまま集合化するだけの独立したコンストラクタ。
+    /// `from_proc` の失敗時経路から呼ばれるほか、テストから直接検証できる。
+    pub(super) fn fallback() -> Self {
+        Self(FALLBACK_NODEV.iter().map(|s| (*s).to_owned()).collect())
+    }
+
     pub(super) fn from_proc() -> Self {
         match std::fs::read_to_string("/proc/filesystems") {
             Ok(contents) => Self::parse(&contents),
@@ -122,7 +146,7 @@ impl NodevSet {
                     ?err,
                     "failed to read /proc/filesystems; using fallback nodev list"
                 );
-                Self(FALLBACK_NODEV.iter().map(|s| (*s).to_owned()).collect())
+                Self::fallback()
             }
         }
     }
@@ -147,19 +171,25 @@ fn base_fs_type(fs_type: &str) -> &str {
 
 /// マークすべきマウントを選ぶ。
 ///
-/// 判定は 2 つのルールと 1 つの例外からなる。
+/// 判定は 2 つのルールと 1 つの例外からなる。`majmin` の解析に失敗した行は
+/// どのルールも評価できないためスキップする。
 ///
 /// 1. ベース型が `/proc/filesystems` で nodev でなければマークする。btrfs のように
 ///    匿名デバイスを使う実ディスク上のファイルシステムがこれで残る。
 /// 2. メジャー番号が 0 でなければマークする。`fuse.ntfs-3g` のようにベース型が
 ///    nodev でも実ブロックデバイスの裏付けがあるものがこれで残る。
-/// 3. `/` を支えるファイルシステムは判定結果によらず必ずマークする。コンテナや
-///    Live ISO で `/` が overlay の場合に fanotify が丸ごと無効化されるのを防ぐ。
+/// 3. `/` を支えるファイルシステムは、`majmin` が解析できている限り必ずマークする。
+///    コンテナや Live ISO で `/` が overlay の場合に fanotify が丸ごと無効化されるのを防ぐ。
 pub(super) fn select_mark_targets(mounts: &[MountInfo], nodev: &NodevSet) -> Vec<MarkTarget> {
     let mut targets = Vec::new();
 
     for mount in mounts {
         let Some(dev) = parse_majmin(&mount.majmin) else {
+            debug!(
+                mount_point = %mount.mount_point.display(),
+                majmin = %mount.majmin,
+                "failed to parse majmin; skipping mount"
+            );
             continue;
         };
         let base = base_fs_type(&mount.fs_type);
@@ -344,9 +374,18 @@ nodev\tecryptfs
 
     #[test]
     fn empty_or_malformed_filesystems_input_yields_empty_set() {
-        assert!(!NodevSet::parse("").contains("tmpfs"));
-        assert!(!NodevSet::parse("nodev").contains("tmpfs"));
-        assert!(!NodevSet::parse("\n\n").contains("tmpfs"));
+        assert!(NodevSet::parse("").0.is_empty());
+        assert!(NodevSet::parse("nodev").0.is_empty());
+        assert!(NodevSet::parse("\n\n").0.is_empty());
+    }
+
+    #[test]
+    fn non_nodev_first_field_is_not_registered_as_nodev() {
+        // 第 1 フィールドが "nodev" 以外の 2 要素行は nodev として登録されない。
+        // `Some(_)` への変異では通ってしまうが、本来の実装は落ちるはず。
+        let nodev = NodevSet::parse("ext4\tsomething");
+        assert!(!nodev.contains("something"));
+        assert!(nodev.0.is_empty());
     }
 
     #[test]
@@ -385,12 +424,20 @@ nodev\tecryptfs
         let nodev = NodevSet::parse(REAL_FILESYSTEMS);
         let targets = select_mark_targets(&mounts(text), &nodev);
         assert_eq!(target_paths(&targets), vec!["/mnt/win", "/mnt/exfat"]);
+
+        let win = targets
+            .iter()
+            .find(|t| t.mount_point == Path::new("/mnt/win"))
+            .expect("/mnt/win is marked");
+        assert_eq!(win.expected_dev, nix::sys::stat::makedev(8, 5));
+        assert_eq!(win.fs_type, "fuse.ntfs-3g");
     }
 
     #[test]
     fn btrfs_subvolumes_each_produce_a_target() {
-        // btrfs はサブボリュームごとに匿名デバイスを持つ。superblock は 1 つなので
-        // 重複マークになるが FAN_MARK_ADD は冪等であり実害はない。
+        // btrfs はサブボリュームごとに独立した匿名デバイス（`0:xx`）を持つため、
+        // 同じ物理ディスクを裏付けに持っていても expected_dev はサブボリュームごとに
+        // 異なる。下の assert_ne! はそれを確認している。
         let text = "\
 1 0 0:40 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,subvol=/@
 2 0 0:41 /@home /home rw,relatime shared:2 - btrfs /dev/nvme0n1p2 rw,subvol=/@home";
@@ -422,5 +469,30 @@ nodev\tecryptfs
         let text = "1 0 bogus / /mnt/x rw,relatime shared:1 - ext4 /dev/sdd1 rw";
         let nodev = NodevSet::parse(REAL_FILESYSTEMS);
         assert!(select_mark_targets(&mounts(text), &nodev).is_empty());
+    }
+
+    #[test]
+    fn base_fs_type_splits_on_the_first_dot_of_multiple() {
+        // サブタイプ自体がドットを含む場合でも、ベース型は先頭側で切り出す。
+        // `rsplit_once` への変異ではここが "fuse.org.example" になり、この assert が落ちる。
+        assert_eq!(base_fs_type("fuse.org.example.foo"), "fuse");
+    }
+
+    #[test]
+    fn fallback_nodev_set_excludes_network_and_disk_backed_filesystems() {
+        let nodev = NodevSet::fallback();
+        assert!(nodev.contains("cifs"));
+        assert!(nodev.contains("smb3"));
+        assert!(nodev.contains("nfs"));
+        assert!(nodev.contains("nfs4"));
+        assert!(nodev.contains("tmpfs"));
+        assert!(nodev.contains("proc"));
+        assert!(nodev.contains("sysfs"));
+        assert!(nodev.contains("overlay"));
+        assert!(nodev.contains("fuse"));
+        assert!(!nodev.contains("ext4"));
+        assert!(!nodev.contains("btrfs"));
+        assert!(!nodev.contains("squashfs"));
+        assert!(!nodev.contains("fuseblk"));
     }
 }
