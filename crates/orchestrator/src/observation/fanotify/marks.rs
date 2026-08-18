@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use super::mountinfo::{MarkTarget, NodevSet, select_mark_targets};
+use super::mountinfo::{MarkTarget, NodevSet, base_fs_type, select_mark_targets};
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -11,6 +11,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, trace, warn};
 
@@ -50,6 +51,13 @@ impl MarkState {
     /// アンマウントで superblock は破棄されマークも消えるので、記録を残したままだと
     /// 挿し直したデバイスが二度とマークされない。失敗記録についても同様で、
     /// 一時的な失敗が恒久的な除外にならないようにする。
+    ///
+    /// # 既知の制約（M5）
+    /// キーは device 番号のみで、mount_point や fs_type までは見ていない。ある
+    /// ファイルシステムがアンマウントされてから次の列挙までの短い間に、別の
+    /// ファイルシステムが同じ匿名デバイス（`major:minor` の major が 0）を再利用
+    /// すると、新しい方が誤って「マーク済み／失敗済み」として扱われうる。窓は
+    /// 次の列挙が起きるまでの間だけだが、原理的に 0 ではない。
     pub(super) fn retain_present(&mut self, targets: &[MarkTarget]) {
         let present: FxHashSet<u64> = targets.iter().map(|t| t.expected_dev).collect();
         self.marked.retain(|dev| present.contains(dev));
@@ -61,24 +69,37 @@ impl MarkState {
     }
 }
 
-/// 停止フラグを見るための poll タイムアウト。
+/// 停止フラグを見るための poll タイムアウト。dirty 時のデバウンス待ちの上限にも使う。
 const POLL_TIMEOUT_MS: u16 = 500;
-/// 列挙の最短間隔。新規オープン直後の POLLPRI が立ち続けても busy loop にしない。
+
+/// 列挙の最短間隔。
+///
+/// 1 回のマウント変化ごとに 1 回の POLLPRI で `dirty` が立つ（`mounts_poll` は
+/// 報告と同時に自分のラッチを倒す自己クリア方式で、立ちっぱなしにはならない）。
+/// この間隔は「busy loop 防止」ではなく、起動直後などに短時間で多数のマウント
+/// 変化が起きた場合に mountinfo の全行パースを間引くためのデバウンス。
 const MIN_ENUMERATE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// poll がエラーを返したときのバックオフ。エラーを黙って捨てて 100% CPU で
+/// 回り続けることを防ぐ。
+const POLL_ERROR_BACKOFF: Duration = Duration::from_millis(500);
 
 /// マウントポイントを開く。
 ///
-/// `O_PATH` はファイルシステムの open ハンドラを起動しないため、応答しない FUSE や
-/// 死んだトランスポート上のファイルシステムでもブロックしない。カーネルが
-/// `fanotify_mark` の dirfd に `O_PATH` を受理しない場合は呼び出し側が
-/// `O_RDONLY` に切り替える。
-fn open_mount(mount_point: &Path, use_o_path: bool) -> nix::Result<OwnedFd> {
-    let mut flags = OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
-    flags |= if use_o_path {
-        OFlag::O_PATH
-    } else {
-        OFlag::O_RDONLY
-    };
+/// `O_PATH` はファイルシステムの open ハンドラを起動しないため、open 自体は
+/// 応答しない FUSE でもブロックしない。`fanotify_mark` はこの dirfd をそのまま
+/// 受理する（`fanotify_find_path`、`fs/notify/fanotify/fanotify_user.c` に
+/// `FMODE_PATH` を弾く検査は存在しない）ので、O_RDONLY へのフォールバックは
+/// 不要である（I4）。
+///
+/// ただし open がブロックしないからといって、この fd に対する以降の全操作が
+/// 安全というわけではない。`fstat`（`vfs_getattr` → `i_op->getattr`）は open
+/// ハンドラを経由しない O_PATH の恩恵を受けず、FUSE では属性キャッシュが切れて
+/// いるとデーモンへの応答待ちで無期限にブロックしうる（C1）。そのため fuse 系
+/// ターゲットに対する over-mount 検証（fstat）は呼び出し側（`mark_one`）で
+/// スキップする。
+fn open_mount(mount_point: &Path) -> nix::Result<OwnedFd> {
+    let flags = OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_PATH;
     open(mount_point, flags, Mode::empty())
 }
 
@@ -96,15 +117,20 @@ pub(super) enum MarkOutcome {
 
 /// 1 つのマウントに `FAN_MARK_FILESYSTEM` を張る。
 ///
-/// `use_o_path` は呼び出し間で持ち回る。`O_PATH` の dirfd が拒否されたら一度だけ
-/// `O_RDONLY` に落として再試行し、以降はフラグを寝かせたままにする。
-pub(super) fn mark_one(fan: &Fanotify, target: &MarkTarget, use_o_path: &mut bool) -> MarkOutcome {
-    loop {
-        let fd = match open_mount(&target.mount_point, *use_o_path) {
-            Ok(fd) => fd,
-            Err(err) => return MarkOutcome::Failed(err),
-        };
+/// ベース型が `fuse` または `fuseblk` のターゲットでは over-mount 検証（`fstat`）
+/// を行わない。`fstat` は FUSE デーモンへの往復になりうるため、応答がなければ
+/// マーカースレッドが無期限に停止する（C1）。この経路は `majmin` 由来の
+/// `expected_dev` をそのまま信じてマークする。fuseblk は `/proc/filesystems`
+/// に nodev なしで登録されるため必ずマーク対象になり、これは本機能が想定する
+/// 外付けドライブ（ntfs-3g / exfat-fuse）そのものである。
+pub(super) fn mark_one(fan: &Fanotify, target: &MarkTarget) -> MarkOutcome {
+    let fd = match open_mount(&target.mount_point) {
+        Ok(fd) => fd,
+        Err(err) => return MarkOutcome::Failed(err),
+    };
 
+    let is_fuse = matches!(base_fs_type(&target.fs_type), "fuse" | "fuseblk");
+    if !is_fuse {
         let stat = match fstat(fd.as_fd()) {
             Ok(stat) => stat,
             Err(err) => return MarkOutcome::Failed(err),
@@ -120,25 +146,33 @@ pub(super) fn mark_one(fan: &Fanotify, target: &MarkTarget, use_o_path: &mut boo
             );
             return MarkOutcome::OverMounted;
         }
+    }
 
-        match fan.mark(
-            MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_FILESYSTEM,
-            MaskFlags::FAN_OPEN,
-            fd.as_fd(),
-            None::<&Path>,
-        ) {
-            Ok(()) => return MarkOutcome::Marked,
-            Err(Errno::EBADF | Errno::EINVAL) if *use_o_path => {
-                debug!("fanotify_mark rejected an O_PATH descriptor; falling back to O_RDONLY");
-                *use_o_path = false;
-                continue;
-            }
-            Err(err) => return MarkOutcome::Failed(err),
-        }
+    match fan.mark(
+        MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_FILESYSTEM,
+        MaskFlags::FAN_OPEN,
+        fd.as_fd(),
+        None::<&Path>,
+    ) {
+        Ok(()) => MarkOutcome::Marked,
+        Err(err) => MarkOutcome::Failed(err),
     }
 }
 
+/// `last` と `now` の関係から、mountinfo を列挙すべきかどうかを判定する純関数。
+///
+/// `last` が `None`（まだ一度も列挙していない）なら常に true を返す。それ以外は
+/// `MIN_ENUMERATE_INTERVAL` が経過しているかどうかで決まる。`Instant` は飽和演算の
+/// `duration_since` を使うため、`now` が `last` より前でもパニックしない。
+fn should_enumerate(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= MIN_ENUMERATE_INTERVAL)
+}
+
 /// mountinfo を監視し、新しく現れたファイルシステムにマークを張り続ける。
+///
+/// 定常状態（マウント変化なし）では `/proc/self/mountinfo` への POLLPRI 待ちで
+/// 眠るだけで、mountinfo の全行パースはマウント変化を検知したとき（またはまだ
+/// 一度も列挙していないとき）にしか起きない（I1/I2）。
 pub(super) fn marker_loop(fan: Arc<Fanotify>, stop: Arc<AtomicBool>) {
     let notify_fd = match open(
         Path::new("/proc/self/mountinfo"),
@@ -157,46 +191,112 @@ pub(super) fn marker_loop(fan: Arc<Fanotify>, stop: Arc<AtomicBool>) {
 
     let nodev = NodevSet::from_proc();
     let mut state = MarkState::default();
-    let mut use_o_path = true;
     let mut first_pass = true;
+    let mut enumerate_failures: u32 = 0;
+    // 初回は必ず列挙する。
+    let mut dirty = true;
     let mut last_enumerate: Option<Instant> = None;
+    let mut poll_failures: u32 = 0;
 
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
 
-        let due = last_enumerate.is_none_or(|at| at.elapsed() >= MIN_ENUMERATE_INTERVAL);
-        if due {
-            enumerate_and_mark(&fan, &nodev, &mut state, &mut use_o_path, first_pass);
-            first_pass = false;
+        if dirty && should_enumerate(last_enumerate, Instant::now()) {
+            // 列挙が実際に完了した（procfs エラーで早期 return しなかった）ときだけ
+            // first_pass を倒す。そうしないと初回サマリの info! が失われうる（M4）。
+            if enumerate_and_mark(
+                &fan,
+                &nodev,
+                &mut state,
+                first_pass,
+                &mut enumerate_failures,
+            ) {
+                first_pass = false;
+            }
             last_enumerate = Some(Instant::now());
+            dirty = false;
         }
 
-        let mut poll_fds = [PollFd::new(
-            notify_fd.as_fd(),
-            PollFlags::POLLPRI | PollFlags::POLLERR,
-        )];
-        let _ = poll(&mut poll_fds, PollTimeout::from(POLL_TIMEOUT_MS));
+        if dirty {
+            // 既に dirty なので POLLPRI を待つ必要はない。ここで poll すると
+            // mounts_poll は（open 直後を除き）常に即時 return するため空回りする。
+            // POLLPRI は読むまで消えない自己クリアのラッチなので、眠っている間に
+            // 取りこぼすことはない。残り時間だけ眠って stop フラグの確認に戻る。
+            let elapsed = last_enumerate.map_or(Duration::ZERO, |at| at.elapsed());
+            let remaining = MIN_ENUMERATE_INTERVAL.saturating_sub(elapsed);
+            thread::sleep(remaining.min(Duration::from_millis(u64::from(POLL_TIMEOUT_MS))));
+            continue;
+        }
+
+        // POLLIN は要求しない。mounts_poll は常に EPOLLIN | EPOLLRDNORM も返すため
+        // 要求すると毎回即時 return してしまう。POLLERR は revents 専用（no-op な
+        // ので要求からは外す。M1）で、判定側にだけ残す。
+        let mut poll_fds = [PollFd::new(notify_fd.as_fd(), PollFlags::POLLPRI)];
+        match poll(&mut poll_fds, PollTimeout::from(POLL_TIMEOUT_MS)) {
+            Ok(0) => {
+                // タイムアウト。stop フラグを見るためにループ先頭へ戻るだけ。
+                poll_failures = 0;
+            }
+            Ok(_) => {
+                poll_failures = 0;
+                let revents = poll_fds[0].revents().unwrap_or_else(PollFlags::empty);
+                if revents.intersects(PollFlags::POLLPRI | PollFlags::POLLERR) {
+                    dirty = true;
+                }
+            }
+            Err(Errno::EINTR) => {}
+            Err(err) => {
+                poll_failures += 1;
+                if poll_failures == 1 {
+                    warn!(
+                        ?err,
+                        "poll on /proc/self/mountinfo failed; mount marks may stop following changes"
+                    );
+                }
+                thread::sleep(POLL_ERROR_BACKOFF);
+            }
+        }
     }
 
     trace!("fanotify mount marker loop exited");
 }
 
+/// mountinfo を読み、マーク対象を選び、未処理のものにマークを試みる。
+///
+/// 戻り値は列挙が実際に完了したか（procfs の読み取りに成功したか）を表す。
+/// `false` は procfs エラーによる早期 return を意味し、呼び出し側はこれを見て
+/// `first_pass` を倒すかどうかを判断する（M4）。
 fn enumerate_and_mark(
     fan: &Fanotify,
     nodev: &NodevSet,
     state: &mut MarkState,
-    use_o_path: &mut bool,
     first_pass: bool,
-) {
+    enumerate_failures: &mut u32,
+) -> bool {
     let mounts = match procfs::process::Process::myself().and_then(|p| p.mountinfo()) {
         Ok(mounts) => mounts,
         Err(err) => {
-            warn!(?err, "failed to enumerate mountpoints for fanotify");
-            return;
+            // 恒常的な失敗（/proc が読めない等）で毎サイクル warn が出ないよう、
+            // 1 回目だけ warn、以降は debug に落とす（I3）。
+            *enumerate_failures += 1;
+            if *enumerate_failures == 1 {
+                warn!(?err, "failed to enumerate mountpoints for fanotify");
+            } else {
+                debug!(?err, "failed to enumerate mountpoints for fanotify");
+            }
+            return false;
         }
     };
+
+    if *enumerate_failures > 0 {
+        info!(
+            failures = *enumerate_failures,
+            "mountpoint enumeration for fanotify recovered"
+        );
+        *enumerate_failures = 0;
+    }
 
     let targets = select_mark_targets(&mounts.0, nodev);
     state.retain_present(&targets);
@@ -205,8 +305,12 @@ fn enumerate_and_mark(
     let mut added = 0usize;
     let mut failed = 0usize;
 
+    // `select_mark_targets` は dev で重複排除しない。同一 superblock を指す bind
+    // mount が N 本あれば、この dev に対して open+mark を N 回発行し `added` も
+    // N 加算される（`fan.mark` は冪等なので誤動作はしないが、`added` はイベント
+    // 発行回数ではなく処理した mountinfo 行数だと理解すること。M3）。
     for target in &pending {
-        match mark_one(fan, target, use_o_path) {
+        match mark_one(fan, target) {
             MarkOutcome::Marked => {
                 state.record_marked(target.expected_dev);
                 added += 1;
@@ -219,9 +323,21 @@ fn enumerate_and_mark(
             MarkOutcome::OverMounted => {
                 // 記録しないので、覆いが外れたら次の列挙で再試行される。
             }
-            // 権限不足とマーク上限は運用者が対処できるので warn に上げる。
-            // これが「外付けドライブが prefetch されない」という報告への唯一の手がかりになる。
-            MarkOutcome::Failed(err @ (Errno::EPERM | Errno::ENOSPC)) => {
+            // ENOSPC（max_user_marks の枯渇）は他のファイルシステムがアンマウント
+            // されれば解消しうる一過性の失敗なので、attempted には記録しない。
+            // 次の列挙（マウント変化があったとき）で再試行される。
+            MarkOutcome::Failed(err @ Errno::ENOSPC) => {
+                failed += 1;
+                warn!(
+                    ?err,
+                    path = %target.mount_point.display(),
+                    fs_type = %target.fs_type,
+                    "failed to mark filesystem for fanotify"
+                );
+            }
+            // 権限不足は運用者が対処できるので warn に上げる。これが
+            // 「外付けドライブが prefetch されない」という報告への唯一の手がかりになる。
+            MarkOutcome::Failed(err @ Errno::EPERM) => {
                 state.record_failed(target.expected_dev);
                 failed += 1;
                 warn!(
@@ -246,10 +362,12 @@ fn enumerate_and_mark(
 
     if first_pass || added > 0 || failed > 0 {
         info!(
-            targets = state.marked_count(),
+            marked = state.marked_count(),
             added, failed, "fanotify filesystem marks updated"
         );
     }
+
+    true
 }
 
 #[cfg(test)]
@@ -319,5 +437,29 @@ mod tests {
         assert_eq!(state.marked_count(), 1);
         // 2 が消えたので、再登場したら再びマーク対象になる
         assert_eq!(state.pending(&[target("/home", 2)]).len(), 1);
+    }
+
+    #[test]
+    fn should_enumerate_is_always_true_without_prior_enumeration() {
+        assert!(should_enumerate(None, Instant::now()));
+    }
+
+    #[test]
+    fn should_enumerate_is_false_before_min_interval_elapses() {
+        let base = Instant::now();
+        let last = Some(base);
+        let now = base + (MIN_ENUMERATE_INTERVAL - Duration::from_millis(1));
+        assert!(!should_enumerate(last, now));
+    }
+
+    #[test]
+    fn should_enumerate_is_true_at_or_after_min_interval() {
+        let base = Instant::now();
+        let last = Some(base);
+        assert!(should_enumerate(last, base + MIN_ENUMERATE_INTERVAL));
+        assert!(should_enumerate(
+            last,
+            base + MIN_ENUMERATE_INTERVAL + Duration::from_secs(1)
+        ));
     }
 }

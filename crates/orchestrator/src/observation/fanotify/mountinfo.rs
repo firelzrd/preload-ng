@@ -165,7 +165,10 @@ pub(super) struct MarkTarget {
 }
 
 /// `fuse.ntfs-3g` のようなサブタイプ付き表記からベース型を取り出す。
-fn base_fs_type(fs_type: &str) -> &str {
+///
+/// `marks.rs` の over-mount 検証（fstat）が FUSE でブロックしうる問題（C1）の
+/// 判定にも使うため `pub(super)` で公開する。
+pub(super) fn base_fs_type(fs_type: &str) -> &str {
     fs_type.split_once('.').map_or(fs_type, |(base, _)| base)
 }
 
