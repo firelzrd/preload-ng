@@ -84,6 +84,9 @@ pub struct Counts {
     /// 直近の tick で新しく観測された exe / map の数。
     pub new_exes: usize,
     pub new_maps: usize,
+    /// 保持期間を過ぎて外れた数。増えないなら記帳は伸びる一方になる。
+    pub gone_exes: usize,
+    pub gone_maps: usize,
 }
 
 /// メモリ関連の値。単位はすべて **バイト**。
@@ -169,6 +172,8 @@ pub struct SnapshotInput<'a> {
     pub model_entries: Option<usize>,
     pub new_exes: usize,
     pub new_maps: usize,
+    pub gone_exes: usize,
+    pub gone_maps: usize,
     pub top_n: usize,
 }
 
@@ -192,6 +197,8 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
         model_entries,
         new_exes,
         new_maps,
+        gone_exes,
+        gone_maps,
         top_n,
     } = input;
 
@@ -207,6 +214,8 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
             .count(),
         new_exes,
         new_maps,
+        gone_exes,
+        gone_maps,
     };
 
     let memory = memstat.map(|mem| MemoryView {
@@ -363,6 +372,8 @@ mod tests {
             model_entries: Some(0),
             new_exes: 0,
             new_maps: 0,
+            gone_exes: 0,
+            gone_maps: 0,
             top_n: DEFAULT_TOP_N,
         }
     }

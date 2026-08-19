@@ -216,6 +216,9 @@ fn render_counters(frame: &mut Frame, area: Rect, app: &App) {
             ),
             labelled("active", c.active_exes.to_string()),
             labelled("new", format!("{}e/{}m", c.new_exes, c.new_maps)),
+            // 入ってくる数だけでなく出ていく数も出す。ここが常に 0 なら記帳は
+            // 伸びる一方で、保持期間が効いていない。
+            labelled("gone", format!("{}e/{}m", c.gone_exes, c.gone_maps)),
         ]
         .concat(),
     );

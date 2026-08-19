@@ -23,6 +23,21 @@ pub struct Model {
     #[serde_as(as = "serde_with::DurationSeconds")]
     pub active_window: Duration,
 
+    /// How long an exe or map is kept after it was last observed.
+    ///
+    /// Measured in **model time**, which advances by one `cycle` per tick, so it
+    /// tracks daemon uptime rather than wall clock. A daemon that runs eight
+    /// hours a day reaches 30 days of model time after about three months.
+    ///
+    /// Without this the model only ever grows: nothing is dropped for being
+    /// stale, only for being deleted from disk or forbidden by `mapprefix`.
+    /// Every exe ever seen keeps scoring above zero, so every map ever seen
+    /// stays a prefetch candidate.
+    ///
+    /// `0` disables forgetting entirely, restoring the older behaviour.
+    #[serde_as(as = "serde_with::DurationSeconds")]
+    pub retention: Duration,
+
     /// Half-life for exponentially-fading means.
     #[serde_as(as = "Option<serde_with::DurationSeconds>")]
     pub half_life: Option<Duration>,
@@ -40,6 +55,7 @@ impl Default for Model {
             use_correlation: true,
             minsize: 100_000,
             active_window: Duration::from_secs(6 * 60 * 60),
+            retention: Duration::from_secs(30 * 24 * 60 * 60),
             half_life: None,
             decay: 0.01,
             memory: MemoryPolicy::default(),

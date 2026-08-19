@@ -5,12 +5,12 @@ use crate::error::Error;
 use crate::observation::{
     AdmissionDecision, AdmissionPolicy, CandidateExe, Completeness, Observation, ObservationEvent,
 };
-use crate::stores::Stores;
+use crate::stores::{Forgotten, Stores};
 use config::Config;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
 use std::sync::Arc;
-use tracing::{debug, trace};
+use tracing::{debug, info, trace};
 
 /// 1 tick の観測が model に加えた変化。
 ///
@@ -30,6 +30,8 @@ pub struct ModelDelta {
     /// 使う。`Stores::last_accounting_time` から計算し直せないのは、`apply` が
     /// 戻る時点でそれが既に `model_time` まで進んでいるため。
     pub period: u64,
+    /// 保持期間を過ぎて外れた exe と map の数。
+    pub forgotten: Forgotten,
 }
 
 pub trait ModelUpdater: Send + Sync {
@@ -44,12 +46,14 @@ pub trait ModelUpdater: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct DefaultModelUpdater {
     active_window: u64,
+    retention: u64,
 }
 
 impl DefaultModelUpdater {
     pub fn new(config: &Config) -> Self {
         Self {
             active_window: config.model.active_window.as_secs(),
+            retention: config.model.retention.as_secs(),
         }
     }
 }
@@ -189,6 +193,19 @@ impl ModelUpdater for DefaultModelUpdater {
         delta.period = period;
 
         stores.model_time = now;
+
+        // 忘却は最後。この tick で見た exe は `last_seen_time` が `now` なので
+        // 対象にならない。
+        delta.forgotten = stores.forget_stale(now, self.retention);
+        if !delta.forgotten.is_empty() {
+            // 黙って捨てない。予測から外れたものがあることは見えるべき。
+            info!(
+                exes = delta.forgotten.exes,
+                maps = delta.forgotten.maps,
+                retention = self.retention,
+                "forgot entries not observed within the retention window"
+            );
+        }
 
         trace!(?delta, "model delta computed");
         debug!(active_count = active.len(), "active set updated");

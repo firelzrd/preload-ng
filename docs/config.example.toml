@@ -10,6 +10,17 @@ use_correlation = true
 minsize = 100000
 # Active-set window for lazy Markov edges.
 active_window = 21600
+# How long an executable or file is kept after it was last observed (30 days).
+#
+# Measured in model time, which advances by one cycle per tick, so it tracks
+# daemon uptime rather than wall clock: a daemon running eight hours a day
+# reaches 30 days of model time after about three months.
+#
+# Without this the model only grows. Nothing is dropped for going stale, only
+# for being deleted from disk or forbidden by mapprefix, so every executable
+# ever seen keeps scoring above zero and every file ever seen stays a prefetch
+# candidate. Set to 0 to disable forgetting.
+retention = 2592000
 # Optional half-life for exponential decay (seconds). Overrides decay when set.
 # half_life = 3600
 # Exponential decay factor.

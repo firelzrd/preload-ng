@@ -60,6 +60,8 @@ fn populated_snapshot() -> StatusSnapshot {
             scored_maps: 940,
             new_exes: 2,
             new_maps: 19,
+            gone_exes: 1,
+            gone_maps: 6,
         },
         memory: Some(MemoryView {
             total_bytes: 32 * 1024 * 1024 * 1024,

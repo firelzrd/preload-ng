@@ -38,4 +38,4 @@ pub use metrics::{AccuracyConfig, AccuracyTracker, AccuracyView};
 pub use status::{
     Counts, MemoryView, PrefetchView, STATUS_SCHEMA_VERSION, ScoredExe, StatusSnapshot, TickTimings,
 };
-pub use stores::Stores;
+pub use stores::{Forgotten, Stores};

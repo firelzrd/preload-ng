@@ -335,6 +335,8 @@ impl PreloadEngine {
             model_entries: self.services.model.size(),
             new_exes: model_delta.new_exes.len(),
             new_maps: model_delta.new_maps.len(),
+            gone_exes: model_delta.forgotten.exes,
+            gone_maps: model_delta.forgotten.maps,
             top_n: DEFAULT_TOP_N,
         });
 

@@ -17,8 +17,15 @@ impl MapStore {
 
     pub fn ensure_with_flag(&mut self, segment: MapSegment) -> (MapId, bool) {
         let key = segment.key();
-        if let Some(id) = self.by_key.get(&key) {
-            return (*id, false);
+        if let Some(id) = self.by_key.get(&key).copied() {
+            // 観測し直したら鮮度を更新する。ここで早期 return していたため
+            // `update_time` は初回観測時刻のまま凍っており、名前に反して
+            // 「最後に見た時刻」ではなかった。鮮度が無いと map は
+            // 古くなったことを表明できず、忘却の判断材料が存在しない。
+            if let Some(existing) = self.maps.get_mut(id) {
+                existing.update_time = segment.update_time;
+            }
+            return (id, false);
         }
         let id = self.maps.insert(segment);
         self.by_key.insert(key, id);

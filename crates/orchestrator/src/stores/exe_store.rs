@@ -33,6 +33,19 @@ impl ExeStore {
         self.by_key.get(key).copied()
     }
 
+    /// exe をモデルから外す。
+    ///
+    /// `ExeId` は slotmap の版付きキーなので、外した後に古い id で引くと
+    /// `None` が返る。枠が再利用されても別の exe と取り違えることはない。
+    pub fn remove(&mut self, id: ExeId) -> bool {
+        if let Some(exe) = self.exes.remove(id) {
+            self.by_key.remove(&exe.key);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (ExeId, &Exe)> {
         self.exes.iter()
     }

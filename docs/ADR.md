@@ -196,4 +196,56 @@ Implications:
   Turning prefetch off should not cool the model.
 - Keys are limited to two columns. A row with three keys is refused rather than
   truncated, since truncation would collide distinct rows on the primary key.
-- `SNAPSHOT_SCHEMA_VERSION` is 2; version 1 databases are not read.
+- `SNAPSHOT_SCHEMA_VERSION` is 2. A version 1 database **is** still read: the
+  SQL migration drops `markovs` and `exe_maps.prob`, and exes, maps, and
+  exe-map edges carry over unchanged. Only the learned Markov state is lost,
+  and the daemon relearns it. (An earlier draft of this addendum said version 1
+  databases are not read. That was written before the migration was tested;
+  it is wrong, and discarding the observation bookkeeping would have been
+  strictly worse than migrating it.)
+
+
+## Addendum: Retention — the Model Must Also Forget
+
+Superseded above: "Persistence stores only existing edges" implied a bounded
+model. It was not bounded.
+
+Nothing was ever dropped for going stale. `ExeStore` had no `remove` at all;
+`MapStore::remove` fired only when a file vanished from disk or `mapprefix`
+newly forbade it; `ExeMapIndex::remove_exe` was dead code. Only Markov edges
+were pruned, via the active set. Measured directly: five throwaway binaries
+observed once kept their 5 exes and 85 exe-map edges after their processes
+exited and the active window passed, while their 490 Markov edges were pruned.
+
+The consequence is not just memory. `MarkovModel::score_exes` floors every
+non-running exe at `1e-6`, so every map that any exe ever mapped scores above
+zero and enters the planner's candidate set every tick — measured at
+5521 of 5521 maps.
+
+Decision: `model.retention` (default 30 days of model time, `0` disables).
+Exes not seen within the window are dropped with their edges; maps not seen
+within the window, or left with no exe referencing them, are dropped too.
+Exes in the active set are never dropped, so a retention shorter than
+`active_window` cannot evict something that is running.
+
+This required fixing a prerequisite bug: `MapSegment.update_time` was set once
+and never refreshed, because `MapStore::ensure_with_flag` returned early for an
+existing key. Despite the name it held the *first*-seen time, so maps had no
+recency signal at all. Without that fix, retention deletes shared libraries
+that are still in use — the regression test for it fails in exactly that way.
+
+Implications:
+
+- Retention is **entity-level**, not edge-level. If exe E once mapped file M
+  and some other exe keeps M fresh, the (E, M) edge survives regardless of
+  whether E still uses M. Decaying that edge is the prediction model's job,
+  not the bookkeeping's.
+- `ExeId` is a versioned slotmap key, so a removed id resolves to `None` even
+  after its slot is reused. Markov edges naming a removed exe score neutrally
+  and are pruned by the active set.
+- The sweep is O(exes + maps) per tick. Measured at 95 exes and 5229 maps in a
+  debug build, the update stage was 61.9 ms with retention off and 57.5 ms with
+  it on — within noise.
+- `counts.gone_exes` / `counts.gone_maps` report each tick's evictions, and a
+  non-zero sweep logs at `info!`. A model that never reports evictions is a
+  model that is still only growing.
