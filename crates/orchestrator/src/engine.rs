@@ -275,10 +275,10 @@ impl PreloadEngine {
         let mut saw_file_open = false;
 
         for event in observation {
-            let ObservationEvent::MapSeen { map, source, .. } = event else {
+            let ObservationEvent::MapSeen { map, origin, .. } = event else {
                 continue;
             };
-            if *source != crate::observation::ObservationSource::FileOpen {
+            if *origin != crate::observation::ObservationOrigin::FileOpen {
                 continue;
             }
             saw_file_open = true;

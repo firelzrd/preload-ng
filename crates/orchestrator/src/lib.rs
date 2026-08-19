@@ -17,7 +17,7 @@ pub use engine::{ControlEvent, PreloadEngine, ReloadBundle, Services, TickReport
 pub use observation::{
     AdmissionDecision, AdmissionPolicy, AdmissionPolicyStats, CandidateExe, Completeness,
     DefaultAdmissionPolicy, DefaultModelUpdater, FanotifyStats, FanotifyWatcher, ModelDelta,
-    ModelUpdater, Observation, ObservationEvent, ObservationSource, ProcfsScanner, RejectReason,
+    ModelUpdater, Observation, ObservationEvent, ObservationOrigin, ProcfsScanner, RejectReason,
     ScanWarning, Scanner,
 };
 pub use persistence::{NoopRepository, SqliteRepository, StateRepository, StoresSnapshot};

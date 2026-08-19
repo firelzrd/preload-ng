@@ -2,7 +2,7 @@
 
 use crate::domain::{MapSegment, MemStat};
 use crate::error::Error;
-use crate::observation::ObservationSource;
+use crate::observation::ObservationOrigin;
 use crate::observation::fanotify::FanotifyWatcher;
 use crate::observation::{Observation, ObservationEvent, ScanWarning, Scanner};
 use procfs::process::MMapPath;
@@ -136,7 +136,7 @@ impl ProcfsScanner {
                     events.push(ObservationEvent::MapSeen {
                         exe_path: exe_path.clone(),
                         map: segment,
-                        source: ObservationSource::ProcMaps,
+                        origin: ObservationOrigin::ProcMaps,
                     });
                 }
             }
@@ -165,7 +165,7 @@ impl ProcfsScanner {
             events.push(ObservationEvent::MapSeen {
                 exe_path: exe_path.clone(),
                 map: segment,
-                source: ObservationSource::ProcMaps,
+                origin: ObservationOrigin::ProcMaps,
             });
         }
     }

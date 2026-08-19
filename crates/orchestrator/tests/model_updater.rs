@@ -5,7 +5,7 @@ use orchestrator::{
     ModelUpdater,
     domain::MapSegment,
     observation::{
-        DefaultAdmissionPolicy, DefaultModelUpdater, ObservationEvent, ObservationSource,
+        DefaultAdmissionPolicy, DefaultModelUpdater, ObservationEvent, ObservationOrigin,
     },
     stores::Stores,
 };
@@ -39,7 +39,7 @@ fn admits_exe_and_maps() {
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
             map,
-            source: ObservationSource::ProcMaps,
+            origin: ObservationOrigin::ProcMaps,
         },
         ObservationEvent::ObsEnd {
             time: 0,

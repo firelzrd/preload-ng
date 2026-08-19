@@ -10,7 +10,7 @@ use config::{Config, MemoryPolicy};
 use orchestrator::clock::SystemClock;
 use orchestrator::domain::{MapSegment, MemStat};
 use orchestrator::observation::{
-    DefaultAdmissionPolicy, DefaultModelUpdater, Observation, ObservationEvent, ObservationSource,
+    DefaultAdmissionPolicy, DefaultModelUpdater, Observation, ObservationEvent, ObservationOrigin,
     Scanner,
 };
 use orchestrator::persistence::NoopRepository;
@@ -66,7 +66,7 @@ impl Prefetcher for CountingPrefetcher {
     }
 }
 
-fn observation(scan_id: u64, source: ObservationSource) -> Observation {
+fn observation(scan_id: u64, origin: ObservationOrigin) -> Observation {
     let exe: Arc<Path> = Arc::from(Path::new("/test/exe"));
     let map: Arc<Path> = Arc::from(Path::new("/test/lib.so"));
     vec![
@@ -78,7 +78,7 @@ fn observation(scan_id: u64, source: ObservationSource) -> Observation {
         ObservationEvent::MapSeen {
             exe_path: exe,
             map: MapSegment::from_arc(map, 0, 4096, 0),
-            source,
+            origin,
         },
         ObservationEvent::MemStat {
             mem: MemStat {
@@ -129,7 +129,7 @@ fn services(observations: Vec<Observation>, config: &Config) -> Services {
 #[tokio::test]
 async fn tick_publishes_a_status_snapshot() {
     let config = test_config();
-    let observations = vec![observation(1, ObservationSource::ProcMaps)];
+    let observations = vec![observation(1, ObservationOrigin::ProcMaps)];
     let mut engine = PreloadEngine::new(config.clone(), services(observations, &config))
         .await
         .expect("engine");
@@ -170,7 +170,7 @@ async fn accuracy_stays_unavailable_without_file_open_events() {
     // つかなくなるので、available が false のままであることを保証する。
     let config = test_config();
     let observations = (1..=3)
-        .map(|id| observation(id, ObservationSource::ProcMaps))
+        .map(|id| observation(id, ObservationOrigin::ProcMaps))
         .collect();
     let mut engine = PreloadEngine::new(config.clone(), services(observations, &config))
         .await
@@ -193,7 +193,7 @@ async fn accuracy_stays_unavailable_without_file_open_events() {
 async fn accuracy_becomes_available_once_file_opens_are_observed() {
     let config = test_config();
     let observations = (1..=3)
-        .map(|id| observation(id, ObservationSource::FileOpen))
+        .map(|id| observation(id, ObservationOrigin::FileOpen))
         .collect();
     let mut engine = PreloadEngine::new(config.clone(), services(observations, &config))
         .await
@@ -220,7 +220,7 @@ async fn snapshot_survives_ndjson_roundtrip() {
     // status ソケットは NDJSON を流す。エンジンが実際に作るスナップショット
     // （既定値ではない）が往復できることを確かめる。
     let config = test_config();
-    let observations = vec![observation(1, ObservationSource::FileOpen)];
+    let observations = vec![observation(1, ObservationOrigin::FileOpen)];
     let mut engine = PreloadEngine::new(config.clone(), services(observations, &config))
         .await
         .expect("engine");

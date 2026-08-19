@@ -4,7 +4,7 @@ use config::{Config, MemoryPolicy, SortStrategy};
 use orchestrator::clock::SystemClock;
 use orchestrator::domain::{MapSegment, MemStat};
 use orchestrator::observation::{
-    DefaultAdmissionPolicy, DefaultModelUpdater, Observation, ObservationEvent, ObservationSource,
+    DefaultAdmissionPolicy, DefaultModelUpdater, Observation, ObservationEvent, ObservationOrigin,
     Scanner,
 };
 use orchestrator::persistence::{NoopRepository, SqliteRepository};
@@ -109,12 +109,12 @@ async fn engine_tick_flows_through_pipeline() {
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
             map: MapSegment::from_arc(map_a.clone(), 0, 2048, 0),
-            source: ObservationSource::ProcMaps,
+            origin: ObservationOrigin::ProcMaps,
         },
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
             map: MapSegment::from_arc(map_b.clone(), 0, 1024, 0),
-            source: ObservationSource::ProcMaps,
+            origin: ObservationOrigin::ProcMaps,
         },
         ObservationEvent::MemStat {
             mem: MemStat {
@@ -194,12 +194,12 @@ async fn engine_persists_and_loads_state() {
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
             map: MapSegment::from_arc(map_a.clone(), 0, 2048, 10),
-            source: ObservationSource::ProcMaps,
+            origin: ObservationOrigin::ProcMaps,
         },
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
             map: MapSegment::from_arc(map_b.clone(), 0, 1024, 10),
-            source: ObservationSource::ProcMaps,
+            origin: ObservationOrigin::ProcMaps,
         },
         ObservationEvent::ObsEnd {
             time: 10,

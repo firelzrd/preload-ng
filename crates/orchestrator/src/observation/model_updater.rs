@@ -78,7 +78,7 @@ impl ModelUpdater for DefaultModelUpdater {
                 ObservationEvent::MapSeen {
                     exe_path,
                     map,
-                    source: _,
+                    origin: _,
                 } => {
                     let candidate = candidates
                         .entry(exe_path.clone())

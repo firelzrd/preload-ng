@@ -10,7 +10,7 @@ pub use admission::{
     AdmissionDecision, AdmissionPolicy, AdmissionPolicyStats, Completeness, DefaultAdmissionPolicy,
     RejectReason,
 };
-pub use event::{Observation, ObservationEvent, ObservationSource, ScanWarning};
+pub use event::{Observation, ObservationEvent, ObservationOrigin, ScanWarning};
 pub use fanotify::{FanotifyStats, FanotifyWatcher};
 pub use model_updater::{DefaultModelUpdater, ModelDelta, ModelUpdater};
 pub use procfs_scanner::ProcfsScanner;
