@@ -222,9 +222,6 @@ impl Prefetcher for ReadPrefetcher {
     }
 }
 
-// Backward-compatible alias.
-pub type PosixFadvisePrefetcher = ReadPrefetcher;
-
 // ---------------------------------------------------------------------------
 // ReadaheadPrefetcher — readahead(2) syscall (no user-space buffer copy)
 // ---------------------------------------------------------------------------

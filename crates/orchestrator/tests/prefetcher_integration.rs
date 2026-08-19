@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use orchestrator::{MapSegment, PosixFadvisePrefetcher, PrefetchPlan, Prefetcher, Stores};
+use orchestrator::{MapSegment, PrefetchPlan, Prefetcher, ReadPrefetcher, Stores};
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -19,7 +19,7 @@ async fn prefetcher_reports_failures_for_missing_file() {
         budget_bytes: 4096,
     };
 
-    let prefetcher = PosixFadvisePrefetcher::new(1);
+    let prefetcher = ReadPrefetcher::new(1);
     let report = prefetcher.execute(&plan, &stores).await;
 
     assert_eq!(report.num_maps, 0);
