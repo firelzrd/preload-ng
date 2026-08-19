@@ -5,10 +5,14 @@ layout, runtime design, contracts, and how to work on the codebase.
 
 ## Repository layout
 
-- `crates/cli` — binary entrypoint and CLI parsing.
+- `crates/cli` — binary entrypoint, CLI parsing, and the status socket server.
 - `crates/config` — configuration types + TOML loading/merging.
-- `crates/orchestrator` — core engine, model, prediction, planning, and
+- `crates/orchestrator` — core engine, model, prediction, planning, metrics, and
   persistence.
+- `crates/tui` — terminal UI, shared by `--tui` and `top`.
+- `crates/xtask` — benchmark and verification harness. **Not** in
+  `default-members`: it drops the page cache and needs root, so a bare
+  `cargo build` never selects it.
 - `docs/` — ADRs, example config, and the original 2006 thesis PDF.
 
 All crates are part of a Cargo workspace under `crates/`.
@@ -26,14 +30,38 @@ Each cycle follows this order:
 1. **Scan**: collect a stream of observation events (processes + maps + memstat).
 2. **Update**: update the model (exes, maps, markov edges, active set).
 3. **Predict**: compute exe and map scores for the next cycle.
-4. **Plan**: select maps to prefetch within a memory budget.
-5. **Prefetch**: execute the plan with `posix_fadvise`.
+4. **Plan**: select maps to prefetch within a memory budget, skipping any the
+   previous cycles found already cached.
+5. **Prefetch**: execute the plan with the selected backend.
+
+Each stage is timed separately and the results published in a
+[`StatusSnapshot`](#observability) at the end of every tick.
 
 The orchestrator exposes:
 
 - `PreloadEngine::tick()` — run one full cycle, no sleeping.
 - `PreloadEngine::run_until(cancel, control_rx)` — continuous loop with sleep
   pacing, autosave, and control events.
+
+### Observability
+
+`PreloadEngine` publishes a `StatusSnapshot` to a `tokio::sync::watch` channel
+at the end of every tick. That snapshot is the single representation of engine
+state; the TUI, the status socket, and the benchmarks all consume it, so there
+is one definition to keep correct rather than three.
+
+`watch` is the right shape: consumers only want the latest value, a slow
+consumer cannot stall the engine, and sending with no subscribers costs
+nothing, so ordinary operation pays no price for the mechanism existing.
+
+`status::build_snapshot` is a free function over borrowed state, so what a
+snapshot contains is unit-testable without constructing an engine.
+
+`metrics::AccuracyTracker` correlates what was prefetched against what fanotify
+subsequently saw opened. `ObservationEvent::MapSeen` is tagged with its origin
+for this reason: `/proc/[pid]/maps` means "currently mapped", fanotify means
+"just opened", and only the latter confirms a hit. Counting the former would
+credit preload-ng for the maps of processes that were already running.
 
 ### Runtime control (signals)
 
@@ -105,6 +133,41 @@ See `docs/config.example.toml` for a complete example.
 All tests should pass on Linux. The procfs test is required because Linux is the
 target platform.
 
+### Benchmarks (`cargo xtask`)
+
+Separate from `cargo test` because most of these drop the page cache, which
+needs root and slows the whole machine while they run.
+
+```bash
+cargo xtask gate              # fmt + clippy + tests. No root.
+cargo xtask verify-residency  # each backend actually makes pages resident
+cargo xtask bench backends    # throughput / CPU / residency comparison
+cargo xtask bench startup     # real cold-start cost, with and without preheating
+cargo xtask bench accuracy    # prediction learning curve on a synthetic workload
+cargo xtask bench compare A B # diff two saved runs
+cargo xtask residency --closure --drop-caches /usr/bin/ls   # diagnostic. No root
+                                                            # unless --drop-caches.
+```
+
+Conventions worth preserving when adding to it:
+
+- **Assert the cache is cold before measuring.** Without that check, a host
+  where `drop_caches` silently does nothing reports "100% resident, very fast"
+  as a pass. The threshold is deliberately loose (25%): on a live desktop,
+  running processes re-fault their mapped libraries within microseconds, so a
+  tight threshold blocks measurement entirely, while a cache that was not
+  dropped sits near 100%.
+- **Report residency next to throughput.** Ranked on speed alone, a backend
+  that does nothing wins.
+- **Median and MAD, not mean and stddev.** Cold-start timings carry occasional
+  large outliers. Differences inside the combined MAD are reported as "within
+  noise", never as improvements.
+- **Never drop something silently.** Skipped targets, removed metrics, and
+  partially-warm runs are all reported. A silently dropped metric makes a
+  regression look like "no change".
+- **`drop_caches` failing is a hard error**, never a fallback to a warm
+  measurement — the resulting numbers would be indistinguishable from real ones.
+
 ## Development setup
 
 1. Install `sqlx-cli`.
@@ -139,9 +202,11 @@ target platform.
   ```bash
   cargo fmt --check --all
   cargo check --workspace --all-features
-  cargo clippy --all-targets -- -D warnings
+  cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace --all-features
   ```
+
+  Or all of it at once: `cargo xtask gate`.
 
 ## Design references
 

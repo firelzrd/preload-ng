@@ -3,7 +3,7 @@
 The [preload-rs](https://github.com/arunanshub/preload-rs)-fork that I wanted.
 
 preload-ng is a daemon that monitors running processes, predicts which applications will be launched next using a Markov chain, and prefetches their binaries and shared libraries into the page cache.  
-This fork refines memory accounting, improves the prediction model, adds fanotify-based file monitoring, and makes prefetching reliable out of the box.
+This fork refines memory accounting, improves the prediction model, adds fanotify-based file monitoring, and makes prefetching reliable out of the box. It also adds the instrumentation to tell whether any of that is working: a terminal UI, a status socket, hit-rate metrics, and a `drop_caches`-based benchmark harness.
 
 ## Changes from upstream
 
@@ -24,10 +24,43 @@ This fork refines memory accounting, improves the prediction model, adds fanotif
 
 - **Denylist instead of allowlist for prefix defaults**: The original only prefetched files under `/usr/`, `/lib/`, and `/var/cache/`. Switched to a denylist that excludes `/proc/`, `/sys/`, `/dev/`, `/tmp/`, and `/run/`, allowing applications in `/home/`, `/opt/`, and other paths to be prefetched.
 - **fanotify file-open monitoring**: `/proc/[pid]/maps` only captures memory-mapped files. Added a `FAN_OPEN` watcher to discover files accessed via `read()` (icons, themes, configs, etc.). Falls back gracefully when `CAP_SYS_ADMIN` is unavailable.
+- **Mark every disk-backed filesystem, and follow mount changes**: a single `FAN_MARK_FILESYSTEM` on `/` is a superblock-scoped mark, so nothing on another device — an external drive, a snap's squashfs — is ever observed. Mark targets are now chosen from the kernel's own `nodev` classification in `/proc/filesystems` instead of a hand-written denylist, and a marker thread follows `/proc/self/mountinfo` so devices mounted after startup are picked up. On the development host this took the number of monitored filesystems from 1 to 10. `fanotify_mark(2)` rejects `O_PATH` descriptors — the check is inside `fdget()`, not in fanotify's own code — so mount points are opened `O_RDONLY` on a throwaway thread with a timeout, which keeps an unresponsive FUSE mount from stalling the marker.
+- **`FAN_UNLIMITED_QUEUE` and an overflow counter**: the default 16384-event queue silently dropped events, leaving holes in the observations with no log or metric to show for it.
+
+### Observability
+
+Nothing measured whether prefetching helped. `TickReport` was logged once under
+`--once` and discarded during normal operation, and `SIGUSR1` printed four
+counters.
+
+- **`StatusSnapshot` published every cycle**: a single serde-capable
+  representation of engine state — per-stage timings, memory and budget,
+  counters, top predictions, admission and fanotify statistics — sent to a
+  `tokio::sync::watch` channel. The TUI, the status socket, and the benchmarks
+  all read it, so there is one definition rather than three.
+- **Prefetch hit-rate metrics**: correlates what was prefetched against what
+  fanotify subsequently saw opened. *precision* = of the files warmed, how many
+  were used; *recall* = of the eligible files opened, how many had been warmed.
+  Recall's denominator is restricted to paths the admission policy accepts,
+  otherwise `/proc` reads inflate it structurally and the metric stops moving.
+  When fanotify is unavailable it reports "unavailable" rather than 0%, because
+  "cannot measure" and "nothing hit" are different facts.
+- **Terminal UI**: `preload-ng --tui` runs the daemon with the UI attached;
+  `preload-ng top` attaches to one already running. Both render the same code,
+  so the two cannot drift apart.
+- **Status socket**: newline-delimited JSON at `/run/preload-ng/status.sock`
+  (mode 0600 inside a 0700 directory — it lists the paths of running
+  executables). Any line-reading tool can consume it.
+- **`cargo xtask` benchmark harness**: `drop_caches`-based measurement of
+  backend correctness, backend performance, real application cold-start cost,
+  and the prediction learning curve. Kept out of `cargo test` because it needs
+  root and disturbs the whole machine.
 
 ### Reliable prefetching
 
+- **Chunk hint syscalls to the device readahead window**: `readahead(2)` and `madvise(MADV_WILLNEED)` both reach `force_page_cache_ra()`, which *clamps* an oversized request to `max(bdi->io_pages, ra->ra_pages)` rather than splitting it (`mm/readahead.c`). A single call for a whole file therefore reads only the first window — measured at 128 KiB on a host with `read_ahead_kb=4`, `max_sectors_kb=128`. Verified with the harness: before the fix both backends moved residency from 4.8% only to 9.3%, while `read()` reached 100%. Since `auto` picks `readahead` first, the default configuration was prefetching almost nothing. Both backends now walk the range in window-sized steps, reading the window from sysfs and caching it per device. After the fix all three backends reach 100% residency and `readahead` is 4.4x faster than `read` (1463 vs 333 MiB/s) with less CPU.
 - **Switchable prefetch backends**: The original used `posix_fadvise(WILLNEED)`, an async hint the kernel may ignore under memory pressure. Now offers three backends—`readahead(2)` (async, no userspace buffer copy), `mmap+madvise(MADV_WILLNEED)`, and 128 KiB chunked `read()` (guaranteed page-cache fill)—with an `auto` mode (default) that probes and selects the fastest available. All backends apply `POSIX_FADV_SEQUENTIAL` for readahead optimization.
+- **Skip re-checking maps known to be cached**: `mincore` prevents redundant I/O, but the check itself costs an mmap/mincore/munmap round trip per map (~14us). Measured on a trained model, that was 90.2ms of a 129.6ms cycle spent confirming that all 6448 planned maps were already resident and fetching nothing. Residency observations are now remembered for `residency_ttl_cycles` (default 5) and dropped early whenever available memory falls by more than 12.5%, since eviction only happens under pressure. Cycle cost fell to 29.2ms.
 - **Skip cached pages via mincore(2)**: Before prefetching, pages already resident in memory are detected and skipped, eliminating redundant I/O.
 - **Purge stale maps on prefetch failure**: When a prefetch fails, the file is checked for existence and removed from the store if missing. Prevents accumulation of obsolete entries after package updates.
 - **Purge maps denied by mapprefix policy on startup**: Maps persisted in the state DB were loaded unconditionally, so changing the mapprefix exclusion list had no effect until prefetch failure. Now the admission policy is applied immediately after restoring the snapshot.

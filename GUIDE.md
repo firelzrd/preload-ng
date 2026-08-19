@@ -37,7 +37,76 @@ so program startup feels faster. It is designed for Linux systems.
 - `--once` Run a single tick and exit.
 - `--no-persist` Disable persistence entirely.
 - `--no-prefetch` Disable prefetch I/O (observe/predict only).
+- `--tui` Run the daemon with an attached terminal UI (see below).
+- `--status-socket PATH` Override the status socket path.
 - `-v, --verbose` Increase log verbosity (`-v`, `-vv`, `-vvv`).
+
+Subcommand:
+
+- `top` Attach to an already-running daemon and watch it (see below).
+
+## Watching what it is doing
+
+preload-ng has a terminal UI. Two ways in:
+
+```bash
+# Run the daemon with the UI attached. Logs go to the UI's log pane.
+preload-ng --tui
+
+# Attach to a daemon that is already running (e.g. under systemd).
+preload-ng top
+```
+
+Both show the same screen:
+
+```
+┌ status ──────────────────────────────────────────────────────────────────┐
+│preload-ng  v0.3.4  uptime 00:01:05  cycle 5s  backend readahead  tick #14│
+┌ memory ──────────────────────────────────────────────────────────────────┐
+│█████████████████████████used 18.4 GiB / 30.7 GiB  avail 12.2 GiB         │
+│██          plan 224.7 MiB / budget 10.1 GiB  fetched 0 B  already cached │
+┌ model ───────────────────────────────────────────────────────────────────┐
+│exes 151  maps 7760  cand 149→76  edges 11325  active 151  mounts 10      │
+┌ tick timings ────────────────┐┌ prefetch accuracy ───────────────────────┐
+│scan     ██████████    10.0 ms││precision  100.0%   wasted 0 B            │
+│update   ████████████  17.5 ms││  ██                                      │
+│prefetch ████           7.6 ms││recall      32.4%                         │
+│total                  36.6 ms││hits 38/38   covered 948/2926             │
+```
+
+Keys: `q` quit, `p` pause the display, `s` save state now, `r` reload config.
+`s` and `r` only work with `--tui`; `top` is read-only and says so on screen.
+
+### Reading the numbers
+
+- **plan / fetched / already cached** — how much the planner selected, how much
+  of it actually had to come off disk, and how much was in the page cache
+  already. A large "already cached" share means the page cache is doing the work
+  and preload-ng has little to add right now.
+- **cand N→M** — how many maps scored above zero, and how many of those made it
+  into the plan. If the two are equal while the budget still has room, the
+  predictor is what limits the plan, not the memory budget.
+- **precision** — of the files preload-ng warmed, how many were then opened.
+- **recall** — of the eligible files that were opened, how many had been warmed.
+  This is the one that says whether preload-ng is earning its keep.
+- **unavailable** in the accuracy pane means file-open events are not being
+  observed at all — fanotify needs `CAP_SYS_ADMIN`. It is not the same as 0%,
+  so it is shown differently.
+
+### The status socket
+
+`top` reads a Unix socket that the daemon opens at
+`/run/preload-ng/status.sock` (as root) or
+`$XDG_RUNTIME_DIR/preload-ng/status.sock`. It carries the paths of running
+executables, so it is created mode 0600 inside a 0700 directory — run `top` as
+the same user as the daemon. Disable it with `status_socket = false`.
+
+The protocol is newline-delimited JSON, one snapshot per cycle, so anything that
+reads lines can consume it:
+
+```bash
+sudo socat - UNIX-CONNECT:/run/preload-ng/status.sock | jq .accuracy
+```
 
 ## Configuration file locations and precedence
 
@@ -101,6 +170,14 @@ Example: `memavailable = 90` means the planner can use 90% of available memory.
   disables caching.
 - `policy_cache_capacity`: Max number of cached rejection entries. `0` disables
   caching.
+- `residency_ttl_cycles`: How many cycles to trust a "this map is already
+  cached" observation before checking again. Checking costs an
+  mmap/mincore/munmap round trip per map, and on a machine with spare memory
+  nearly every candidate is already resident, so re-checking all of them every
+  cycle can dominate the cycle's cost. The memory of it is dropped early
+  whenever available memory falls noticeably, since that is when eviction
+  actually happens. `0` re-checks every cycle.
+- `status_socket`: Expose runtime status on a Unix socket for `preload-ng top`.
 
 ### `[persistence]`
 
@@ -131,7 +208,7 @@ Example: `memavailable = 90` means the planner can use 90% of available memory.
 
 ## Operational notes and safety
 
-- **Linux only:** uses `/proc` and `posix_fadvise`.
+- **Linux only:** uses `/proc`, `fanotify`, and `readahead(2)`/`madvise(2)`.
 - **Prefetching uses disk I/O:** it can increase I/O load on slow disks. Tune
   `prefetch_concurrency` and memory budget to fit your system.
 - **Permissions:** prefetch uses `posix_fadvise` on files; lack of permission can
@@ -144,3 +221,13 @@ Example: `memavailable = 90` means the planner can use 90% of available memory.
 - **No maps admitted**: check `minsize`, `exeprefix`, and `mapprefix` rules.
 - **No state DB**: defaults to `~/.cache/preload-ng/state.db`. Override with
   `state_path` or `--state`.
+- **`preload-ng top` says "no status socket"**: the daemon is not running, or
+  it was started with `status_socket = false`. If it says "permission denied",
+  the daemon is running as a different user — run `top` as that user.
+- **Accuracy shows "unavailable"**: file-open events are not being observed.
+  fanotify needs `CAP_SYS_ADMIN`; run the daemon as root. Without it preload-ng
+  still works from `/proc/[pid]/maps`, but it cannot measure its own hit rate.
+- **Nothing is being prefetched (`fetched 0 B` every cycle)**: everything the
+  planner selected is already in the page cache. On a machine with plenty of
+  free memory this is the normal steady state, and it means the page cache is
+  already holding what you need.

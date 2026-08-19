@@ -51,6 +51,19 @@ prefetch_concurrency = 1
 policy_cache_ttl = 300
 # Max number of cached rejection entries. 0 disables caching.
 policy_cache_capacity = 1024
+# How many cycles to trust a "this map is already cached" observation.
+# Confirming residency costs an mmap/mincore/munmap round trip per map (~14us),
+# and on a machine with spare memory nearly every candidate is already resident,
+# so re-checking them all every cycle dominates the cost of a cycle. The memory
+# of it is dropped early whenever available memory falls noticeably, since that
+# is when eviction actually happens. 0 re-checks every cycle.
+residency_ttl_cycles = 5
+# Expose runtime status on a Unix socket so `preload-ng top` can attach.
+# The socket lists the paths of running executables, so it is created mode 0600
+# inside a 0700 directory:
+#   /run/preload-ng/status.sock            (running as root)
+#   $XDG_RUNTIME_DIR/preload-ng/status.sock (otherwise)
+status_socket = true
 
 [persistence]
 # Path to the state database.
