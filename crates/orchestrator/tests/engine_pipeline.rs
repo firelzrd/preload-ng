@@ -8,7 +8,7 @@ use orchestrator::observation::{
     Scanner,
 };
 use orchestrator::persistence::{NoopRepository, SqliteRepository};
-use orchestrator::prediction::{Prediction, Predictor};
+use orchestrator::prediction::Predictor;
 use orchestrator::prefetch::{
     GreedyPrefetchPlanner, NoopPrefetcher, PrefetchPlan, PrefetchReport, Prefetcher,
 };
@@ -38,21 +38,34 @@ struct PathScorePredictor {
 }
 
 impl Predictor for PathScorePredictor {
-    fn predict(&self, stores: &orchestrator::stores::Stores) -> Prediction {
-        let mut prediction = Prediction::default();
+    fn score_exes(
+        &mut self,
+        stores: &orchestrator::stores::Stores,
+        _delta: &orchestrator::observation::ModelDelta,
+    ) -> rustc_hash::FxHashMap<orchestrator::domain::ExeId, half::f16> {
+        // このダブルは map を直接狙うためのものだったが、trait は exe しか
+        // 出せなくなった。map に付けたいスコアを、その map を使う exe へ
+        // 付け替える。`derive_map_scores` が同じ値を map へ戻す
+        // （exe が 1 つなら 1 - (1 - s) = s）。
+        let mut exe_scores = rustc_hash::FxHashMap::default();
         for (map_id, map) in stores.maps.iter() {
-            if let Some(score) = self
+            let Some(score) = self
                 .scores
                 .iter()
                 .find(|(path, _)| path == &map.path)
                 .map(|(_, score)| *score)
-            {
-                prediction
-                    .map_scores
-                    .insert(map_id, half::f16::from_f32(score));
+            else {
+                continue;
+            };
+            for exe_id in stores.exe_maps.exes_for_map(map_id) {
+                exe_scores.insert(exe_id, half::f16::from_f32(score));
             }
         }
-        prediction
+        exe_scores
+    }
+
+    fn name(&self) -> &str {
+        "path-score"
     }
 }
 

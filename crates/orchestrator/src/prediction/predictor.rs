@@ -1,16 +1,66 @@
 #![forbid(unsafe_code)]
 
-use crate::domain::{ExeId, MarkovState};
+use crate::domain::{ExeId, MapId, MarkovState};
 use crate::math::fast_exp_neg;
-use crate::prediction::Prediction;
+use crate::observation::ModelDelta;
 use crate::stores::Stores;
 use config::Config;
 use half::f16;
 use rustc_hash::FxHashMap;
 
 pub trait Predictor: Send + Sync {
-    /// Produce exe and map scores for the next cycle.
-    fn predict(&self, stores: &Stores) -> Prediction;
+    /// 各 exe が次のサイクルで必要になる確率。
+    ///
+    /// `delta` はこの tick で何が変わったか。`Stores` を読めない実装
+    /// （プロセス外の予測器）が自前のモデルを保つための唯一の入力なので、
+    /// 全体状態とは別に渡す。`&Stores` を読める実装は無視してよい。
+    ///
+    /// map のスコアはここでは出さない。exe スコアからの導出は
+    /// [`derive_map_scores`] が引き受ける。
+    fn score_exes(&mut self, stores: &Stores, delta: &ModelDelta) -> FxHashMap<ExeId, f16>;
+
+    /// 診断用の名前。実際に動いている実装を status に出すため。
+    fn name(&self) -> &str;
+}
+
+/// exe スコアから map スコアを導く。
+///
+/// `map_score = 1 - Π(1 - exe_score)` を、その map を使う exe 全体で畳む
+/// （「どれか 1 つでも必要になる確率」）。
+///
+/// これを [`Predictor`] から外に出しているのは、**予測アルゴリズムに一切依存
+/// しない機械的な変換**だから。どの予測器でも同じ式になるので、実装ごとに
+/// 書き直す理由がない。加えて、プロセス外の予測器に map まで返させると
+/// `MapKey`（パス + オフセット + 長さ）を線に載せることになり、契約が跳ね上がる。
+/// exe スコアだけ受け取ってここで導けば、線に載るのはパスと数値だけで済む。
+///
+/// 4 レーンの並列アキュムレータを使うのは、多数の exe に紐づく map で
+/// コンパイラが自動ベクトル化できるようにするため。
+pub fn derive_map_scores(
+    stores: &Stores,
+    exe_scores: &FxHashMap<ExeId, f16>,
+) -> FxHashMap<MapId, f16> {
+    let mut map_scores =
+        FxHashMap::with_capacity_and_hasher(stores.maps.iter().count(), Default::default());
+
+    for (map_id, _map) in stores.maps.iter() {
+        let mut acc = [1.0f32; 4];
+        let mut lane = 0usize;
+        for exe_id in stores.exe_maps.exes_for_map(map_id) {
+            let exe_score = exe_scores
+                .get(&exe_id)
+                .copied()
+                .unwrap_or(f16::ZERO)
+                .to_f32();
+            acc[lane] *= 1.0 - exe_score;
+            lane = (lane + 1) & 3;
+        }
+        let not_needed = acc[0] * acc[1] * acc[2] * acc[3];
+        let needed = (1.0 - not_needed).clamp(0.0, 1.0);
+        map_scores.insert(map_id, f16::from_f32(needed));
+    }
+
+    map_scores
 }
 
 #[derive(Debug, Clone)]
@@ -77,7 +127,9 @@ impl MarkovPredictor {
 }
 
 impl Predictor for MarkovPredictor {
-    fn predict(&self, stores: &Stores) -> Prediction {
+    fn score_exes(&mut self, stores: &Stores, _delta: &ModelDelta) -> FxHashMap<ExeId, f16> {
+        // Markov 予測器は全体状態から毎回計算し直すので、差分は使わない。
+        // 差分が要るのは自前の累積を持つ実装（プロセス外の予測器）。
         // Pre-cache running state to avoid repeated store lookups per edge.
         let running: FxHashMap<ExeId, bool> = stores
             .exes
@@ -118,11 +170,11 @@ impl Predictor for MarkovPredictor {
             }
         }
 
-        let mut prediction = Prediction::default();
+        let mut exe_scores = FxHashMap::with_capacity_and_hasher(running.len(), Default::default());
 
         for (exe_id, exe) in stores.exes.iter() {
             if exe.running {
-                prediction.exe_scores.insert(exe_id, f16::ZERO);
+                exe_scores.insert(exe_id, f16::ZERO);
             } else {
                 let markov_needed = not_needed
                     .get(&exe_id)
@@ -137,32 +189,15 @@ impl Predictor for MarkovPredictor {
                 // Minimum score ensures all observed exes are prefetch candidates.
                 // Budget and sort order ensure high-confidence predictions come first.
                 let needed = markov_needed.max(base_prob).max(1e-6);
-                prediction.exe_scores.insert(exe_id, f16::from_f32(needed));
+                exe_scores.insert(exe_id, f16::from_f32(needed));
             }
         }
 
-        // Map scores derived from exe scores (Pr map needed).
-        // Uses 4-lane parallel accumulators so the compiler can
-        // auto-vectorize the reduction for maps with many linked exes.
-        for (map_id, _map) in stores.maps.iter() {
-            let mut acc = [1.0f32; 4];
-            let mut lane = 0usize;
-            for exe_id in stores.exe_maps.exes_for_map(map_id) {
-                let exe_score = prediction
-                    .exe_scores
-                    .get(&exe_id)
-                    .copied()
-                    .unwrap_or(f16::ZERO)
-                    .to_f32();
-                acc[lane] *= 1.0 - exe_score;
-                lane = (lane + 1) & 3;
-            }
-            let not_needed = acc[0] * acc[1] * acc[2] * acc[3];
-            let needed = (1.0 - not_needed).clamp(0.0, 1.0);
-            prediction.map_scores.insert(map_id, f16::from_f32(needed));
-        }
+        exe_scores
+    }
 
-        prediction
+    fn name(&self) -> &str {
+        "markov"
     }
 }
 
@@ -170,6 +205,7 @@ impl Predictor for MarkovPredictor {
 mod tests {
     use super::*;
     use crate::domain::{ExeKey, MapSegment, MarkovState};
+    use crate::observation::ModelDelta;
     use crate::stores::{EdgeKey, Stores};
     use config::Config;
     use proptest::prelude::*;
@@ -239,16 +275,17 @@ mod tests {
 
             let mut config = Config::default();
             config.model.use_correlation = use_correlation;
-            let predictor = MarkovPredictor::new(&config);
-            let prediction = predictor.predict(&stores);
+            let mut predictor = MarkovPredictor::new(&config);
+            let exe_scores = predictor.score_exes(&stores, &ModelDelta::default());
+            let map_scores = derive_map_scores(&stores, &exe_scores);
 
-            for score in prediction.exe_scores.values() {
+            for score in exe_scores.values() {
                 let s = score.to_f32();
                 prop_assert!(!s.is_nan());
                 prop_assert!((0.0..=1.0).contains(&s));
             }
 
-            for score in prediction.map_scores.values() {
+            for score in map_scores.values() {
                 let s = score.to_f32();
                 prop_assert!(!s.is_nan());
                 prop_assert!((0.0..=1.0).contains(&s));

@@ -22,7 +22,9 @@ pub use observation::{
 };
 pub use observation::{CompositeScanner, FanotifySource, PluginConfig, PluginSource};
 pub use persistence::{NoopRepository, SqliteRepository, StateRepository, StoresSnapshot};
-pub use prediction::{MarkovPredictor, Prediction, PredictionSummary, Predictor};
+pub use prediction::{
+    MarkovPredictor, Prediction, PredictionSummary, Predictor, derive_map_scores,
+};
 pub use prefetch::{
     ConcurrentPrefetcher, FetchStrategy, GreedyPrefetchPlanner, MadviseStrategy, NoopPrefetcher,
     PrefetchPlan, PrefetchPlanner, PrefetchRegistry, PrefetchReport, Prefetcher, ReadStrategy,

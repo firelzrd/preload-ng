@@ -161,7 +161,16 @@ impl PreloadEngine {
 
         let stage = Instant::now();
         let prediction = if self.config.system.dopredict {
-            self.services.predictor.predict(&self.stores)
+            // 予測器は exe のスコアだけを出す。map への伝播はアルゴリズムに
+            // 依存しない機械的な変換なので、実装ごとに書き直させない。
+            let exe_scores = self
+                .services
+                .predictor
+                .score_exes(&self.stores, &model_delta);
+            Prediction {
+                map_scores: crate::prediction::derive_map_scores(&self.stores, &exe_scores),
+                exe_scores,
+            }
         } else {
             Prediction::default()
         };
@@ -694,9 +703,17 @@ mod tests {
     }
 
     impl Predictor for Recording {
-        fn predict(&self, _stores: &Stores) -> Prediction {
+        fn score_exes(
+            &mut self,
+            _stores: &Stores,
+            _delta: &ModelDelta,
+        ) -> rustc_hash::FxHashMap<crate::domain::ExeId, half::f16> {
             self.record();
-            Prediction::default()
+            Default::default()
+        }
+
+        fn name(&self) -> &str {
+            "recording"
         }
     }
 
