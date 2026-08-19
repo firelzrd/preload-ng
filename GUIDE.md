@@ -157,7 +157,11 @@ Example: `memavailable = 90` means the planner can use 90% of available memory.
 
 ### `[system]`
 
-- `doscan`: Enable or disable scanning of running processes.
+- `doscan`: Include `/proc` scanning as an observation source. Turning it off
+  no longer disables observation altogether — with `fanotify = true` the daemon
+  runs on file-open events alone, which is a valid (and much cheaper)
+  configuration. With both off there are no sources at all, and the daemon says
+  so rather than pretending to work.
 - `dopredict`: Enable or disable prediction (planning still runs).
 - `autosave`: Default autosave interval (seconds) if persistence is enabled.
 - `exeprefix`: Allowed/denied executable prefixes. Use `!/path` to deny; the
@@ -165,7 +169,10 @@ Example: `memavailable = 90` means the planner can use 90% of available memory.
 - `mapprefix`: Allowed/denied map prefixes (same matching rules as `exeprefix`).
 - `sortstrategy`: `none | path | block | inode`.
 - `prefetch_concurrency`: Number of parallel prefetch workers. Omit the field
-  for auto (CPU cores). `0` disables prefetch entirely.
+  for auto (CPU cores). `0` disables prefetch entirely. Values above 1 now
+  actually work: until 2026-08-20 the executor discarded all but
+  `1/concurrency` of each plan, so anything other than the default of 1 made
+  prefetching worse.
 - `policy_cache_ttl`: Cache admission rejections for this many seconds. `0`
   disables caching.
 - `policy_cache_capacity`: Max number of cached rejection entries. `0` disables

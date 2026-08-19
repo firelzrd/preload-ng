@@ -21,8 +21,11 @@ memtotal = -5
 memavailable = 95
 
 [system]
-# Enable scanning and prediction.
+# Include /proc scanning as an observation source.
+# Setting this to false with fanotify = true runs the daemon on file-open
+# events alone, which is a valid and much cheaper configuration.
 doscan = true
+# Enable prediction.
 dopredict = true
 # Autosave interval in seconds.
 autosave = 3600

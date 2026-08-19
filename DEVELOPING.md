@@ -92,12 +92,29 @@ prediction.
 All core behavior is behind small traits so components can be swapped in tests
 or future features.
 
-- `Scanner`: produces `ObservationEvent` streams (default: procfs scanner).
+- `Scanner`: produces `ObservationEvent` streams. The default,
+  `CompositeScanner`, holds a `Vec<Box<dyn ObservationSource>>` and frames
+  their output.
+  - `ObservationSource`: one way of observing. `ProcfsSource` walks `/proc`;
+    `FanotifySource` drains the `FAN_OPEN` watcher. They are peers, so any
+    combination is a valid configuration, and a source failing is a
+    `ScanWarning`, not a dead daemon.
+  - `MemStat` is deliberately **not** a source. It answers "how much memory is
+    there", not "what did processes do", and the planner needs it to produce a
+    budget — as a source it would disappear in a fanotify-only configuration
+    and take prefetching with it. `CompositeScanner` reads it directly.
 - `AdmissionPolicy`: decides which exes/maps enter the model.
 - `ModelUpdater`: mutates stores given observations + admission policy.
 - `Predictor`: produces exe/map scores (default: Markov predictor).
 - `PrefetchPlanner`: converts scores + memstat into a prefetch plan.
-- `Prefetcher`: executes a plan (default: `posix_fadvise`).
+- `Prefetcher`: executes a plan. `ConcurrentPrefetcher<S>` owns concurrency,
+  the mincore pass, and report assembly; `NoopPrefetcher` accepts a plan and
+  does nothing.
+  - `FetchStrategy`: the syscall itself, and nothing else. `ReadaheadStrategy`,
+    `MadviseStrategy`, `ReadStrategy`. Adding a backend means writing this one
+    trait impl. `wants_uncached_ranges()` lets madvise keep its fused
+    mmap+mincore rather than being handed pre-filtered ranges and mapping
+    twice.
 - `StateRepository`: persists snapshots (default: SQLite).
 - `Clock`: abstracts time/sleep for deterministic tests.
 
