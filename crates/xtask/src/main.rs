@@ -1,0 +1,384 @@
+#![deny(unsafe_code)]
+
+//! preload-ng のベンチ／検証ハーネス。
+//!
+//! **多くのサブコマンドはページキャッシュを落とすので root が要り、実行中は
+//! システム全体が一時的に遅くなる。** そのため通常の `cargo test` からは切り離して
+//! あり、`cargo xtask <cmd>` で明示的に呼ぶ形にしてある。
+//!
+//! 測るものの役割分担:
+//!
+//! - `verify-residency` — 各バックエンドが本当にページキャッシュを埋めるか。
+//!   正当性の検査であって性能の比較ではない。
+//! - `bench backends` — 埋めることを確認した上で、発行時間・CPU・スループットを
+//!   比較する。`auto` の選択が妥当かを判断する材料。
+//! - `bench startup` — 実アプリのコールドスタートで prefetch が稼げる**上限**。
+//! - `bench accuracy` — preload-ng の予測がその上限のどれだけを実際に取れているか。
+//! - `bench compare` — 2 つの記録の差分。ノイズ幅を超えた変化だけを有意と呼ぶ。
+
+mod bench;
+mod cache;
+mod prefetch_harness;
+mod report;
+mod stats;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use report::{HostInfo, Report};
+use stats::Summary;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// 既定の計測対象候補。`--version` を受け付けないものは自動的に除外され、
+/// 除外したことはレポートに残る。
+const DEFAULT_STARTUP_CANDIDATES: &[&str] = &[
+    "ls", "grep", "sed", "awk", "python3", "node", "git", "cargo", "rustc", "ffmpeg", "convert",
+    "gcc", "clang", "vim", "nano",
+];
+
+/// バックエンド比較に使う既定コーパス。ある程度の総量がないと、1 回の計測が
+/// 短すぎてノイズに埋もれる。
+const DEFAULT_CORPUS_DIRS: &[&str] = &["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"];
+
+#[derive(Parser)]
+#[command(about, long_about, version)]
+struct Cli {
+    /// Where to store benchmark result files.
+    #[arg(long, default_value = "bench/results", global = true)]
+    results_dir: PathBuf,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run fmt + clippy + tests. Needs no root and is safe to run any time.
+    Gate,
+
+    /// Check that every prefetch backend actually makes pages resident.
+    ///
+    /// Needs root (drops the page cache).
+    VerifyResidency {
+        /// Number of files to use from the corpus.
+        #[arg(long, default_value_t = 40)]
+        files: usize,
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
+    },
+
+    #[command(subcommand)]
+    Bench(BenchCommands),
+}
+
+#[derive(Subcommand)]
+enum BenchCommands {
+    /// Compare prefetch backends on throughput, CPU, and residency.
+    ///
+    /// Needs root (drops the page cache).
+    Backends {
+        #[arg(long, default_value_t = 3)]
+        trials: usize,
+        #[arg(long, default_value_t = 60)]
+        files: usize,
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
+    },
+
+    /// Measure real application cold-start cost with and without preheating.
+    ///
+    /// Needs root (drops the page cache).
+    Startup {
+        #[arg(long, default_value_t = 5)]
+        trials: usize,
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
+        /// Binaries to measure. Defaults to a probe of common tools.
+        #[arg(long)]
+        target: Vec<String>,
+    },
+
+    /// Diff two saved result files.
+    ///
+    /// Needs no root.
+    Compare { before: PathBuf, after: PathBuf },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Gate => gate(),
+        Commands::VerifyResidency { files, concurrency } => {
+            verify_residency(files, concurrency).await
+        }
+        Commands::Bench(BenchCommands::Backends {
+            trials,
+            files,
+            concurrency,
+        }) => bench_backends(trials, files, concurrency, &cli.results_dir).await,
+        Commands::Bench(BenchCommands::Startup {
+            trials,
+            concurrency,
+            target,
+        }) => bench_startup(trials, concurrency, &target, &cli.results_dir).await,
+        Commands::Bench(BenchCommands::Compare { before, after }) => compare(&before, &after),
+    }
+}
+
+fn gate() -> Result<()> {
+    for (label, args) in [
+        ("fmt", vec!["fmt", "--check", "--all"]),
+        (
+            "clippy",
+            vec![
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        ("test", vec!["test", "--workspace", "--all-features"]),
+    ] {
+        println!("== {label} ==");
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(&args)
+            .status()
+            .with_context(|| format!("failed to run cargo {label}"))?;
+        if !status.success() {
+            bail!("cargo {label} failed with {status}");
+        }
+    }
+    println!("\ngate passed");
+    Ok(())
+}
+
+async fn verify_residency(files: usize, concurrency: usize) -> Result<()> {
+    let corpus = collect_corpus(files)?;
+    println!(
+        "verifying {} backends against {} files\n",
+        prefetch_harness::BENCHMARKED_BACKENDS.len(),
+        corpus.len()
+    );
+
+    let results = bench::residency::run(&corpus, concurrency).await?;
+    print!("{}", bench::residency::render(&results));
+    bench::residency::verdict(&results)
+}
+
+async fn bench_backends(
+    trials: usize,
+    files: usize,
+    concurrency: usize,
+    results_dir: &std::path::Path,
+) -> Result<()> {
+    let corpus = collect_corpus(files)?;
+    println!("comparing backends over {} files\n", corpus.len());
+
+    let measurements = bench::backends::run(&corpus, trials, concurrency).await?;
+    print!("{}", bench::backends::render(&measurements));
+
+    let mut metrics = BTreeMap::new();
+    for m in &measurements {
+        metrics.insert(format!("{}.issue_secs", m.backend), m.issue_secs);
+        metrics.insert(format!("{}.residency", m.backend), m.residency);
+        metrics.insert(format!("{}.cpu_secs", m.backend), m.cpu_secs);
+        metrics.insert(format!("{}.mib_per_sec", m.backend), m.issue_mbps);
+    }
+
+    let mut notes = vec![format!("corpus: {} files", corpus.len())];
+    match bench::backends::recommended(&measurements) {
+        Some(best) => notes.push(format!("fastest usable backend: {}", best.backend)),
+        None => notes.push("no backend filled the page cache".to_string()),
+    }
+
+    let path = save(results_dir, "backends", metrics, notes)?;
+    println!("\nsaved to {}", path.display());
+    Ok(())
+}
+
+async fn bench_startup(
+    trials: usize,
+    concurrency: usize,
+    requested: &[String],
+    results_dir: &std::path::Path,
+) -> Result<()> {
+    let (targets, skipped) = if requested.is_empty() {
+        bench::startup::discover(DEFAULT_STARTUP_CANDIDATES)
+    } else {
+        let names: Vec<&str> = requested.iter().map(String::as_str).collect();
+        bench::startup::discover(&names)
+    };
+
+    // 除外を黙って落とすと、何を測ったのか後から分からなくなる。
+    for reason in &skipped {
+        println!("skipped {reason}");
+    }
+    if targets.is_empty() {
+        bail!(
+            "no measurable targets. Every candidate was skipped; see the lines above. \
+             Pass --target NAME for a binary that exits quickly under --version."
+        );
+    }
+    println!(
+        "\nmeasuring {} targets, {trials} trials each\n",
+        targets.len()
+    );
+
+    let results = bench::startup::run(&targets, trials, concurrency).await?;
+    print!("{}", bench::startup::render(&results));
+
+    let mut metrics = BTreeMap::new();
+    for r in &results {
+        metrics.insert(format!("{}.cold_wall_secs", r.name), r.cold_wall);
+        metrics.insert(format!("{}.preheated_wall_secs", r.name), r.preheated_wall);
+        metrics.insert(format!("{}.cold_majflt", r.name), r.cold_majflt);
+        metrics.insert(format!("{}.preheated_majflt", r.name), r.preheated_majflt);
+    }
+
+    let mut notes: Vec<String> = skipped.iter().map(|s| format!("skipped {s}")).collect();
+    notes.push(
+        "preheated = binary + full ldd closure warmed with readahead. This is the ceiling \
+         prefetching can buy, not preload-ng's prediction accuracy."
+            .to_string(),
+    );
+
+    let path = save(results_dir, "startup", metrics, notes)?;
+    println!("\nsaved to {}", path.display());
+    Ok(())
+}
+
+fn compare(before: &std::path::Path, after: &std::path::Path) -> Result<()> {
+    let before = Report::load(before)?;
+    let after = Report::load(after)?;
+    let comparison = report::compare(&before, &after);
+    print!("{}", report::render_comparison(&comparison));
+    Ok(())
+}
+
+fn save(
+    dir: &std::path::Path,
+    kind: &str,
+    metrics: BTreeMap<String, Summary>,
+    notes: Vec<String>,
+) -> Result<PathBuf> {
+    let report = Report {
+        kind: kind.to_string(),
+        timestamp: timestamp(),
+        git_describe: git_describe(),
+        host: HostInfo::collect(),
+        metrics,
+        notes,
+    };
+    report.save(dir)
+}
+
+fn timestamp() -> String {
+    let output = std::process::Command::new("date")
+        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        _ => "unknown-time".to_string(),
+    }
+}
+
+fn git_describe() -> String {
+    let output = std::process::Command::new("git")
+        .args(["describe", "--always", "--dirty"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// バックエンド比較用のコーパスを集める。
+///
+/// 共有ライブラリのディレクトリから、大きい順に `limit` 件。小さいファイルばかりだと
+/// 1 回の計測が短すぎてノイズに埋もれる。
+fn collect_corpus(limit: usize) -> Result<Vec<PathBuf>> {
+    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
+
+    for dir in DEFAULT_CORPUS_DIRS {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            // シンボリックリンクは実体と二重に数えられるので除く。
+            if !meta.is_file() || meta.len() < 256 * 1024 {
+                continue;
+            }
+            candidates.push((meta.len(), path));
+        }
+    }
+
+    if candidates.is_empty() {
+        bail!(
+            "found no shared libraries over 256 KiB in {DEFAULT_CORPUS_DIRS:?}. \
+             The backend benchmarks need a corpus large enough that one run is not \
+             dominated by measurement noise."
+        );
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.truncate(limit);
+    Ok(candidates.into_iter().map(|(_, path)| path).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corpus_is_sorted_largest_first_and_bounded() {
+        let corpus = collect_corpus(5).expect("this host has shared libraries");
+        assert!(corpus.len() <= 5);
+        assert!(!corpus.is_empty());
+
+        let sizes: Vec<u64> = corpus
+            .iter()
+            .map(|p| std::fs::metadata(p).unwrap().len())
+            .collect();
+        let mut sorted = sizes.clone();
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(sizes, sorted, "大きい順であること");
+        assert!(
+            sizes.iter().all(|&s| s >= 256 * 1024),
+            "小さすぎるファイルはノイズに埋もれるので含めない: {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn corpus_entries_are_distinct() {
+        let corpus = collect_corpus(20).unwrap();
+        let unique: std::collections::HashSet<_> = corpus.iter().collect();
+        assert_eq!(unique.len(), corpus.len(), "同じファイルを二重に数えない");
+    }
+
+    #[test]
+    fn timestamp_is_iso8601_utc() {
+        let ts = timestamp();
+        assert_ne!(ts, "unknown-time", "date が使えない環境");
+        assert!(ts.ends_with('Z'), "{ts}");
+        assert_eq!(ts.len(), 20, "{ts}");
+    }
+
+    #[test]
+    fn git_describe_returns_something() {
+        // リポジトリ内で走る前提。
+        assert_ne!(git_describe(), "", "空文字は保存名を壊す");
+    }
+}

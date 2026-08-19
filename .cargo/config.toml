@@ -1,2 +1,8 @@
 [build]
 rustflags = ["-C", "target-cpu=native"]
+
+[alias]
+# `cargo xtask <cmd>` — benchmark and verification harness.
+# Most subcommands drop the page cache and therefore need root; see
+# crates/xtask/src/main.rs for the list.
+xtask = "run --release -p xtask --"

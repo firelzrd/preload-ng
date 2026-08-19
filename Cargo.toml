@@ -5,6 +5,16 @@ members = [
     "crates/config",
     "crates/orchestrator",
     "crates/tui",
+    "crates/xtask",
+]
+# xtask drops the page cache and needs root. Keeping it out of default-members
+# means a bare `cargo build` or `cargo run` never selects it by accident;
+# it is reached explicitly via `cargo xtask` (see .cargo/config.toml).
+default-members = [
+    "crates/cli",
+    "crates/config",
+    "crates/orchestrator",
+    "crates/tui",
 ]
 
 [workspace.package]
@@ -25,7 +35,7 @@ serde_with = "3.16.1"
 toml_edit = { version = "0.25.0", features = ["serde"] }
 slotmap = "1.1.1"
 procfs = "0.18.0"
-nix = { version = "0.31.1", features = ["fanotify", "fs", "mman", "poll", "process", "signal", "user"] }
+nix = { version = "0.31.1", features = ["fanotify", "fs", "mman", "poll", "process", "resource", "signal", "user"] }
 sqlx = { version = "0.8.6", features = ["macros", "runtime-tokio", "sqlite"] }
 rkyv = { version = "0.8.14", features = ["bytecheck"] }
 moka = { version = "0.12.8", features = ["sync"] }

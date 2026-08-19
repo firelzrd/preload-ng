@@ -2,3 +2,6 @@
 .env
 dev.db
 /Cargo.lock
+# Benchmark output. Results are host-specific and regenerated on demand;
+# keeping them in git would invite comparing numbers from different machines.
+/bench/results
