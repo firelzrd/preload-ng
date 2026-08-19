@@ -4,6 +4,19 @@ Date: 2026-08-18
 Status: Draft（未コミット）
 Related: PR firelzrd/preload-ng#1 "Monitor mounted filesystems with fanotify"
 
+> **訂正 (2026-08-19)**: 本文書の前提 I4「`fanotify_mark` は O_PATH の dirfd を
+> そのまま受理する（`fanotify_user.c` に `FMODE_PATH` を弾く検査は存在しない）」は
+> **誤り**である。検査は fanotify 側ではなく `fdget()` の内部にある:
+> `fanotify_find_path` は dirfd を `fdget()` で解決し
+> (`fs/notify/fanotify/fanotify_user.c:1017`)、`fdget()` は
+> `__fget_light(fd, FMODE_PATH)` (`fs/file.c:1135`) として
+> `f_mode & FMODE_PATH` のファイルを弾く (`fs/file.c:1123`)。したがって O_PATH で
+> 開いた fd を渡すと `fanotify_mark` は必ず `EBADF` を返す。Linux 6.12 の実機で
+> `fanotify_mark(9, FAN_MARK_ADD|FAN_MARK_FILESYSTEM, FAN_OPEN, 11, NULL) = -1 EBADF`
+> を確認した。現在の実装は O_RDONLY で開き、FUSE のブロック対策は open を
+> 使い捨てスレッドに逃がして時間制限を掛ける方式に変更してある。
+> 詳細は `2026-08-19-observability-tui-bench-design.md` を参照。
+
 ## 背景
 
 `FanotifyWatcher` は `/` に対してのみ `FAN_MARK_FILESYSTEM` を張る（`crates/orchestrator/src/observation/fanotify_watcher.rs:56-72`）。`FAN_MARK_FILESYSTEM` は superblock 単位のマークなので、別デバイス上のマウント（外付け SSD 上の Steam ライブラリ、`/media` の NTFS ドライブ、snap の squashfs など）からはイベントが一切届かない。PR #1 はこれを問題視した提案で、動機は妥当である。

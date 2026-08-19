@@ -49,7 +49,11 @@ impl MarkovPredictor {
         let numerator = (t as f32 * ab_time as f32) - (a_time as f32 * b_time as f32);
         let denom =
             (a_time as f32 * b_time as f32 * (t - a_time) as f32 * (t - b_time) as f32).sqrt();
-        if denom == 0.0 { None } else { Some(numerator / denom) }
+        if denom == 0.0 {
+            None
+        } else {
+            Some(numerator / denom)
+        }
     }
 
     fn p_needed(
@@ -144,7 +148,12 @@ impl Predictor for MarkovPredictor {
             let mut acc = [1.0f32; 4];
             let mut lane = 0usize;
             for exe_id in stores.exe_maps.exes_for_map(map_id) {
-                let exe_score = prediction.exe_scores.get(&exe_id).copied().unwrap_or(f16::ZERO).to_f32();
+                let exe_score = prediction
+                    .exe_scores
+                    .get(&exe_id)
+                    .copied()
+                    .unwrap_or(f16::ZERO)
+                    .to_f32();
                 acc[lane] *= 1.0 - exe_score;
                 lane = (lane + 1) & 3;
             }
@@ -236,13 +245,13 @@ mod tests {
             for score in prediction.exe_scores.values() {
                 let s = score.to_f32();
                 prop_assert!(!s.is_nan());
-                prop_assert!(s >= 0.0 && s <= 1.0);
+                prop_assert!((0.0..=1.0).contains(&s));
             }
 
             for score in prediction.map_scores.values() {
                 let s = score.to_f32();
                 prop_assert!(!s.is_nan());
-                prop_assert!(s >= 0.0 && s <= 1.0);
+                prop_assert!((0.0..=1.0).contains(&s));
             }
         }
     }

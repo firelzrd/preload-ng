@@ -18,7 +18,12 @@ fn admits_exe_and_maps() {
     let mut stores = Stores::default();
 
     let exe_path: Arc<Path> = Arc::from(Path::new("/usr/bin/app"));
-    let map = MapSegment::from_arc(Arc::from(Path::new("/usr/lib/libfoo.so")), 0, config.model.minsize, 0);
+    let map = MapSegment::from_arc(
+        Arc::from(Path::new("/usr/lib/libfoo.so")),
+        0,
+        config.model.minsize,
+        0,
+    );
 
     let observation = vec![
         ObservationEvent::ObsBegin {

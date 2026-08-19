@@ -116,9 +116,7 @@ fn default_state_path() -> Option<std::path::PathBuf> {
     let cache_dir = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache"))
-        })?;
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
     Some(cache_dir.join("preload-ng").join("state.db"))
 }
 
@@ -166,13 +164,21 @@ fn build_prefetcher(config: &Config, no_prefetch: bool) -> Box<dyn Prefetcher> {
         PrefetchBackend::Auto => {
             // Probe available backends: readahead → madvise → read
             if ReadaheadPrefetcher::probe() {
-                info!(concurrency, backend = "readahead", "prefetcher auto-selected");
+                info!(
+                    concurrency,
+                    backend = "readahead",
+                    "prefetcher auto-selected"
+                );
                 Box::new(ReadaheadPrefetcher::new(concurrency))
             } else if MadvisePrefetcher::probe() {
                 info!(concurrency, backend = "madvise", "prefetcher auto-selected");
                 Box::new(MadvisePrefetcher::new(concurrency))
             } else {
-                info!(concurrency, backend = "read", "prefetcher auto-selected (fallback)");
+                info!(
+                    concurrency,
+                    backend = "read",
+                    "prefetcher auto-selected (fallback)"
+                );
                 Box::new(ReadPrefetcher::new(concurrency))
             }
         }

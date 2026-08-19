@@ -48,8 +48,8 @@ impl EdgeRef<'_> {
     #[inline]
     pub fn transition_prob_f32(&self) -> [[f32; 4]; 4] {
         let mut out = [[0.0f32; 4]; 4];
-        for i in 0..4 {
-            self.transition_prob[i].convert_to_f32_slice(&mut out[i]);
+        for (row, src) in out.iter_mut().zip(self.transition_prob.iter()) {
+            src.convert_to_f32_slice(row);
         }
         out
     }
@@ -78,8 +78,8 @@ impl EdgeRefMut<'_> {
     #[inline]
     pub fn transition_prob_f32(&self) -> [[f32; 4]; 4] {
         let mut out = [[0.0f32; 4]; 4];
-        for i in 0..4 {
-            self.transition_prob[i].convert_to_f32_slice(&mut out[i]);
+        for (row, src) in out.iter_mut().zip(self.transition_prob.iter()) {
+            src.convert_to_f32_slice(row);
         }
         out
     }
@@ -93,8 +93,8 @@ impl EdgeRefMut<'_> {
     /// Batch-convert f32 values to f16 and store in `transition_prob`.
     #[inline]
     pub fn set_transition_prob_f32(&mut self, values: [[f32; 4]; 4]) {
-        for i in 0..4 {
-            self.transition_prob[i].convert_from_f32_slice(&values[i]);
+        for (dst, row) in self.transition_prob.iter_mut().zip(values.iter()) {
+            dst.convert_from_f32_slice(row);
         }
     }
 
@@ -125,17 +125,17 @@ impl EdgeRefMut<'_> {
         // the prediction path, so computing them is harmless.
         // Only the observed row (old_ix) is updated; other rows use
         // mix=1.0 so they remain unchanged.
-        for i in 0..4 {
+        for (i, row) in self.transition_prob.iter_mut().enumerate() {
             let is_active_row = (i == old_ix) as u8 as f32;
             let mix = is_active_row * mix_tp + (1.0 - is_active_row);
             let one_minus_mix = 1.0 - mix;
             let mut row_f32 = [0.0f32; 4];
-            self.transition_prob[i].convert_to_f32_slice(&mut row_f32);
-            for j in 0..4 {
+            row.convert_to_f32_slice(&mut row_f32);
+            for (j, value) in row_f32.iter_mut().enumerate() {
                 let target = is_active_row * (j == new_ix) as u8 as f32;
-                row_f32[j] = mix * row_f32[j] + one_minus_mix * target;
+                *value = mix * *value + one_minus_mix * target;
             }
-            self.transition_prob[i].convert_from_f32_slice(&row_f32);
+            row.convert_from_f32_slice(&row_f32);
         }
 
         self.state_last_left[old_ix] = now;

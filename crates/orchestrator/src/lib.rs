@@ -14,15 +14,14 @@ pub mod stores;
 pub use engine::{ControlEvent, PreloadEngine, ReloadBundle, Services, TickReport};
 pub use observation::{
     AdmissionDecision, AdmissionPolicy, AdmissionPolicyStats, CandidateExe, Completeness,
-    DefaultAdmissionPolicy, DefaultModelUpdater, FanotifyWatcher, ModelDelta, ModelUpdater,
-    Observation, ObservationEvent, ProcfsScanner, RejectReason, ScanWarning, Scanner,
+    DefaultAdmissionPolicy, DefaultModelUpdater, FanotifyStats, FanotifyWatcher, ModelDelta,
+    ModelUpdater, Observation, ObservationEvent, ProcfsScanner, RejectReason, ScanWarning, Scanner,
 };
 pub use persistence::{NoopRepository, SqliteRepository, StateRepository, StoresSnapshot};
 pub use prediction::{MarkovPredictor, Prediction, PredictionSummary, Predictor};
 pub use prefetch::{
-    GreedyPrefetchPlanner, MadvisePrefetcher, NoopPrefetcher, PosixFadvisePrefetcher,
-    PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher, ReadPrefetcher,
-    ReadaheadPrefetcher,
+    GreedyPrefetchPlanner, MadvisePrefetcher, NoopPrefetcher, PosixFadvisePrefetcher, PrefetchPlan,
+    PrefetchPlanner, PrefetchReport, Prefetcher, ReadPrefetcher, ReadaheadPrefetcher,
 };
 
 pub use clock::{Clock, SystemClock};

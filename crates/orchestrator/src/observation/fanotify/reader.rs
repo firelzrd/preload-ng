@@ -1,23 +1,14 @@
 #![forbid(unsafe_code)]
 
+use super::stats::FanotifyCounters;
 use nix::sys::fanotify::Fanotify;
 use rustc_hash::FxHashMap;
 use std::os::fd::AsRawFd;
 use std::os::linux::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{trace, warn};
-
-pub(super) const SKIP_PREFIXES: &[&str] = &[
-    "/proc/",
-    "/sys/",
-    "/dev/",
-    "/tmp/",
-    "/run/",
-    "/var/run/",
-    "/var/lock/",
-];
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FileMeta {
@@ -32,7 +23,38 @@ pub(super) struct EventBuffer {
     pub(super) exes: FxHashMap<Arc<Path>, u32>,
 }
 
-pub(super) fn reader_loop(fan: Fanotify, buffer: Arc<Mutex<EventBuffer>>, stop: Arc<AtomicBool>) {
+/// `/proc/<pid>/fd/<n>` の readlink 結果から観測に使えるパスを取り出す。
+///
+/// 削除済みファイルの readlink は `"/path/to/file (deleted)"` を返す。この文字列を
+/// そのまま観測イベントに載せると、存在しないパスがモデルに入り、prefetch のたびに
+/// 失敗して stale purge を誘発する。ADR-0001 の Observation 契約
+/// （"Paths are sanitized (no deleted/prelink noise)"）が要求するのはこの除去で、
+/// `ProcfsScanner::sanitize_path` と同じ規則をここでも適用する。
+///
+/// フィルタ（prefix / minsize）はここでは行わない。ADR-0001 は AdmissionPolicy を
+/// フィルタの唯一の実施箇所と定めており、reader が独自の prefix リストを持つと
+/// 設定で覆せない不可視のフィルタになる。
+pub(super) fn sanitize_observed_path(path: &Path) -> Option<Arc<Path>> {
+    if !path.has_root() {
+        return None;
+    }
+    let path_str = path.to_str()?;
+    if path_str.contains("(deleted)") {
+        return None;
+    }
+    let trimmed = path_str.split(".#prelink#.").next()?;
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(Arc::from(Path::new(trimmed)))
+}
+
+pub(super) fn reader_loop(
+    fan: Arc<Fanotify>,
+    buffer: Arc<Mutex<EventBuffer>>,
+    counters: Arc<FanotifyCounters>,
+    stop: Arc<AtomicBool>,
+) {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::fmt::Write as FmtWrite;
 
@@ -63,8 +85,13 @@ pub(super) fn reader_loop(fan: Fanotify, buffer: Arc<Mutex<EventBuffer>>, stop: 
 
         for event in &events {
             let Some(fd) = event.fd() else {
-                continue; // queue overflow
+                // fd が無いイベントはキュー溢れの通知（FAN_NOFD）。ここで捨てた分だけ
+                // 観測に穴が開くので、必ず数える。
+                counters.record_overflow();
+                continue;
             };
+
+            counters.record_event();
 
             let pid = event.pid();
             if pid == self_pid || pid <= 0 {
@@ -76,27 +103,18 @@ pub(super) fn reader_loop(fan: Fanotify, buffer: Arc<Mutex<EventBuffer>>, stop: 
             // Resolve file path from fd (reuse buffer to avoid alloc).
             proc_path.clear();
             let _ = write!(proc_path, "/proc/self/fd/{raw_fd}");
-            let file_path = match std::fs::read_link(&proc_path) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-            // Skip virtual/temp filesystems.
-            let path_str = match file_path.to_str() {
-                Some(s) => s,
-                None => continue,
-            };
-            if SKIP_PREFIXES
-                .iter()
-                .any(|prefix| path_str.starts_with(prefix))
-            {
+            let Some(file_path) = read_link_sanitized(&proc_path) else {
+                counters.record_dropped();
                 continue;
-            }
+            };
 
             // Only regular files with nonzero size.
             let meta = match std::fs::metadata(&file_path) {
                 Ok(m) => m,
-                Err(_) => continue,
+                Err(_) => {
+                    counters.record_dropped();
+                    continue;
+                }
             };
             if !meta.is_file() || meta.len() == 0 {
                 continue;
@@ -110,13 +128,10 @@ pub(super) fn reader_loop(fan: Fanotify, buffer: Arc<Mutex<EventBuffer>>, stop: 
             // Resolve exe path of the opening process (reuse buffer).
             proc_path.clear();
             let _ = write!(proc_path, "/proc/{pid}/exe");
-            let exe_path = match std::fs::read_link(&proc_path) {
-                Ok(p) => p,
-                Err(_) => continue,
+            let Some(exe_path) = read_link_sanitized(&proc_path) else {
+                counters.record_dropped();
+                continue;
             };
-
-            let file_path: Arc<Path> = Arc::from(file_path.as_path());
-            let exe_path: Arc<Path> = Arc::from(exe_path.as_path());
 
             let mut buf = match buffer.lock() {
                 Ok(b) => b,
@@ -128,4 +143,44 @@ pub(super) fn reader_loop(fan: Fanotify, buffer: Arc<Mutex<EventBuffer>>, stop: 
     }
 
     trace!("fanotify reader loop exited");
+}
+
+fn read_link_sanitized(proc_path: &str) -> Option<Arc<Path>> {
+    let target: PathBuf = std::fs::read_link(proc_path).ok()?;
+    sanitize_observed_path(&target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_rejects_deleted_paths() {
+        assert!(sanitize_observed_path(Path::new("/usr/lib/libc.so.6 (deleted)")).is_none());
+    }
+
+    #[test]
+    fn sanitize_rejects_relative_paths() {
+        // fanotify 由来の readlink は絶対パスのはずだが、pipe: や socket: のような
+        // 非パス表記が来たときにモデルへ入れないことを保証する。
+        assert!(sanitize_observed_path(Path::new("pipe:[12345]")).is_none());
+        assert!(sanitize_observed_path(Path::new("anon_inode:[eventfd]")).is_none());
+    }
+
+    #[test]
+    fn sanitize_strips_prelink_suffix() {
+        let got = sanitize_observed_path(Path::new("/usr/lib/libc.so.6.#prelink#.abc123"));
+        assert_eq!(got.as_deref(), Some(Path::new("/usr/lib/libc.so.6")));
+    }
+
+    #[test]
+    fn sanitize_passes_through_plain_paths() {
+        let got = sanitize_observed_path(Path::new("/usr/bin/firefox"));
+        assert_eq!(got.as_deref(), Some(Path::new("/usr/bin/firefox")));
+    }
+
+    #[test]
+    fn sanitize_rejects_path_that_is_only_a_prelink_marker() {
+        assert!(sanitize_observed_path(Path::new(".#prelink#.x")).is_none());
+    }
 }

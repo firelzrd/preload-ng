@@ -230,13 +230,8 @@ impl MadvisePrefetcher {
         let mut mincore_vec = vec![0u8; num_pages];
 
         #[allow(unsafe_code)]
-        let mincore_ok = unsafe {
-            libc::mincore(
-                addr.as_ptr() as *mut libc::c_void,
-                aligned_length,
-                mincore_vec.as_mut_ptr(),
-            ) == 0
-        };
+        let mincore_ok =
+            unsafe { libc::mincore(addr.as_ptr(), aligned_length, mincore_vec.as_mut_ptr()) == 0 };
 
         // Issue madvise(WILLNEED) for [abs_start, abs_end) within the mapping,
         // clamped to the original [orig_start, orig_end) request.
@@ -247,13 +242,11 @@ impl MadvisePrefetcher {
                 return;
             }
             #[allow(unsafe_code)]
-            if let Some(nn) = std::ptr::NonNull::new(
-                (base + (start - aligned_offset)) as *mut libc::c_void,
-            ) {
+            if let Some(nn) =
+                std::ptr::NonNull::new((base + (start - aligned_offset)) as *mut libc::c_void)
+            {
                 #[allow(unsafe_code)]
-                let _ = unsafe {
-                    mman::madvise(nn, end - start, mman::MmapAdvise::MADV_WILLNEED)
-                };
+                let _ = unsafe { mman::madvise(nn, end - start, mman::MmapAdvise::MADV_WILLNEED) };
             }
         };
 
@@ -283,9 +276,7 @@ impl MadvisePrefetcher {
         } else {
             // mincore unavailable — advise the full mapped range.
             #[allow(unsafe_code)]
-            let _ = unsafe {
-                mman::madvise(addr, aligned_length, mman::MmapAdvise::MADV_WILLNEED)
-            };
+            let _ = unsafe { mman::madvise(addr, aligned_length, mman::MmapAdvise::MADV_WILLNEED) };
         }
 
         #[allow(unsafe_code)]
@@ -315,11 +306,7 @@ impl Prefetcher for MadvisePrefetcher {
 
 /// Query the page cache via mincore(2) and return contiguous uncached byte ranges.
 /// Falls back to the full range if mincore is unavailable.
-fn uncached_ranges(
-    path: &std::path::Path,
-    offset: i64,
-    length: i64,
-) -> Vec<(i64, i64)> {
+fn uncached_ranges(path: &std::path::Path, offset: i64, length: i64) -> Vec<(i64, i64)> {
     if length <= 0 {
         return vec![];
     }
@@ -370,13 +357,7 @@ fn uncached_ranges(
     let mut vec = vec![0u8; num_pages];
 
     #[allow(unsafe_code)]
-    let mincore_ok = unsafe {
-        libc::mincore(
-            addr.as_ptr() as *mut libc::c_void,
-            aligned_length,
-            vec.as_mut_ptr(),
-        ) == 0
-    };
+    let mincore_ok = unsafe { libc::mincore(addr.as_ptr(), aligned_length, vec.as_mut_ptr()) == 0 };
 
     #[allow(unsafe_code)]
     unsafe {
@@ -455,7 +436,12 @@ where
     let mut report = PrefetchReport::default();
     let concurrency = concurrency.max(1);
 
-    let tasks: Vec<(crate::domain::MapKey, std::sync::Arc<std::path::Path>, i64, i64)> = plan
+    let tasks: Vec<(
+        crate::domain::MapKey,
+        std::sync::Arc<std::path::Path>,
+        i64,
+        i64,
+    )> = plan
         .maps
         .iter()
         .filter_map(|map_id| {
@@ -472,8 +458,7 @@ where
     let mut stream = stream::iter(tasks).map(move |(map_key, path, offset, length)| {
         let f = prefetch_fn.clone();
         async move {
-            let join =
-                tokio::task::spawn_blocking(move || f(&path, offset, length)).await;
+            let join = tokio::task::spawn_blocking(move || f(&path, offset, length)).await;
             match join {
                 Ok(result) => (map_key, result),
                 Err(err) => (map_key, Err(std::io::Error::other(err))),
@@ -481,9 +466,7 @@ where
         }
     });
 
-    while let Some((map_key, result)) =
-        stream.by_ref().buffer_unordered(concurrency).next().await
-    {
+    while let Some((map_key, result)) = stream.by_ref().buffer_unordered(concurrency).next().await {
         match result {
             Ok(()) => report.num_maps += 1,
             Err(err) => {
@@ -509,7 +492,12 @@ where
     let mut report = PrefetchReport::default();
     let concurrency = concurrency.max(1);
 
-    let tasks: Vec<(crate::domain::MapKey, std::sync::Arc<std::path::Path>, i64, i64)> = plan
+    let tasks: Vec<(
+        crate::domain::MapKey,
+        std::sync::Arc<std::path::Path>,
+        i64,
+        i64,
+    )> = plan
         .maps
         .iter()
         .filter_map(|map_id| {
@@ -548,9 +536,7 @@ where
         }
     });
 
-    while let Some((map_key, result)) =
-        stream.by_ref().buffer_unordered(concurrency).next().await
-    {
+    while let Some((map_key, result)) = stream.by_ref().buffer_unordered(concurrency).next().await {
         match result {
             Ok(()) => report.num_maps += 1,
             Err(err) => {

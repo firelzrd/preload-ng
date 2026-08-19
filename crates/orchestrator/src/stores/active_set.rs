@@ -37,8 +37,8 @@ impl ActiveSet {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use slotmap::SlotMap;
     use rustc_hash::FxHashSet;
+    use slotmap::SlotMap;
 
     proptest! {
         #[test]

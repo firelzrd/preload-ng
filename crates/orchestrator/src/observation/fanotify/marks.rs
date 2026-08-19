@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::mountinfo::{MarkTarget, NodevSet, base_fs_type, select_mark_targets};
+use super::stats::FanotifyCounters;
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -84,23 +85,84 @@ const MIN_ENUMERATE_INTERVAL: Duration = Duration::from_secs(1);
 /// 回り続けることを防ぐ。
 const POLL_ERROR_BACKOFF: Duration = Duration::from_millis(500);
 
+/// マウントポイントの open に掛ける時間制限。
+///
+/// 応答しない FUSE デーモンが相手だと `open` が返らないため、無制限に待つと
+/// マーカースレッドが永久に止まる。超過したマウントは「失敗」として記録し、
+/// 次にマウント構成が変わるまで再試行しない。
+const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// マウントポイントを開く。
 ///
-/// `O_PATH` はファイルシステムの open ハンドラを起動しないため、open 自体は
-/// 応答しない FUSE でもブロックしない。`fanotify_mark` はこの dirfd をそのまま
-/// 受理する（`fanotify_find_path`、`fs/notify/fanotify/fanotify_user.c` に
-/// `FMODE_PATH` を弾く検査は存在しない）ので、O_RDONLY へのフォールバックは
-/// 不要である（I4）。
+/// **`O_PATH` は使えない。** `fanotify_mark(2)` は `filename == NULL` のとき dirfd を
+/// `fdget()` で解決し（`fs/notify/fanotify/fanotify_user.c:1017`）、`fdget()` は
+/// `__fget_light(fd, FMODE_PATH)`（`fs/file.c:1135`）として `f_mode & FMODE_PATH` の
+/// ファイルを弾く（`fs/file.c:1123`）。したがって O_PATH で開いた fd を渡すと
+/// `fanotify_mark` は必ず `EBADF` を返す。弾いているのは fanotify 自身のコードでは
+/// なく `fdget()` の内部なので、`fanotify_user.c` を読むだけでは見落としやすい。
+/// Linux 6.12 の実機で `fanotify_mark(9, FAN_MARK_ADD|FAN_MARK_FILESYSTEM, FAN_OPEN,
+/// 11, NULL) = -1 EBADF` を確認済み。
 ///
-/// ただし open がブロックしないからといって、この fd に対する以降の全操作が
-/// 安全というわけではない。`fstat`（`vfs_getattr` → `i_op->getattr`）は open
-/// ハンドラを経由しない O_PATH の恩恵を受けず、FUSE では属性キャッシュが切れて
-/// いるとデーモンへの応答待ちで無期限にブロックしうる（C1）。そのため fuse 系
-/// ターゲットに対する over-mount 検証（fstat）は呼び出し側（`mark_one`）で
-/// スキップする。
-fn open_mount(mount_point: &Path) -> nix::Result<OwnedFd> {
-    let flags = OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_PATH;
-    open(mount_point, flags, Mode::empty())
+/// O_RDONLY のディレクトリ open は FUSE の open ハンドラを起動するため、応答しない
+/// デーモンが相手だと無期限にブロックしうる。これを避けるため open は使い捨ての
+/// スレッドに逃がし、`OPEN_TIMEOUT` で見切る。見切った側のスレッドは open が返れば
+/// `OwnedFd` を drop して自然に終わる（プロセス終了を妨げない）。
+///
+/// この時間制限は open にしか掛からない。`fstat`（`vfs_getattr` → `i_op->getattr`）も
+/// FUSE では属性キャッシュが切れているとブロックしうるため、fuse 系ターゲットに
+/// 対する over-mount 検証は `mark_one` 側でスキップする（C1）。
+fn open_mount_timed(mount_point: &Path, timeout: Duration) -> OpenOutcome {
+    let flags = OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_RDONLY;
+    let path = mount_point.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<nix::Result<OwnedFd>>(1);
+
+    if std::thread::Builder::new()
+        .name("fanotify-open".into())
+        .spawn(move || {
+            let _ = tx.send(open(path.as_path(), flags, Mode::empty()));
+        })
+        .is_err()
+    {
+        // スレッドを作れないほど逼迫している状況では、ブロックの危険を承知で
+        // 同期 open にフォールバックするより、失敗として扱って次の列挙に賭ける。
+        return OpenOutcome::Failed(Errno::EAGAIN);
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(fd)) => OpenOutcome::Opened(fd),
+        Ok(Err(err)) => OpenOutcome::Failed(err),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => OpenOutcome::TimedOut,
+        // 送信側が値を送らずに落ちた（パニック）。失敗として扱う。
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => OpenOutcome::Failed(Errno::EIO),
+    }
+}
+
+enum OpenOutcome {
+    Opened(OwnedFd),
+    TimedOut,
+    Failed(Errno),
+}
+
+/// `mark_one` が失敗した箇所。
+///
+/// open / fstat / fanotify_mark の 3 つを同じ `Failed(Errno)` に潰すと、`EBADF` が
+/// 出たときにどの syscall のものか判別できない。実際にこの区別がないせいで
+/// 「O_PATH fd を fanotify_mark に渡していた」という原因の特定に strace が必要だった。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MarkOp {
+    Open,
+    Fstat,
+    Mark,
+}
+
+impl MarkOp {
+    fn as_str(self) -> &'static str {
+        match self {
+            MarkOp::Open => "open",
+            MarkOp::Fstat => "fstat",
+            MarkOp::Mark => "fanotify_mark",
+        }
+    }
 }
 
 /// 1 つのマウントにマークを張った結果。
@@ -112,7 +174,12 @@ fn open_mount(mount_point: &Path) -> nix::Result<OwnedFd> {
 pub(super) enum MarkOutcome {
     Marked,
     OverMounted,
-    Failed(Errno),
+    /// open が `OPEN_TIMEOUT` 内に返らなかった。応答しない FUSE の典型。
+    OpenTimedOut,
+    Failed {
+        op: MarkOp,
+        errno: Errno,
+    },
 }
 
 /// 1 つのマウントに `FAN_MARK_FILESYSTEM` を張る。
@@ -124,16 +191,27 @@ pub(super) enum MarkOutcome {
 /// に nodev なしで登録されるため必ずマーク対象になり、これは本機能が想定する
 /// 外付けドライブ（ntfs-3g / exfat-fuse）そのものである。
 pub(super) fn mark_one(fan: &Fanotify, target: &MarkTarget) -> MarkOutcome {
-    let fd = match open_mount(&target.mount_point) {
-        Ok(fd) => fd,
-        Err(err) => return MarkOutcome::Failed(err),
+    let fd = match open_mount_timed(&target.mount_point, OPEN_TIMEOUT) {
+        OpenOutcome::Opened(fd) => fd,
+        OpenOutcome::TimedOut => return MarkOutcome::OpenTimedOut,
+        OpenOutcome::Failed(errno) => {
+            return MarkOutcome::Failed {
+                op: MarkOp::Open,
+                errno,
+            };
+        }
     };
 
     let is_fuse = matches!(base_fs_type(&target.fs_type), "fuse" | "fuseblk");
     if !is_fuse {
         let stat = match fstat(fd.as_fd()) {
             Ok(stat) => stat,
-            Err(err) => return MarkOutcome::Failed(err),
+            Err(errno) => {
+                return MarkOutcome::Failed {
+                    op: MarkOp::Fstat,
+                    errno,
+                };
+            }
         };
         if stat.st_dev != target.expected_dev {
             // この地点は別のマウントに覆われていて、意図した superblock を開けていない。
@@ -155,7 +233,10 @@ pub(super) fn mark_one(fan: &Fanotify, target: &MarkTarget) -> MarkOutcome {
         None::<&Path>,
     ) {
         Ok(()) => MarkOutcome::Marked,
-        Err(err) => MarkOutcome::Failed(err),
+        Err(errno) => MarkOutcome::Failed {
+            op: MarkOp::Mark,
+            errno,
+        },
     }
 }
 
@@ -173,7 +254,23 @@ fn should_enumerate(last: Option<Instant>, now: Instant) -> bool {
 /// 定常状態（マウント変化なし）では `/proc/self/mountinfo` への POLLPRI 待ちで
 /// 眠るだけで、mountinfo の全行パースはマウント変化を検知したとき（またはまだ
 /// 一度も列挙していないとき）にしか起きない（I1/I2）。
-pub(super) fn marker_loop(fan: Arc<Fanotify>, stop: Arc<AtomicBool>) {
+pub(super) fn marker_loop(
+    fan: Arc<Fanotify>,
+    stop: Arc<AtomicBool>,
+    counters: Arc<FanotifyCounters>,
+    ready: std::sync::mpsc::SyncSender<usize>,
+) {
+    // 初回列挙の完了を `try_new` に知らせるための送信端。1 回だけ使う。
+    //
+    // 早期 return する経路（mountinfo が開けない）でも必ず送る必要がある。送らずに
+    // 抜けると `try_new` が待ち続け、fanotify が使えない環境でデーモンの起動が
+    // タイムアウトまで止まる。
+    let mut ready = Some(ready);
+    let mut signal_ready = move |count: usize| {
+        if let Some(tx) = ready.take() {
+            let _ = tx.send(count);
+        }
+    };
     let notify_fd = match open(
         Path::new("/proc/self/mountinfo"),
         OFlag::O_RDONLY | OFlag::O_CLOEXEC,
@@ -185,6 +282,7 @@ pub(super) fn marker_loop(fan: Arc<Fanotify>, stop: Arc<AtomicBool>) {
                 ?err,
                 "failed to open /proc/self/mountinfo; mount marks will not follow changes"
             );
+            signal_ready(0);
             return;
         }
     };
@@ -215,6 +313,13 @@ pub(super) fn marker_loop(fan: Arc<Fanotify>, stop: Arc<AtomicBool>) {
             ) {
                 first_pass = false;
             }
+            // 列挙が失敗した場合も現在値（=0 のまま、または前回値）を publish する。
+            // 失敗を「マーク数が変わらない」として見せるほうが、古い値が残るより
+            // 状態の誤読が少ない。
+            counters.set_marked_mounts(state.marked_count());
+            // 成否によらず 1 回目の試行が終わった時点で待ち手を解放する。procfs が
+            // 読めない環境で起動を止めないため。
+            signal_ready(state.marked_count());
             last_enumerate = Some(Instant::now());
             dirty = false;
         }
@@ -323,13 +428,29 @@ fn enumerate_and_mark(
             MarkOutcome::OverMounted => {
                 // 記録しないので、覆いが外れたら次の列挙で再試行される。
             }
+            // 応答しないファイルシステムは失敗として記録する。記録しないと毎回の
+            // 列挙で OPEN_TIMEOUT 秒ずつ待たされ、他のマウントのマークが遅れる。
+            MarkOutcome::OpenTimedOut => {
+                state.record_failed(target.expected_dev);
+                failed += 1;
+                warn!(
+                    timeout = ?OPEN_TIMEOUT,
+                    path = %target.mount_point.display(),
+                    fs_type = %target.fs_type,
+                    "mount point did not respond to open; skipping until remount"
+                );
+            }
             // ENOSPC（max_user_marks の枯渇）は他のファイルシステムがアンマウント
             // されれば解消しうる一過性の失敗なので、attempted には記録しない。
             // 次の列挙（マウント変化があったとき）で再試行される。
-            MarkOutcome::Failed(err @ Errno::ENOSPC) => {
+            MarkOutcome::Failed {
+                op,
+                errno: errno @ Errno::ENOSPC,
+            } => {
                 failed += 1;
                 warn!(
-                    ?err,
+                    ?errno,
+                    op = op.as_str(),
                     path = %target.mount_point.display(),
                     fs_type = %target.fs_type,
                     "failed to mark filesystem for fanotify"
@@ -337,21 +458,26 @@ fn enumerate_and_mark(
             }
             // 権限不足は運用者が対処できるので warn に上げる。これが
             // 「外付けドライブが prefetch されない」という報告への唯一の手がかりになる。
-            MarkOutcome::Failed(err @ Errno::EPERM) => {
+            MarkOutcome::Failed {
+                op,
+                errno: errno @ Errno::EPERM,
+            } => {
                 state.record_failed(target.expected_dev);
                 failed += 1;
                 warn!(
-                    ?err,
+                    ?errno,
+                    op = op.as_str(),
                     path = %target.mount_point.display(),
                     fs_type = %target.fs_type,
                     "failed to mark filesystem for fanotify"
                 );
             }
-            MarkOutcome::Failed(err) => {
+            MarkOutcome::Failed { op, errno } => {
                 state.record_failed(target.expected_dev);
                 failed += 1;
                 debug!(
-                    ?err,
+                    ?errno,
+                    op = op.as_str(),
                     path = %target.mount_point.display(),
                     fs_type = %target.fs_type,
                     "failed to mark filesystem for fanotify"

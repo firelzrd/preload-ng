@@ -46,7 +46,9 @@ impl Predictor for PathScorePredictor {
                 .find(|(path, _)| path == &map.path)
                 .map(|(_, score)| *score)
             {
-                prediction.map_scores.insert(map_id, half::f16::from_f32(score));
+                prediction
+                    .map_scores
+                    .insert(map_id, half::f16::from_f32(score));
             }
         }
         prediction

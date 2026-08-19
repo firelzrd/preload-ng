@@ -197,9 +197,7 @@ impl Scanner for ProcfsScanner {
 
             // Check cache for this PID.
             let cached = self.cache.get(&pid);
-            let is_same_process = cached
-                .map(|c| c.starttime == starttime)
-                .unwrap_or(false);
+            let is_same_process = cached.map(|c| c.starttime == starttime).unwrap_or(false);
 
             if is_same_process {
                 let cached = cached.unwrap();
@@ -212,13 +210,17 @@ impl Scanner for ProcfsScanner {
                 // Rescan maps periodically.
                 let cycles_since = self.scan_count.saturating_sub(cached.last_map_scan);
                 if cycles_since >= self.map_rescan_interval {
-                    let maps = Self::scan_maps(&process, &exe_path, time, &mut events, &mut warnings);
-                    seen_pids.insert(pid, CachedProcess {
-                        starttime,
-                        exe_path,
-                        maps,
-                        last_map_scan: self.scan_count,
-                    });
+                    let maps =
+                        Self::scan_maps(&process, &exe_path, time, &mut events, &mut warnings);
+                    seen_pids.insert(
+                        pid,
+                        CachedProcess {
+                            starttime,
+                            exe_path,
+                            maps,
+                            last_map_scan: self.scan_count,
+                        },
+                    );
                 } else {
                     Self::emit_cached_maps(&exe_path, &cached.maps, time, &mut events);
                     seen_pids.insert(pid, cached.clone());
@@ -242,12 +244,15 @@ impl Scanner for ProcfsScanner {
                 });
 
                 let maps = Self::scan_maps(&process, &exe_path, time, &mut events, &mut warnings);
-                seen_pids.insert(pid, CachedProcess {
-                    starttime,
-                    exe_path,
-                    maps,
-                    last_map_scan: self.scan_count,
-                });
+                seen_pids.insert(
+                    pid,
+                    CachedProcess {
+                        starttime,
+                        exe_path,
+                        maps,
+                        last_map_scan: self.scan_count,
+                    },
+                );
             }
         }
 
@@ -257,8 +262,14 @@ impl Scanner for ProcfsScanner {
         // Drain fanotify events (file-open monitoring).
         if let Some(watcher) = &self.fanotify {
             let fan_events = watcher.drain(time);
-            let fan_exes = fan_events.iter().filter(|e| matches!(e, ObservationEvent::ExeSeen { .. })).count();
-            let fan_maps = fan_events.iter().filter(|e| matches!(e, ObservationEvent::MapSeen { .. })).count();
+            let fan_exes = fan_events
+                .iter()
+                .filter(|e| matches!(e, ObservationEvent::ExeSeen { .. }))
+                .count();
+            let fan_maps = fan_events
+                .iter()
+                .filter(|e| matches!(e, ObservationEvent::MapSeen { .. }))
+                .count();
             debug!(fan_exes, fan_maps, "fanotify drain");
             events.extend(fan_events);
         }
@@ -273,7 +284,12 @@ impl Scanner for ProcfsScanner {
             warnings,
         });
 
-        trace!(scan_id, event_count = events.len(), cached_pids = self.cache.len(), "observation collected");
+        trace!(
+            scan_id,
+            event_count = events.len(),
+            cached_pids = self.cache.len(),
+            "observation collected"
+        );
         Ok(events)
     }
 }

@@ -89,7 +89,10 @@ impl PreloadEngine {
             for key in &denied_keys {
                 stores.remove_map_by_key(key);
             }
-            info!(removed = denied_keys.len(), "purged maps denied by prefix policy");
+            info!(
+                removed = denied_keys.len(),
+                "purged maps denied by prefix policy"
+            );
         }
 
         Ok(Self {
@@ -873,11 +876,11 @@ mod tests {
 
     #[tokio::test]
     async fn load_purges_maps_denied_by_policy() {
+        use crate::domain::MapKey;
         use crate::persistence::{
-            ExeRecord, MapRecord, ExeMapRecord, SNAPSHOT_SCHEMA_VERSION, SnapshotMeta,
+            ExeMapRecord, ExeRecord, MapRecord, SNAPSHOT_SCHEMA_VERSION, SnapshotMeta,
             StateSnapshot, StoresSnapshot,
         };
-        use crate::domain::MapKey;
 
         let snapshot = StoresSnapshot {
             meta: SnapshotMeta {
@@ -971,11 +974,7 @@ mod tests {
         // Verify the exe-map link for the denied map was also cleaned up.
         let exe_key = ExeKey::new("/usr/bin/app");
         let exe_id = engine.stores.exes.id_by_key(&exe_key).unwrap();
-        let linked_maps: Vec<_> = engine
-            .stores
-            .exe_maps
-            .maps_for_exe(exe_id)
-            .collect();
+        let linked_maps: Vec<_> = engine.stores.exe_maps.maps_for_exe(exe_id).collect();
         assert_eq!(linked_maps.len(), 1, "only allowed map link should remain");
     }
 }

@@ -11,7 +11,7 @@ pub use admission::{
     RejectReason,
 };
 pub use event::{Observation, ObservationEvent, ScanWarning};
-pub use fanotify::FanotifyWatcher;
+pub use fanotify::{FanotifyStats, FanotifyWatcher};
 pub use model_updater::{DefaultModelUpdater, ModelDelta, ModelUpdater};
 pub use procfs_scanner::ProcfsScanner;
 

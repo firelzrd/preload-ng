@@ -26,7 +26,8 @@ fn predictor_scores_non_running_exe_from_edge() {
     let edge_key = EdgeKey::new(exe_a, exe_b);
     let edge = stores.markov.get_mut(edge_key).unwrap();
     edge.time_to_leave[MarkovState::BOnly.index()] = half::f16::from_f32(1.0);
-    edge.transition_prob[MarkovState::BOnly.index()][MarkovState::AOnly.index()] = half::f16::from_f32(1.0);
+    edge.transition_prob[MarkovState::BOnly.index()][MarkovState::AOnly.index()] =
+        half::f16::from_f32(1.0);
 
     let map_id = stores.ensure_map(MapSegment::new("/usr/lib/libfoo.so", 0, 2048, now));
     stores.attach_map(exe_a, map_id);
@@ -41,6 +42,11 @@ fn predictor_scores_non_running_exe_from_edge() {
     assert!((a_score - expected).abs() < 1e-3);
     assert_eq!(b_score, 0.0);
 
-    let map_score = prediction.map_scores.get(&map_id).copied().unwrap().to_f32();
+    let map_score = prediction
+        .map_scores
+        .get(&map_id)
+        .copied()
+        .unwrap()
+        .to_f32();
     assert!((map_score - a_score).abs() < 1e-3);
 }

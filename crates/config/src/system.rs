@@ -68,11 +68,7 @@ impl Default for System {
                 "!/run/".into(),
                 "/".into(),
             ],
-            exeprefix: vec![
-                "!/usr/sbin/".into(),
-                "!/usr/local/sbin/".into(),
-                "/".into(),
-            ],
+            exeprefix: vec!["!/usr/sbin/".into(), "!/usr/local/sbin/".into(), "/".into()],
             sortstrategy: SortStrategy::Block,
             prefetch_concurrency: Some(1),
             policy_cache_ttl: Duration::from_secs(300),
