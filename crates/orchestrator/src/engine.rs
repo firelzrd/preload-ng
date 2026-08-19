@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 
 use crate::clock::Clock;
-use crate::domain::{ExeKey, MapSegment, MarkovState, MemStat};
+use crate::domain::{ExeKey, MapSegment, MemStat};
 use crate::error::Error;
 use crate::metrics::{AccuracyConfig, AccuracyTracker};
 use crate::observation::{AdmissionPolicy, ModelDelta, ModelUpdater, ObservationEvent, Scanner};
 use crate::persistence::{
-    ExeMapRecord, ExeRecord, MapRecord, MarkovRecord, SNAPSHOT_SCHEMA_VERSION, SnapshotMeta,
-    StateRepository, StateSnapshot, StoresSnapshot,
+    ExeMapRecord, ExeRecord, MapRecord, SNAPSHOT_SCHEMA_VERSION, SnapshotMeta, StateRepository,
+    StateSnapshot, StoresSnapshot,
 };
-use crate::prediction::{Prediction, Predictor};
+use crate::prediction::{ModelContext, Prediction, PredictionModel};
 use crate::prefetch::{PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher, ResidencyCache};
 use crate::status::{
     DEFAULT_TOP_N, SnapshotInput, StatusSnapshot, TickTimings, build_snapshot, planned_path_sizes,
@@ -25,7 +25,7 @@ pub struct Services {
     pub scanner: Box<dyn Scanner + Send + Sync>,
     pub admission: Box<dyn AdmissionPolicy + Send + Sync>,
     pub updater: Box<dyn ModelUpdater + Send + Sync>,
-    pub predictor: Box<dyn Predictor + Send>,
+    pub model: Box<dyn PredictionModel + Send>,
     pub planner: Box<dyn PrefetchPlanner + Send + Sync>,
     pub prefetcher: Box<dyn Prefetcher + Send + Sync>,
     pub repo: Box<dyn StateRepository + Send + Sync>,
@@ -36,7 +36,7 @@ pub struct ReloadBundle {
     pub config: Config,
     pub admission: Box<dyn AdmissionPolicy + Send + Sync>,
     pub updater: Box<dyn ModelUpdater + Send + Sync>,
-    pub predictor: Box<dyn Predictor + Send>,
+    pub model: Box<dyn PredictionModel + Send>,
     pub planner: Box<dyn PrefetchPlanner + Send + Sync>,
     pub prefetcher: Box<dyn Prefetcher + Send + Sync>,
 }
@@ -89,10 +89,13 @@ impl PreloadEngine {
     }
 
     /// Load state from the configured repository and build the engine.
-    pub async fn load(config: Config, services: Services) -> Result<Self, Error> {
+    pub async fn load(config: Config, mut services: Services) -> Result<Self, Error> {
         let snapshot = services.repo.load().await?;
-        let mut stores =
-            Self::stores_from_snapshot(snapshot, config.model.active_window.as_secs())?;
+        let mut state = snapshot.state;
+        // モデルの状態は観測の記帳と別に扱う。名前と版が今のモデルと合わなければ
+        // モデル自身が捨てる。
+        let model_state = std::mem::take(&mut state.model);
+        let mut stores = Self::stores_from_snapshot(state, config.model.active_window.as_secs())?;
 
         // Purge maps whose paths are denied by the current admission policy.
         let denied_keys: Vec<_> = stores
@@ -110,6 +113,10 @@ impl PreloadEngine {
                 "purged maps denied by prefix policy"
             );
         }
+
+        // exe の集合が確定してから復元する。モデルの行はパスで exe を指すので、
+        // 引き当てられない行はここで落ちる。
+        services.model.load_state(model_state, &stores);
 
         Ok(Self {
             status_tx: watch::Sender::new(StatusSnapshot::default()),
@@ -159,23 +166,22 @@ impl PreloadEngine {
         )?;
         timings.update = stage.elapsed();
 
+        let model_ctx = ModelContext {
+            stores: &self.stores,
+            delta: &model_delta,
+            scan_id: self.scan_id,
+            cycle: self.config.model.cycle,
+        };
+
+        // 学習は `dopredict` で止めない。prefetch を切っている間もモデルを冷やすと、
+        // 再開したときのモデルが観測の空白を挟んだものになる。
+        let stage = Instant::now();
+        self.services.model.learn(model_ctx);
+        timings.learn = stage.elapsed();
+
         let stage = Instant::now();
         let prediction = if self.config.system.dopredict {
-            // 予測器は exe のスコアだけを出す。map への伝播はアルゴリズムに
-            // 依存しない機械的な変換なので、実装ごとに書き直させない。
-            let exe_scores =
-                self.services
-                    .predictor
-                    .score_exes(crate::prediction::PredictionContext {
-                        stores: &self.stores,
-                        delta: &model_delta,
-                        scan_id: self.scan_id,
-                        cycle: self.config.model.cycle,
-                    });
-            Prediction {
-                map_scores: crate::prediction::derive_map_scores(&self.stores, &exe_scores),
-                exe_scores,
-            }
+            self.services.model.predict(model_ctx)
         } else {
             Prediction::default()
         };
@@ -325,7 +331,8 @@ impl PreloadEngine {
             accuracy: self.accuracy.view(),
             admission: self.services.admission.stats(),
             sources: self.services.scanner.source_stats(),
-            predictor: self.services.predictor.status(),
+            predictor: self.services.model.status(),
+            model_entries: self.services.model.size(),
             new_exes: model_delta.new_exes.len(),
             new_maps: model_delta.new_maps.len(),
             top_n: DEFAULT_TOP_N,
@@ -411,7 +418,7 @@ impl PreloadEngine {
     /// `&mut` に費用は無く、`Sync` を要求すると、パイプの受信端を持つ
     /// プロセス外の予測器が入らなくなる（`Receiver` は `Sync` でない）。
     pub async fn save(&mut self) -> Result<(), Error> {
-        let snapshot = Self::snapshot_from_stores(&self.stores);
+        let snapshot = Self::build_snapshot(&self.stores, self.services.model.as_ref());
         self.services.repo.save(&snapshot).await
     }
 
@@ -457,7 +464,7 @@ impl PreloadEngine {
         self.config = bundle.config;
         self.services.admission = bundle.admission;
         self.services.updater = bundle.updater;
-        self.services.predictor = bundle.predictor;
+        self.services.model = bundle.model;
         self.services.planner = bundle.planner;
         self.services.prefetcher = bundle.prefetcher;
     }
@@ -465,14 +472,15 @@ impl PreloadEngine {
     fn dump_status(&self) {
         let exe_count = self.stores.exes.iter().count();
         let map_count = self.stores.maps.iter().count();
-        let edge_count = self.stores.markov.iter().count();
+        let model_entries = self.services.model.size();
         let active_count = self.stores.active.exes().len();
 
         info!(?self.config, "current config");
         info!(
             exe_count,
             map_count,
-            edge_count,
+            model = self.services.model.name(),
+            ?model_entries,
             active_count,
             model_time = self.stores.model_time,
             "state summary"
@@ -482,7 +490,11 @@ impl PreloadEngine {
         }
     }
 
-    fn snapshot_from_stores(stores: &Stores) -> StoresSnapshot {
+    /// 保存する形を組み立てる。
+    ///
+    /// 観測の記帳（`stores`）とモデルの状態（`model`）を別々に集める。モデル側の
+    /// 形はモデルが決めるので、ここは中身を知らない。
+    fn build_snapshot(stores: &Stores, model: &dyn PredictionModel) -> StoresSnapshot {
         let mut exes = Vec::new();
         for (_, exe) in stores.exes.iter() {
             exes.push(ExeRecord {
@@ -509,27 +521,9 @@ impl PreloadEngine {
                     exe_maps.push(ExeMapRecord {
                         exe_path: exe.key.path().to_path_buf(),
                         map_key: map.key(),
-                        prob: 1.0,
                     });
                 }
             }
-        }
-
-        let mut markov_edges = Vec::new();
-        for (key, edge) in stores.markov.iter() {
-            let Some(exe_a) = stores.exes.get(key.a()) else {
-                continue;
-            };
-            let Some(exe_b) = stores.exes.get(key.b()) else {
-                continue;
-            };
-            markov_edges.push(MarkovRecord {
-                exe_a: exe_a.key.path().to_path_buf(),
-                exe_b: exe_b.key.path().to_path_buf(),
-                time_to_leave: edge.time_to_leave_f32(),
-                transition_prob: edge.transition_prob_f32(),
-                both_running_time: edge.both_running_time,
-            });
         }
 
         StoresSnapshot {
@@ -544,24 +538,26 @@ impl PreloadEngine {
                 exes,
                 maps,
                 exe_maps,
-                markov_edges,
+                model: model.save_state(stores),
             },
         }
     }
 
-    fn stores_from_snapshot(snapshot: StoresSnapshot, active_window: u64) -> Result<Stores, Error> {
+    /// 観測の記帳だけを組み立て直す。モデルの状態は
+    /// [`PredictionModel::load_state`] が別に受け取る。
+    fn stores_from_snapshot(state: StateSnapshot, active_window: u64) -> Result<Stores, Error> {
         let mut stores = Stores {
-            model_time: snapshot.state.model_time,
-            last_accounting_time: snapshot.state.last_accounting_time,
+            model_time: state.model_time,
+            last_accounting_time: state.last_accounting_time,
             ..Default::default()
         };
 
-        for map in snapshot.state.maps {
+        for map in state.maps {
             let segment = MapSegment::new(map.path, map.offset, map.length, map.update_time);
             stores.ensure_map(segment);
         }
 
-        for exe in snapshot.state.exes {
+        for exe in state.exes {
             let exe_key = ExeKey::new(exe.path);
             let exe_id = stores.ensure_exe(exe_key);
             if let Some(exe_mut) = stores.exes.get_mut(exe_id) {
@@ -579,7 +575,7 @@ impl PreloadEngine {
             }
         }
 
-        for record in snapshot.state.exe_maps {
+        for record in state.exe_maps {
             let exe_key = ExeKey::new(record.exe_path);
             let map_key = record.map_key;
             let exe_id = stores
@@ -593,31 +589,6 @@ impl PreloadEngine {
             stores.attach_map(exe_id, map_id);
         }
 
-        for record in snapshot.state.markov_edges {
-            let exe_a_key = ExeKey::new(record.exe_a);
-            let exe_b_key = ExeKey::new(record.exe_b);
-            let a = stores
-                .exes
-                .id_by_key(&exe_a_key)
-                .ok_or_else(|| Error::ExeMissing(exe_a_key.path().to_path_buf()))?;
-            let b = stores
-                .exes
-                .id_by_key(&exe_b_key)
-                .ok_or_else(|| Error::ExeMissing(exe_b_key.path().to_path_buf()))?;
-            let state = MarkovState::Neither;
-            let key = crate::stores::EdgeKey::new(a, b);
-            if stores.ensure_markov_edge(a, b, stores.model_time, state)
-                && let Some(mut edge) = stores.markov.get_mut(key)
-            {
-                edge.set_time_to_leave_f32(record.time_to_leave);
-                edge.set_transition_prob_f32(record.transition_prob);
-                *edge.both_running_time = record.both_running_time;
-            }
-        }
-
-        let active = stores.active.exes();
-        stores.markov.prune_inactive(&active);
-
         Ok(stores)
     }
 }
@@ -625,15 +596,14 @@ impl PreloadEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{ExeKey, MapKey, MapSegment, MarkovState, MemStat};
+    use crate::domain::{ExeKey, MapKey, MapSegment, MemStat};
     use crate::observation::{AdmissionDecision, AdmissionPolicy, CandidateExe, Completeness};
     use crate::observation::{ModelUpdater, Observation, ObservationEvent, Scanner};
     use crate::persistence::NoopRepository;
-    use crate::prediction::{Prediction, Predictor};
+    use crate::prediction::{MarkovModel, ModelRow, ModelState, Prediction};
     use crate::prefetch::{
         PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher, ResidencyCache,
     };
-    use crate::stores::EdgeKey;
     use async_trait::async_trait;
     use proptest::prelude::*;
     use std::collections::{HashMap, HashSet};
@@ -713,17 +683,22 @@ mod tests {
         }
     }
 
-    impl Predictor for Recording {
-        fn score_exes(
-            &mut self,
-            _ctx: crate::prediction::PredictionContext<'_>,
-        ) -> rustc_hash::FxHashMap<crate::domain::ExeId, half::f16> {
+    impl PredictionModel for Recording {
+        fn learn(&mut self, _ctx: ModelContext<'_>) {
             self.record();
-            Default::default()
+        }
+
+        fn predict(&mut self, _ctx: ModelContext<'_>) -> Prediction {
+            self.record();
+            Prediction::default()
         }
 
         fn name(&self) -> &str {
             "recording"
+        }
+
+        fn size(&self) -> Option<usize> {
+            None
         }
     }
 
@@ -757,16 +732,15 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    struct EdgeData {
-        time_to_leave: [f32; 4],
-        transition_prob: [[f32; 4]; 4],
-        both_running_time: u64,
-    }
-
     proptest! {
+        /// 保存と復元が、観測の記帳（exe / map / exe-map）とモデルの状態の
+        /// どちらも保つこと。
+        ///
+        /// モデルの値は f16 に丸められるので、生成した値そのものとではなく
+        /// **1 度読み込んだ後の値**と比べる。丸めは 1 回だけ起きるべきで、
+        /// 往復のたびに劣化するなら失敗する。
         #[test]
-        fn snapshot_roundtrip_preserves_keys(
+        fn snapshot_roundtrip_preserves_stores_and_model(
             exe_count in 0usize..8,
             map_count in 0usize..8,
             attachments in prop::collection::vec((0u8..16, 0u8..16), 0..30),
@@ -787,6 +761,10 @@ mod tests {
                         exe.total_running_time = (i as u64) * 10;
                         exe.running = i % 2 == 0;
                     }
+                    // モデルの辺は活動中の exe にしか残らない。復元側は
+                    // `last_seen_time` から活動集合を組み直すので、こちらも
+                    // 同じ状態にしておく。
+                    stores.active.update([id], model_time);
                     id
                 })
                 .collect();
@@ -810,26 +788,43 @@ mod tests {
                 }
             }
 
-            if exe_ids.len() >= 2 {
+            let config = Config::default();
+
+            // 空のモデルに名乗らせて、名前と版を借りる。テストから定数を
+            // 触らないので、モデル側で版を上げてもここは壊れない。
+            let mut seed = MarkovModel::new(&config).save_state(&stores);
+            if exe_count >= 2 {
+                let mut seen = HashSet::new();
                 for (a_idx, b_idx, ttl, tp, both_time) in edges {
-                    let a = exe_ids[a_idx as usize % exe_ids.len()];
-                    let b = exe_ids[b_idx as usize % exe_ids.len()];
-                    if a == b {
+                    let a = a_idx as usize % exe_count;
+                    let b = b_idx as usize % exe_count;
+                    if a == b || !seen.insert((a.min(b), a.max(b))) {
                         continue;
                     }
-                    let state = MarkovState::Neither;
-                    stores.ensure_markov_edge(a, b, model_time, state);
-                    if let Some(mut edge) = stores.markov.get_mut(EdgeKey::new(a, b)) {
-                        edge.set_time_to_leave_f32(ttl);
-                        edge.set_transition_prob_f32(tp);
-                        *edge.both_running_time = both_time;
+                    let mut values: Vec<f64> = ttl.iter().map(|v| *v as f64).collect();
+                    for row in tp {
+                        values.extend(row.iter().map(|v| *v as f64));
                     }
+                    values.push(both_time as f64);
+                    seed.rows.push(ModelRow {
+                        keys: vec![
+                            std::path::PathBuf::from(format!("/exe/{}", a.min(b))),
+                            std::path::PathBuf::from(format!("/exe/{}", a.max(b))),
+                        ],
+                        values,
+                    });
                 }
             }
 
-            let snapshot = PreloadEngine::snapshot_from_stores(&stores);
-            let restored = PreloadEngine::stores_from_snapshot(snapshot.clone(), 1_000_000)
+            let mut model = MarkovModel::new(&config);
+            model.load_state(seed, &stores);
+            let expected_rows = rows_by_key(&model.save_state(&stores));
+
+            let snapshot = PreloadEngine::build_snapshot(&stores, &model);
+            let restored = PreloadEngine::stores_from_snapshot(snapshot.state.clone(), 1_000_000)
                 .expect("rehydrate failed");
+            let mut restored_model = MarkovModel::new(&config);
+            restored_model.load_state(snapshot.state.model.clone(), &restored);
 
             let exe_set: HashSet<_> = snapshot
                 .state
@@ -849,19 +844,6 @@ mod tests {
                 .iter()
                 .map(|record| (record.exe_path.clone(), record.map_key.clone()))
                 .collect();
-            let mut markov_map: HashMap<(std::path::PathBuf, std::path::PathBuf), EdgeData> =
-                HashMap::new();
-            for record in snapshot.state.markov_edges.iter() {
-                let key = (record.exe_a.clone(), record.exe_b.clone());
-                markov_map.insert(
-                    key,
-                    EdgeData {
-                        time_to_leave: record.time_to_leave,
-                        transition_prob: record.transition_prob,
-                        both_running_time: record.both_running_time,
-                    },
-                );
-            }
 
             let restored_exes: HashSet<_> = restored
                 .exes
@@ -891,36 +873,25 @@ mod tests {
 
             prop_assert_eq!(restored_exe_maps, exe_map_set);
 
-            let restored_edges: HashMap<(std::path::PathBuf, std::path::PathBuf), EdgeData> =
-                restored
-                    .markov
-                    .iter()
-                    .filter_map(|(key, edge)| {
-                        let a = restored.exes.get(key.a())?.key.path().to_path_buf();
-                        let b = restored.exes.get(key.b())?.key.path().to_path_buf();
-                        Some((
-                            (a, b),
-                    EdgeData {
-                        time_to_leave: edge.time_to_leave_f32(),
-                        transition_prob: edge.transition_prob_f32(),
-                        both_running_time: edge.both_running_time,
-                    },
-                ))
-            })
-            .collect();
-
-            let original_keys: HashSet<_> = markov_map.keys().cloned().collect();
-            let restored_keys: HashSet<_> = restored_edges.keys().cloned().collect();
-            prop_assert_eq!(restored_keys, original_keys);
-
-            for (key, original) in markov_map {
-                if let Some(restored_record) = restored_edges.get(&key) {
-                    prop_assert_eq!(original.time_to_leave, restored_record.time_to_leave);
-                    prop_assert_eq!(original.transition_prob, restored_record.transition_prob);
-                    prop_assert_eq!(original.both_running_time, restored_record.both_running_time);
-                }
+            let restored_rows = rows_by_key(&restored_model.save_state(&restored));
+            prop_assert_eq!(
+                restored_rows.keys().cloned().collect::<HashSet<_>>(),
+                expected_rows.keys().cloned().collect::<HashSet<_>>()
+            );
+            for (key, values) in expected_rows {
+                prop_assert_eq!(restored_rows.get(&key), Some(&values), "row {:?}", key);
             }
         }
+    }
+
+    /// モデルの行をキーで引ける形にする。行の並びは保存の順に依存するので、
+    /// 比べるときは並びを外す。
+    fn rows_by_key(state: &ModelState) -> HashMap<Vec<std::path::PathBuf>, Vec<f64>> {
+        state
+            .rows
+            .iter()
+            .map(|row| (row.keys.clone(), row.values.clone()))
+            .collect()
     }
 
     #[tokio::test]
@@ -946,7 +917,7 @@ mod tests {
                 id: 1,
                 hits: updater_hits.clone(),
             }),
-            predictor: Box::new(Recording {
+            model: Box::new(Recording {
                 id: 1,
                 hits: predictor_hits.clone(),
             }),
@@ -983,7 +954,7 @@ mod tests {
                 id: 2,
                 hits: updater_hits.clone(),
             }),
-            predictor: Box::new(Recording {
+            model: Box::new(Recording {
                 id: 2,
                 hits: predictor_hits.clone(),
             }),
@@ -1088,15 +1059,13 @@ mod tests {
                     ExeMapRecord {
                         exe_path: "/usr/bin/app".into(),
                         map_key: MapKey::new("/usr/lib/lib.so", 0, 4096),
-                        prob: 1.0,
                     },
                     ExeMapRecord {
                         exe_path: "/usr/bin/app".into(),
                         map_key: MapKey::new("/tmp/cache.so", 0, 4096),
-                        prob: 1.0,
                     },
                 ],
-                markov_edges: Vec::new(),
+                model: ModelState::default(),
             },
         };
 
@@ -1109,7 +1078,7 @@ mod tests {
                 id: 1,
                 hits: hits.clone(),
             }),
-            predictor: Box::new(Recording {
+            model: Box::new(Recording {
                 id: 1,
                 hits: hits.clone(),
             }),

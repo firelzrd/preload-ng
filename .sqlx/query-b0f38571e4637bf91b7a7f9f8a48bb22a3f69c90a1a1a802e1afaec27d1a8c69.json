@@ -1,0 +1,44 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT model_name as \"model_name!\", version as \"version!\", key_a as \"key_a!\", key_b as \"key_b!\", values_json as \"values_json!\" FROM model_state",
+  "describe": {
+    "columns": [
+      {
+        "name": "model_name!",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "version!",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "key_a!",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "key_b!",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "values_json!",
+        "ordinal": 4,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b0f38571e4637bf91b7a7f9f8a48bb22a3f69c90a1a1a802e1afaec27d1a8c69"
+}

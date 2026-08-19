@@ -1,28 +1,29 @@
 #![forbid(unsafe_code)]
 
 mod active_set;
-mod edge_key;
 mod exe_map_index;
 mod exe_store;
 mod map_store;
-mod markov_graph;
 
 pub use active_set::ActiveSet;
-pub use edge_key::EdgeKey;
 pub use exe_map_index::ExeMapIndex;
 pub use exe_store::ExeStore;
 pub use map_store::MapStore;
-pub use markov_graph::{EdgeRef, EdgeRefMut, MarkovGraph};
 
-use crate::domain::{ExeId, ExeKey, MapId, MapSegment, MarkovState};
+use crate::domain::{ExeId, ExeKey, MapId, MapSegment};
 use rustc_hash::FxHashSet;
 
+/// 観測の記帳。
+///
+/// 「何が存在し、何が何を使い、今どれが動いているか」だけを持つ。**予測モデルの
+/// 状態はここに入らない。** Markov のエッジが以前ここにあったのは、訓練側と推論側の
+/// 2 者が共有していたからだが、その 2 者は 1 つのモデルの両面であって、モデルが
+/// まとめて持つのが正しい（`prediction::MarkovModel`）。
 #[derive(Debug, Default)]
 pub struct Stores {
     pub exes: ExeStore,
     pub maps: MapStore,
     pub exe_maps: ExeMapIndex,
-    pub markov: MarkovGraph,
     pub active: ActiveSet,
     pub model_time: u64,
     pub last_accounting_time: u64,
@@ -43,10 +44,6 @@ impl Stores {
 
     pub fn attach_map(&mut self, exe_id: ExeId, map_id: MapId) {
         self.exe_maps.attach(exe_id, map_id);
-    }
-
-    pub fn ensure_markov_edge(&mut self, a: ExeId, b: ExeId, now: u64, state: MarkovState) -> bool {
-        self.markov.ensure_edge(a, b, now, state)
     }
 
     pub fn remove_map_by_key(&mut self, key: &crate::domain::MapKey) {

@@ -55,7 +55,7 @@ fn populated_snapshot() -> StatusSnapshot {
         counts: Counts {
             exes: 412,
             maps: 8331,
-            markov_edges: 24102,
+            model_entries: Some(24102),
             active_exes: 37,
             scored_maps: 940,
             new_exes: 2,
@@ -70,6 +70,7 @@ fn populated_snapshot() -> StatusSnapshot {
             planned_bytes: 4 * 1024 * 1024 * 1024,
         }),
         timings: TickTimings {
+            learn: Duration::from_millis(2),
             scan: Duration::from_micros(12_400),
             update: Duration::from_micros(3_100),
             predict: Duration::from_micros(7_800),

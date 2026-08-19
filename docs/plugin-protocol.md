@@ -207,6 +207,13 @@ daemon                                       plugin
 cycle.** Being slow is not an error, but the daemon counts it and shows it, so a
 plugin that never answers cannot be mistaken for one that is working.
 
+The tick is sent at the start of the daemon's learn stage and the answer is
+collected at its predict stage, so a plugin has the gap between the two to work
+in. Ticks are sent **even when prefetching is disabled** (`dopredict = false`) --
+the tick is learning material, and withholding it would leave a gap in the
+plugin's model. The daemon does not collect an answer for those cycles, and
+does not count the uncollected answer as stale.
+
 ## Messages
 
 ### tick (daemon to plugin)
@@ -282,10 +289,23 @@ while the daemon was falling back describe the built-in predictor, not yours.
 ## State
 
 A predictor plugin keeps its own model and persists it itself. preload-ng does
-not save plugin state -- a model held by another process is that process's own
-business, and the daemon's snapshot schema has Markov-specific fields with
-nowhere to put anything else. A plugin starts cold on each daemon start unless
-it writes its own file.
+not save plugin state: a model held by another process is that process's own
+business, and the daemon cannot see inside it. A plugin starts cold on each
+daemon start unless it writes its own file.
+
+What the daemon *does* persist while a plugin is configured is the **built-in
+fallback's** state, under the fallback's own name. So removing the plugin from
+the config leaves a warm Markov model rather than an empty one.
+
+The daemon's own model state lives in a model-agnostic table:
+
+```sql
+SELECT model_name, version, key_a, key_b, values_json FROM model_state;
+```
+
+Rows whose `model_name` or `version` does not match the running model are
+discarded at load and the count is logged. Values carry meaning by position, so
+reading another model's rows would silently produce wrong numbers.
 
 ## Example
 

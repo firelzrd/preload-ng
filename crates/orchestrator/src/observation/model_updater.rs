@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::domain::{ExeKey, MapKey, MarkovState};
+use crate::domain::{ExeKey, MapKey};
 use crate::error::Error;
 use crate::observation::{
     AdmissionDecision, AdmissionPolicy, CandidateExe, Completeness, Observation, ObservationEvent,
@@ -12,15 +12,24 @@ use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, trace};
 
+/// 1 tick の観測が model に加えた変化。
+///
+/// 予測モデルへの入力でもある。`Stores` を読めない実装（プロセス外のモデル）に
+/// とっては、これが自前の状態を保つ唯一の材料。
 #[derive(Debug, Default, Clone)]
 pub struct ModelDelta {
     pub new_exes: Vec<ExeKey>,
     pub new_maps: Vec<MapKey>,
-    pub new_edges: Vec<(ExeKey, ExeKey)>,
     pub running_now: Vec<ExeKey>,
     pub stopped_now: Vec<ExeKey>,
     pub rejected: Vec<(ExeKey, super::RejectReason)>,
     pub partial_exes: Vec<ExeKey>,
+    /// この tick が記帳したモデル時間の秒数。
+    ///
+    /// モデルが時間で積分する量（Markov の `both_running_time` など）はこれを
+    /// 使う。`Stores::last_accounting_time` から計算し直せないのは、`apply` が
+    /// 戻る時点でそれが既に `model_time` まで進んでいるため。
+    pub period: u64,
 }
 
 pub trait ModelUpdater: Send + Sync {
@@ -35,14 +44,12 @@ pub trait ModelUpdater: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct DefaultModelUpdater {
     active_window: u64,
-    decay: f32,
 }
 
 impl DefaultModelUpdater {
     pub fn new(config: &Config) -> Self {
         Self {
             active_window: config.model.active_window.as_secs(),
-            decay: config.model.decay_factor(),
         }
     }
 }
@@ -158,32 +165,15 @@ impl ModelUpdater for DefaultModelUpdater {
             }
         }
 
-        // Update active set (lazy Markov edges).
+        // 活動集合を更新する。窓から外れたものを落とすのは観測の記帳の一部で、
+        // どのモデルを使っていても同じ。モデル固有の状態（Markov のエッジなど）を
+        // それに追随させるのは `PredictionModel::learn` の仕事。
         stores.active.update(active_exe_ids.iter().copied(), now);
         let _removed = stores.active.prune(now, self.active_window);
         let active = stores.active.exes();
-        stores.markov.prune_inactive(&active);
 
-        // Ensure edges among active exes.
-        let active_vec: Vec<_> = active.iter().copied().collect();
-        for i in 0..active_vec.len() {
-            for j in (i + 1)..active_vec.len() {
-                let a = active_vec[i];
-                let b = active_vec[j];
-                let state = {
-                    let a_running = stores.exes.get(a).map(|e| e.running).unwrap_or(false);
-                    let b_running = stores.exes.get(b).map(|e| e.running).unwrap_or(false);
-                    MarkovState::from_running(a_running, b_running)
-                };
-                if stores.ensure_markov_edge(a, b, now, state)
-                    && let (Some(a_exe), Some(b_exe)) = (stores.exes.get(a), stores.exes.get(b))
-                {
-                    delta.new_edges.push((a_exe.key.clone(), b_exe.key.clone()));
-                }
-            }
-        }
-
-        // Accounting time updates + Markov transitions (merged single iteration).
+        // 走っていた時間の記帳。`period` はモデルにも渡す — 時間で積分する量を
+        // 持つモデルは同じ区間を使う必要がある。
         let period = now.saturating_sub(stores.last_accounting_time);
         if period > 0 {
             let exe_ids: Vec<_> = stores.exes.iter().map(|(id, _)| id).collect();
@@ -195,16 +185,8 @@ impl ModelUpdater for DefaultModelUpdater {
                 }
             }
         }
-        for (key, mut edge) in stores.markov.iter_mut() {
-            let a_running = stores.exes.get(key.a()).map(|e| e.running).unwrap_or(false);
-            let b_running = stores.exes.get(key.b()).map(|e| e.running).unwrap_or(false);
-            if period > 0 && a_running && b_running {
-                *edge.both_running_time = edge.both_running_time.saturating_add(period);
-            }
-            let new_state = MarkovState::from_running(a_running, b_running);
-            edge.update_state(new_state, now, self.decay);
-        }
         stores.last_accounting_time = now;
+        delta.period = period;
 
         stores.model_time = now;
 

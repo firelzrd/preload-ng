@@ -431,14 +431,15 @@ mod tests {
     fn a_status_snapshot_parses_into_a_sample() {
         // フィールドを増やしても壊れないこと（必要な分だけ拾う）。
         let json = r#"{
-            "schema_version": 1, "app_version": "0.3.4", "scan_id": 42,
+            "schema_version": 2, "app_version": "0.3.4", "scan_id": 42,
             "model_time": 100, "uptime": {"secs":1,"nanos":0},
             "cycle": {"secs":5,"nanos":0}, "backend": "readahead",
-            "counts": {"exes":1,"maps":2,"markov_edges":3,"active_exes":4,
+            "counts": {"exes":1,"maps":2,"model_entries":3,"active_exes":4,
                        "scored_maps":77,"new_exes":0,"new_maps":0},
             "memory": null,
             "timings": {"scan":{"secs":0,"nanos":1000000},
                         "update":{"secs":0,"nanos":0},
+                        "learn":{"secs":0,"nanos":0},
                         "predict":{"secs":0,"nanos":0},
                         "plan":{"secs":0,"nanos":0},
                         "prefetch":{"secs":0,"nanos":0},

@@ -16,7 +16,7 @@ use orchestrator::{
         ObservationSource, PluginConfig, PluginSource, ProcfsSource,
     },
     persistence::{NoopRepository, SqliteRepository},
-    prediction::{MarkovPredictor, PluginPredictor, PluginPredictorConfig, Predictor},
+    prediction::{MarkovModel, PluginModel, PluginModelConfig, PredictionModel},
     prefetch::{GreedyPrefetchPlanner, NoopPrefetcher, PrefetchRegistry, Prefetcher},
 };
 use tokio::sync::mpsc;
@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
         scanner: Box::new(build_scanner(&config)),
         admission: reload_bundle.admission,
         updater: reload_bundle.updater,
-        predictor: reload_bundle.predictor,
+        model: reload_bundle.model,
         planner: reload_bundle.planner,
         prefetcher: reload_bundle.prefetcher,
         repo,
@@ -337,19 +337,20 @@ fn build_reload_bundle(config: Config, no_prefetch: bool) -> ReloadBundle {
     ReloadBundle {
         admission: Box::new(DefaultAdmissionPolicy::new(&config)),
         updater: Box::new(DefaultModelUpdater::new(&config)),
-        predictor: build_predictor(&config),
+        model: build_model(&config),
         planner: Box::new(GreedyPrefetchPlanner::new(&config)),
         prefetcher: build_prefetcher(&config, no_prefetch),
         config,
     }
 }
 
-/// 設定に従って予測器を組み立てる。
+/// 設定に従って予測モデルを組み立てる。
 ///
-/// プラグインが指定されていれば、内蔵の Markov 予測器を退避先として包む。
-/// 応答が来ない tick は退避先が使われ、その事実は status に出る。
-fn build_predictor(config: &Config) -> Box<dyn Predictor + Send> {
-    let markov = Box::new(MarkovPredictor::new(config));
+/// プラグインが指定されていれば、内蔵の Markov モデルを退避先として包む。
+/// 応答が来ない tick は退避先が使われ、その事実は status に出る。永続化される
+/// のも退避先の状態で、プラグインは自分の状態を自分で持つ。
+fn build_model(config: &Config) -> Box<dyn PredictionModel + Send> {
+    let markov = Box::new(MarkovModel::new(config));
     let Some(spec) = &config.system.predictor else {
         return markov;
     };
@@ -368,7 +369,7 @@ fn build_predictor(config: &Config) -> Box<dyn Predictor + Send> {
         }
     };
 
-    // 既定は cycle の 1/4。tick 全体の予算を予測器が食い潰さないための上限。
+    // 既定は cycle の 1/4。tick 全体の予算を予測モデルが食い潰さないための上限。
     let timeout = spec
         .timeout_ms
         .map(std::time::Duration::from_millis)
@@ -381,8 +382,8 @@ fn build_predictor(config: &Config) -> Box<dyn Predictor + Send> {
         "using an external predictor (falling back to markov when it does not answer)"
     );
 
-    Box::new(PluginPredictor::new(
-        PluginPredictorConfig {
+    Box::new(PluginModel::new(
+        PluginModelConfig {
             command: spec.command.clone(),
             args: spec.args.clone(),
             drop_to,

@@ -27,7 +27,10 @@ use std::time::Duration;
 /// `preload-ng top` は別バージョンのデーモンに接続しうる。フィールドが増減した
 /// ときに黙って一部が欠けた表示になるより、不一致を検出して警告できるほうがよい。
 /// 互換性を壊す変更（フィールドの削除・意味の変更）のときだけ上げる。
-pub const STATUS_SCHEMA_VERSION: u32 = 1;
+///
+/// 2 で `counts.markov_edges` が `counts.model_entries`（`Option<usize>`）に
+/// なった。特定のモデルの語彙を汎用の型から外したもので、名前も型も変わる。
+pub const STATUS_SCHEMA_VERSION: u32 = 2;
 
 /// 既定で載せる上位予測の件数。TUI が一画面に出せる量を超えて送っても無駄になる。
 pub const DEFAULT_TOP_N: usize = 32;
@@ -65,7 +68,12 @@ pub struct StatusSnapshot {
 pub struct Counts {
     pub exes: usize,
     pub maps: usize,
-    pub markov_edges: usize,
+    /// 予測モデルが覚えている項目の数。
+    ///
+    /// `None` は「観測できない」。プロセス外のモデルは自分の状態を自分で持って
+    /// いるので、デーモンからは数えられない。0 を出すと空のモデルと区別が
+    /// つかない。
+    pub model_entries: Option<usize>,
     pub active_exes: usize,
     /// 正のスコアが付いた map の数 = prefetch の候補数。
     ///
@@ -103,6 +111,8 @@ pub struct MemoryView {
 pub struct TickTimings {
     pub scan: Duration,
     pub update: Duration,
+    /// モデルの訓練。`dopredict` に関わらず毎 tick 走る。
+    pub learn: Duration,
     pub predict: Duration,
     pub plan: Duration,
     pub prefetch: Duration,
@@ -155,6 +165,8 @@ pub struct SnapshotInput<'a> {
     pub admission: Option<AdmissionPolicyStats>,
     pub sources: Vec<SourceStats>,
     pub predictor: Option<PredictorStatus>,
+    /// 予測モデルが覚えている項目の数。数えられないなら `None`。
+    pub model_entries: Option<usize>,
     pub new_exes: usize,
     pub new_maps: usize,
     pub top_n: usize,
@@ -177,6 +189,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
         admission,
         sources,
         predictor,
+        model_entries,
         new_exes,
         new_maps,
         top_n,
@@ -185,7 +198,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
     let counts = Counts {
         exes: stores.exes.iter().count(),
         maps: stores.maps.iter().count(),
-        markov_edges: stores.markov.iter().count(),
+        model_entries,
         active_exes: stores.active.exes().len(),
         scored_maps: prediction
             .map_scores
@@ -347,6 +360,7 @@ mod tests {
             admission: None,
             sources: Vec::new(),
             predictor: None,
+            model_entries: Some(0),
             new_exes: 0,
             new_maps: 0,
             top_n: DEFAULT_TOP_N,

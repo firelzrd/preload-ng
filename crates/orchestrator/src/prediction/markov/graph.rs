@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
+use super::EdgeKey;
 use crate::domain::{ExeId, MarkovState};
 use crate::math::fast_exp_neg;
-use crate::stores::EdgeKey;
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rustc_hash::{FxHashMap, FxHashSet};

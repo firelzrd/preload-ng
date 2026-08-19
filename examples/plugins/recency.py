@@ -43,9 +43,11 @@ slow is not an error, but it is visible.
 
 The plugin keeps its own model — here, just the last-seen time per program — and
 persists nothing. preload-ng does not save plugin state: a model held by another
-process is that process's own business, and the daemon's snapshot schema has
-Markov-specific fields with nowhere to put anything else. A plugin that wants to
-survive restarts should write its own file.
+process is that process's own business, and the daemon cannot see inside it. A
+plugin that wants to survive restarts should write its own file.
+
+Ticks arrive even while prefetching is disabled, so the model keeps learning
+through those cycles; the daemon simply does not collect the answer.
 
 Anything on stderr is forwarded to the daemon's log.
 """

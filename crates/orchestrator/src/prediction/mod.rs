@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod markov;
+mod model;
 pub mod plugin;
-mod predictor;
 mod types;
 
-pub use plugin::{PluginPredictor, PluginPredictorConfig, PredictorStatus};
-pub use predictor::{MarkovPredictor, PredictionContext, Predictor, derive_map_scores};
+pub use markov::{EdgeKey, EdgeRef, EdgeRefMut, MarkovGraph, MarkovModel};
+pub use model::{ModelContext, ModelRow, ModelState, PredictionModel, derive_map_scores};
+pub use plugin::{PluginModel, PluginModelConfig, PredictorStatus};
 pub use types::{Prediction, PredictionSummary};

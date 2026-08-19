@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO exe_maps (exe_path, map_path, map_offset, map_length) VALUES (?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "41dd30ad13a2fc683adc0f83ad0826ee56941271b3f3d4fbc93a02ad157e7a04"
+}

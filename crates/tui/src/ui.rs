@@ -200,12 +200,20 @@ fn render_counters(frame: &mut Frame, area: Rect, app: &App) {
         [
             labelled("exes", c.exes.to_string()),
             labelled("maps", c.maps.to_string()),
-            // 候補数と計画数を並べると、制約が予測器か予算かが一目で分かる。
+            // 候補数と計画数を並べると、制約が予測モデルか予算かが一目で分かる。
             labelled(
                 "cand",
                 format!("{}→{}", c.scored_maps, snap.prefetch.planned_maps),
             ),
-            labelled("edges", c.markov_edges.to_string()),
+            // モデルが覚えている項目の数。何を 1 項目と数えるかはモデルが決める
+            // （Markov なら辺の本数）。プロセス外のモデルは自分の状態を自分で
+            // 持つので数えられず、0 ではなく `-` を出す。
+            labelled(
+                "model",
+                c.model_entries
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
             labelled("active", c.active_exes.to_string()),
             labelled("new", format!("{}e/{}m", c.new_exes, c.new_maps)),
         ]
@@ -268,6 +276,9 @@ fn render_timings(frame: &mut Frame, area: Rect, app: &App) {
     let stages = [
         ("scan", t.scan),
         ("update", t.update),
+        // 学習と推論は別の段。prefetch を切っていても学習は走るので、片方だけが
+        // 伸びているのか両方なのかが分かる形にする。
+        ("learn", t.learn),
         ("predict", t.predict),
         ("plan", t.plan),
         ("prefetch", t.prefetch),

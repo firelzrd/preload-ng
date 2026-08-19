@@ -14,7 +14,7 @@ use orchestrator::observation::{
     Scanner,
 };
 use orchestrator::persistence::NoopRepository;
-use orchestrator::prediction::MarkovPredictor;
+use orchestrator::prediction::MarkovModel;
 use orchestrator::prefetch::{GreedyPrefetchPlanner, PrefetchPlan, PrefetchReport, Prefetcher};
 use orchestrator::{PreloadEngine, STATUS_SCHEMA_VERSION, Services};
 use std::path::Path;
@@ -118,7 +118,7 @@ fn services(observations: Vec<Observation>, config: &Config) -> Services {
         }),
         admission: Box::new(DefaultAdmissionPolicy::new(config)),
         updater: Box::new(DefaultModelUpdater::new(config)),
-        predictor: Box::new(MarkovPredictor::new(config)),
+        model: Box::new(MarkovModel::new(config)),
         planner: Box::new(GreedyPrefetchPlanner::new(config)),
         prefetcher: Box::new(CountingPrefetcher),
         repo: Box::new(NoopRepository),

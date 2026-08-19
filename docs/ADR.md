@@ -153,3 +153,47 @@ Implications:
 - ModelUpdater maintains the active set and ensures edges among active exes.
 - Predictor treats missing edges as "no signal" rather than zero or negative.
 - Persistence stores only existing edges; reactivated exes may rebuild edges.
+
+## Addendum: The Prediction Model Owns Training, Inference, and Persistence
+
+Superseded above: "Stores ... MarkovGraph", "exe_maps (exe_path, map_key, prob)",
+"markov_edges (exe_a, exe_b, ...)", and the split of training into ModelUpdater
+with inference in Predictor.
+
+The original layout put the Markov graph in `Stores`, its training in
+`ModelUpdater`, its inference in `Predictor`, and its persistence in a
+Markov-shaped SQL table. That was defensible while Markov was the only model.
+Once prediction became pluggable it stopped being defensible: swapping the model
+meant editing four places to agree, and a plugin had no way to persist anything
+because the schema had no shape for it.
+
+Decision: one `PredictionModel` trait owns `learn`, `predict`, `save_state`, and
+`load_state`. `Stores` keeps only observation bookkeeping — what exists, what
+uses what, what is running.
+
+Persistence becomes one model-agnostic table:
+
+    model_state (model_name, version, key_a, key_b, values_json)
+
+The model decides the shape of a row and names itself; the repository only
+stores rows. Values are a JSON array of numbers rather than a blob, so the
+database stays readable with `sqlite3` — the previous `markovs` table held rkyv
+blobs that could not be inspected at all.
+
+Implications:
+
+- Rows whose `model_name` or `version` does not match the configured model are
+  **discarded at load**, with the count logged. Values carry meaning by
+  position, so reading another model's rows would silently produce wrong
+  numbers rather than fail.
+- `exe_maps.prob` is gone. It was always written as 1.0 and always discarded on
+  read, because `ExeMapIndex` cannot hold a value on an edge. Map weights are a
+  model's business; a model that learns them expresses them in `model_state`.
+- `derive_map_scores` is the *default* map derivation, not a model-independent
+  transform. `map = 1 - Π(1 - exe)` assumes every edge has weight 1. A model
+  with learned weights overrides it inside `predict`.
+- `learn` runs every tick regardless of `dopredict`; only `predict` is gated.
+  Turning prefetch off should not cool the model.
+- Keys are limited to two columns. A row with three keys is refused rather than
+  truncated, since truncation would collide distinct rows on the primary key.
+- `SNAPSHOT_SCHEMA_VERSION` is 2; version 1 databases are not read.

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO model_state (model_name, version, key_a, key_b, values_json) VALUES (?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "81151a4d7233aef8ff639e9d0e88f345fae636d84f1f9ba2221029c572082ea6"
+}

@@ -8,7 +8,7 @@ use orchestrator::observation::{
     Scanner,
 };
 use orchestrator::persistence::{NoopRepository, SqliteRepository};
-use orchestrator::prediction::Predictor;
+use orchestrator::prediction::{ModelContext, Prediction, PredictionModel, derive_map_scores};
 use orchestrator::prefetch::{
     GreedyPrefetchPlanner, NoopPrefetcher, PrefetchPlan, PrefetchReport, Prefetcher,
 };
@@ -32,21 +32,21 @@ impl Scanner for StaticScanner {
     }
 }
 
+/// パスを指定してスコアを置くテスト用モデル。学習も永続化もしない。
 #[derive(Debug)]
-struct PathScorePredictor {
+struct PathScoreModel {
     scores: Vec<(Arc<Path>, f32)>,
 }
 
-impl Predictor for PathScorePredictor {
-    fn score_exes(
-        &mut self,
-        ctx: orchestrator::prediction::PredictionContext<'_>,
-    ) -> rustc_hash::FxHashMap<orchestrator::domain::ExeId, half::f16> {
+impl PredictionModel for PathScoreModel {
+    fn learn(&mut self, _ctx: ModelContext<'_>) {}
+
+    fn predict(&mut self, ctx: ModelContext<'_>) -> Prediction {
         let stores = ctx.stores;
-        // このダブルは map を直接狙うためのものだったが、trait は exe しか
-        // 出せなくなった。map に付けたいスコアを、その map を使う exe へ
-        // 付け替える。`derive_map_scores` が同じ値を map へ戻す
-        // （exe が 1 つなら 1 - (1 - s) = s）。
+        // このダブルは map を直接狙うためのものだが、モデルが出すのは exe の
+        // スコア。map に付けたいスコアを、その map を使う exe へ付け替える。
+        // `derive_map_scores` が同じ値を map へ戻す（exe が 1 つなら
+        // 1 - (1 - s) = s）。
         let mut exe_scores = rustc_hash::FxHashMap::default();
         for (map_id, map) in stores.maps.iter() {
             let Some(score) = self
@@ -61,11 +61,18 @@ impl Predictor for PathScorePredictor {
                 exe_scores.insert(exe_id, half::f16::from_f32(score));
             }
         }
-        exe_scores
+        Prediction {
+            map_scores: derive_map_scores(stores, &exe_scores),
+            exe_scores,
+        }
     }
 
     fn name(&self) -> &str {
         "path-score"
+    }
+
+    fn size(&self) -> Option<usize> {
+        Some(self.scores.len())
     }
 }
 
@@ -163,7 +170,7 @@ async fn engine_tick_flows_through_pipeline() {
         scanner: Box::new(StaticScanner { observation }),
         admission: Box::new(DefaultAdmissionPolicy::new(&config)),
         updater: Box::new(DefaultModelUpdater::new(&config)),
-        predictor: Box::new(PathScorePredictor {
+        model: Box::new(PathScoreModel {
             scores: vec![(map_a.clone(), 0.9), (map_b.clone(), 0.1)],
         }),
         planner: Box::new(GreedyPrefetchPlanner::new(&config)),
@@ -235,7 +242,7 @@ async fn engine_persists_and_loads_state() {
         scanner: Box::new(StaticScanner { observation }),
         admission: Box::new(DefaultAdmissionPolicy::new(&config)),
         updater: Box::new(DefaultModelUpdater::new(&config)),
-        predictor: Box::new(PathScorePredictor { scores: Vec::new() }),
+        model: Box::new(PathScoreModel { scores: Vec::new() }),
         planner: Box::new(GreedyPrefetchPlanner::new(&config)),
         prefetcher: Box::new(NoopPrefetcher),
         repo: Box::new(repo),
@@ -253,7 +260,7 @@ async fn engine_persists_and_loads_state() {
         }),
         admission: Box::new(DefaultAdmissionPolicy::new(&config)),
         updater: Box::new(DefaultModelUpdater::new(&config)),
-        predictor: Box::new(PathScorePredictor { scores: Vec::new() }),
+        model: Box::new(PathScoreModel { scores: Vec::new() }),
         planner: Box::new(GreedyPrefetchPlanner::new(&config)),
         prefetcher: Box::new(NoopPrefetcher),
         repo: Box::new(repo),

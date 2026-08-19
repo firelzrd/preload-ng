@@ -1,22 +1,37 @@
 #![forbid(unsafe_code)]
 
-//! 外部プロセスを予測器として使う。
+//! 外部プロセスを予測モデルとして使う。
 //!
-//! tick ごとに差分を送ってスコアを待つ。**応答が来なければ内蔵の予測器へ退避する**
+//! tick ごとに差分を送ってスコアを待つ。**応答が来なければ内蔵のモデルへ退避する**
 //! ので、プラグインが落ちても止まらないし遅れもしない。
 //!
 //! # 退避は必ず見えるようにする
 //!
 //! プラグインが死んで内蔵の Markov が動いているのに気づかないと、利用者は自分の
-//! 予測器を評価しているつもりで `bench accuracy` の数字を読むことになる。
+//! モデルを評価しているつもりで `bench accuracy` の数字を読むことになる。
 //! [`PredictorStatus`] に「設定した名前」と「実際に出した名前」を分けて載せ、
 //! 食い違いを表に出す。
+//!
+//! # `learn` で送り、`predict` で受け取る
+//!
+//! tick はプラグインの学習材料でもあるので、`dopredict = false`（prefetch を
+//! 止めている）の間も送り続ける。止めるとプラグインのモデルだけが観測の空白を
+//! 挟むことになる。送った tick の答えを取りに行かないことはあるが、それは
+//! こちらの都合なので `stale_responses` には数えない。
+//!
+//! # 退避先も学ばせる
+//!
+//! プラグインが走っている間も内蔵モデルに `learn` を通す。冷えた退避先に
+//! 落ちるのでは退避の意味がない。永続化されるのも退避先の状態で、プラグインは
+//! 自分の状態を自分で持つ。
 
 use super::protocol::{
     DaemonMessage, PROTOCOL_VERSION, PluginMessage, ScoreVerdict, verify_scores,
 };
-use crate::domain::{ExeId, ExeKey};
-use crate::prediction::{PredictionContext, Predictor};
+use crate::domain::ExeKey;
+use crate::prediction::model::{ModelContext, ModelState, PredictionModel, derive_map_scores};
+use crate::prediction::types::Prediction;
+use crate::stores::Stores;
 use half::f16;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -27,24 +42,24 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-/// 予測器プラグインの起動設定。
+/// 予測モデルプラグインの起動設定。
 #[derive(Debug, Clone)]
-pub struct PluginPredictorConfig {
+pub struct PluginModelConfig {
     pub command: PathBuf,
     pub args: Vec<String>,
     /// exec 前に降格するユーザ（uid, gid）。
     pub drop_to: Option<(u32, u32)>,
     /// 応答を待つ上限。既定は cycle の 1/4。
     ///
-    /// これは tick 全体の予算を予測器が食い潰さないための上限であって、
+    /// これは tick 全体の予算を予測モデルが食い潰さないための上限であって、
     /// プラグインの応答時間の目安ではない。
     pub timeout: Duration,
 }
 
-/// どの予測器が実際に動いているか。
+/// どの予測モデルが実際に動いているか。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PredictorStatus {
-    /// 設定で指定された予測器の名前。
+    /// 設定で指定されたモデルの名前。
     pub configured: String,
     /// 直近の tick で実際にスコアを出した実装の名前。
     ///
@@ -62,11 +77,17 @@ pub struct PredictorStatus {
     pub unknown_paths: u64,
 }
 
-pub struct PluginPredictor {
-    config: PluginPredictorConfig,
-    fallback: Box<dyn Predictor>,
+pub struct PluginModel {
+    config: PluginModelConfig,
+    fallback: Box<dyn PredictionModel>,
     /// 走っているプラグイン。`None` なら次の tick で起動を試みる。
     running: Option<RunningPlugin>,
+    /// 送ったが、まだ答えを受け取っていない tick。
+    ///
+    /// `learn` で立て、`predict` で下ろす。`predict` が呼ばれない tick
+    /// （`dopredict = false`）では立ったまま次の `learn` に持ち越され、そこで
+    /// 「自分で取りに行かなかった答え」として黙って捨てられる。
+    pending: Option<u64>,
     status: PredictorStatus,
 }
 
@@ -78,8 +99,8 @@ struct RunningPlugin {
     name: String,
 }
 
-impl PluginPredictor {
-    pub fn new(config: PluginPredictorConfig, fallback: Box<dyn Predictor>) -> Self {
+impl PluginModel {
+    pub fn new(config: PluginModelConfig, fallback: Box<dyn PredictionModel>) -> Self {
         let configured = config
             .command
             .file_name()
@@ -94,6 +115,7 @@ impl PluginPredictor {
             config,
             fallback,
             running: None,
+            pending: None,
         }
     }
 
@@ -101,12 +123,12 @@ impl PluginPredictor {
         self.status.clone()
     }
 
-    /// 内蔵の予測器で代替する。
-    fn fall_back(&mut self, ctx: PredictionContext<'_>, reason: &str) -> FxHashMap<ExeId, f16> {
+    /// 内蔵のモデルで代替する。
+    fn fall_back(&mut self, ctx: ModelContext<'_>, reason: &str) -> Prediction {
         self.status.fallbacks += 1;
         self.status.active = self.fallback.name().to_string();
         debug!(reason, "predictor fell back to the built-in implementation");
-        self.fallback.score_exes(ctx)
+        self.fallback.predict(ctx)
     }
 
     /// プラグインが走っていなければ起動する。
@@ -127,32 +149,58 @@ impl PluginPredictor {
         }
     }
 
-    /// 1 往復する。失敗したらプラグインを畳んで `None` を返す。
-    fn exchange(&mut self, ctx: &PredictionContext<'_>) -> Option<Vec<(PathBuf, f32)>> {
-        let scan_id = ctx.scan_id;
-        let timeout = self.config.timeout;
-        let plugin = self.running.as_mut()?;
-
-        // 前の tick で遅れて届いた応答が残っていると、今回の応答と取り違える。
-        // 送る前に捨てる。
+    /// 溜まっている受信を捨てる。
+    ///
+    /// 前の tick で遅れて届いた答えが残っていると、今回の答えと取り違える。
+    /// ただし `pending` に残っているもの（`predict` を呼ばなかった tick の答え）は
+    /// こちらの都合で取りに行かなかっただけなので、プラグインの落ち度として
+    /// 数えない。
+    fn drain(&mut self) {
+        let unconsumed = self.pending.take();
         let mut stale = 0u64;
-        while let Ok(message) = plugin.rx.try_recv() {
-            if matches!(message, PluginMessage::Scores { .. }) {
-                stale += 1;
+        if let Some(plugin) = self.running.as_mut() {
+            while let Ok(message) = plugin.rx.try_recv() {
+                match message {
+                    PluginMessage::Scores { scan_id, .. } => {
+                        if Some(scan_id) != unconsumed {
+                            stale += 1;
+                        }
+                    }
+                    PluginMessage::Warning { message } => {
+                        warn!(plugin = %plugin.name, "{message}");
+                    }
+                    PluginMessage::Ready { .. } => {}
+                }
             }
         }
         self.status.stale_responses += stale;
+    }
 
+    /// tick を送る。送れたら `true`。
+    fn send_tick(&mut self, ctx: &ModelContext<'_>) -> bool {
         let tick = build_tick(ctx);
+        let Some(plugin) = self.running.as_mut() else {
+            return false;
+        };
         if let Err(err) = send(&mut plugin.stdin, &tick) {
             warn!(?err, "failed to send tick to the predictor plugin");
             self.running = None;
+            return false;
+        }
+        true
+    }
+
+    /// 送った tick の答えを待つ。取れなければ `None`。
+    fn await_scores(&mut self, scan_id: u64) -> Option<Vec<(PathBuf, f32)>> {
+        if self.pending != Some(scan_id) {
             return None;
         }
+        self.pending = None;
 
-        // 応答が来るまで待つ。scores 以外（warning）は数えて待ち続ける。
+        let timeout = self.config.timeout;
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            let plugin = self.running.as_mut()?;
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             match plugin.rx.recv_timeout(remaining) {
                 Ok(PluginMessage::Scores { scan_id: got, exes }) => {
@@ -188,21 +236,30 @@ impl PluginPredictor {
     }
 }
 
-impl Predictor for PluginPredictor {
-    fn score_exes(&mut self, ctx: PredictionContext<'_>) -> FxHashMap<ExeId, f16> {
-        self.ensure_running();
+impl PredictionModel for PluginModel {
+    fn learn(&mut self, ctx: ModelContext<'_>) {
+        // 退避先も学ばせる。冷えたモデルに落ちるのでは退避の意味がない。
+        self.fallback.learn(ctx);
 
-        let Some(exes) = self.exchange(&ctx) else {
+        self.ensure_running();
+        self.drain();
+        if self.send_tick(&ctx) {
+            self.pending = Some(ctx.scan_id);
+        }
+    }
+
+    fn predict(&mut self, ctx: ModelContext<'_>) -> Prediction {
+        let Some(exes) = self.await_scores(ctx.scan_id) else {
             return self.fall_back(ctx, "no usable response");
         };
         let stores = ctx.stores;
 
-        let mut scores = FxHashMap::default();
+        let mut exe_scores = FxHashMap::default();
         let mut unknown = 0u64;
         for (path, score) in exes {
             match stores.exes.id_by_key(&ExeKey::new(path)) {
                 Some(id) => {
-                    scores.insert(id, f16::from_f32(score));
+                    exe_scores.insert(id, f16::from_f32(score));
                 }
                 // モデルに無い exe。プラグインが独自に知っているものを返して
                 // きても prefetch はできない。数えて捨てる。
@@ -215,11 +272,44 @@ impl Predictor for PluginPredictor {
             .as_ref()
             .map(|p| p.name.clone())
             .unwrap_or_else(|| self.status.configured.clone());
-        scores
+
+        // プラグインは exe のスコアだけを返す。map への伝播は既定の式で行う。
+        // `MapKey`（パス + オフセット + 長さ）を線に載せずに済ませるための
+        // 契約で、重み付きの導出をしたいモデルは内蔵側で実装する。
+        Prediction {
+            map_scores: derive_map_scores(stores, &exe_scores),
+            exe_scores,
+        }
+    }
+
+    /// 永続化するのは**退避先の状態**。
+    ///
+    /// プラグインのモデルは別プロセスの持ち物で、デーモンからは中身が見えない。
+    /// 保存する名前と版も退避先が名乗るので、プラグインを外しても内蔵モデルの
+    /// 状態がそのまま読める。
+    fn save_state(&self, stores: &Stores) -> ModelState {
+        self.fallback.save_state(stores)
+    }
+
+    fn load_state(&mut self, state: ModelState, stores: &Stores) {
+        self.fallback.load_state(state, stores);
     }
 
     fn name(&self) -> &str {
         &self.status.active
+    }
+
+    /// プラグインが走っているあいだは `None`。
+    ///
+    /// プラグインの状態は別プロセスにあり、数えようがない。退避先の数を出すと
+    /// 「今のモデルはこれだけ覚えている」と読まれてしまう。退避しているときだけ
+    /// 退避先の数が正しい答えになる。
+    fn size(&self) -> Option<usize> {
+        if self.running.is_some() {
+            None
+        } else {
+            self.fallback.size()
+        }
     }
 
     fn status(&self) -> Option<PredictorStatus> {
@@ -227,16 +317,16 @@ impl Predictor for PluginPredictor {
     }
 }
 
-impl std::fmt::Debug for PluginPredictor {
+impl std::fmt::Debug for PluginModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PluginPredictor")
+        f.debug_struct("PluginModel")
             .field("status", &self.status)
             .field("running", &self.running.is_some())
             .finish()
     }
 }
 
-impl Drop for PluginPredictor {
+impl Drop for PluginModel {
     fn drop(&mut self) {
         if let Some(plugin) = self.running.take() {
             reap(plugin.child);
@@ -259,7 +349,7 @@ fn reap(mut child: Child) {
     let _ = child.wait();
 }
 
-fn spawn(config: &PluginPredictorConfig) -> std::io::Result<RunningPlugin> {
+fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
     use std::os::unix::process::CommandExt;
 
     let mut command = Command::new(&config.command);
@@ -358,10 +448,10 @@ fn send(stdin: &mut ChildStdin, message: &DaemonMessage) -> std::io::Result<()> 
 }
 
 /// 送る差分を組み立てる。
-fn build_tick(ctx: &PredictionContext<'_>) -> DaemonMessage {
+fn build_tick(ctx: &ModelContext<'_>) -> DaemonMessage {
     let paths =
         |keys: &[ExeKey]| -> Vec<PathBuf> { keys.iter().map(|k| k.path().to_path_buf()).collect() };
-    let PredictionContext {
+    let ModelContext {
         stores,
         delta,
         scan_id,
@@ -399,29 +489,59 @@ fn assert_send<T: Send>() {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::MapSegment;
+    use crate::domain::{ExeId, MapSegment};
     use crate::observation::ModelDelta;
     use crate::stores::Stores;
     use std::sync::mpsc::TryRecvError;
 
     /// 固定のスコアを返すダミー。退避先として使う。
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct Fixed {
         name: &'static str,
         score: f32,
+        /// `learn` が呼ばれた回数。退避先も学ぶことを確かめる。
+        learned: usize,
     }
 
-    impl Predictor for Fixed {
-        fn score_exes(&mut self, ctx: PredictionContext<'_>) -> FxHashMap<ExeId, f16> {
-            ctx.stores
+    impl Fixed {
+        fn new(name: &'static str, score: f32) -> Self {
+            Self {
+                name,
+                score,
+                learned: 0,
+            }
+        }
+    }
+
+    impl PredictionModel for Fixed {
+        fn learn(&mut self, _ctx: ModelContext<'_>) {
+            self.learned += 1;
+        }
+        fn predict(&mut self, ctx: ModelContext<'_>) -> Prediction {
+            let exe_scores: FxHashMap<ExeId, f16> = ctx
+                .stores
                 .exes
                 .iter()
                 .map(|(id, _)| (id, f16::from_f32(self.score)))
-                .collect()
+                .collect();
+            Prediction {
+                map_scores: derive_map_scores(ctx.stores, &exe_scores),
+                exe_scores,
+            }
         }
         fn name(&self) -> &str {
             self.name
         }
+        fn size(&self) -> Option<usize> {
+            Some(self.learned)
+        }
+    }
+
+    /// 1 tick 回して予測を返す。`learn` が先、`predict` が後という順番は
+    /// エンジンの契約なので、テストでもそう呼ぶ。
+    fn tick(model: &mut PluginModel, ctx: ModelContext<'_>) -> Prediction {
+        model.learn(ctx);
+        model.predict(ctx)
     }
 
     fn stores_with(exes: &[&str]) -> Stores {
@@ -435,8 +555,8 @@ mod tests {
     }
 
     /// テスト用の文脈。`scan_id` は 1 固定で足りる（1 tick しか回さない）。
-    fn ctx<'a>(stores: &'a Stores, delta: &'a ModelDelta) -> PredictionContext<'a> {
-        PredictionContext {
+    fn ctx<'a>(stores: &'a Stores, delta: &'a ModelDelta) -> ModelContext<'a> {
+        ModelContext {
             stores,
             delta,
             scan_id: 1,
@@ -444,8 +564,8 @@ mod tests {
         }
     }
 
-    fn config(command: &str, timeout_ms: u64) -> PluginPredictorConfig {
-        PluginPredictorConfig {
+    fn config(command: &str, timeout_ms: u64) -> PluginModelConfig {
+        PluginModelConfig {
             command: PathBuf::from(command),
             args: Vec::new(),
             drop_to: None,
@@ -454,7 +574,7 @@ mod tests {
     }
 
     /// 与えた本体でシェルスクリプトのプラグインを作る。
-    fn script(dir: &std::path::Path, body: &str) -> PluginPredictorConfig {
+    fn script(dir: &std::path::Path, body: &str) -> PluginModelConfig {
         let path = dir.join("predictor.sh");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         let mut perms = std::fs::metadata(&path).unwrap().permissions();
@@ -469,15 +589,12 @@ mod tests {
     fn a_missing_command_falls_back_without_failing() {
         // プラグインが動かないことで予測が止まってはいけない。
         let stores = stores_with(&["/usr/bin/a"]);
-        let mut predictor = PluginPredictor::new(
+        let mut predictor = PluginModel::new(
             config("/nonexistent/predictor", 100),
-            Box::new(Fixed {
-                name: "markov",
-                score: 0.5,
-            }),
+            Box::new(Fixed::new("markov", 0.5)),
         );
 
-        let scores = predictor.score_exes(ctx(&stores, &ModelDelta::default()));
+        let scores = tick(&mut predictor, ctx(&stores, &ModelDelta::default())).exe_scores;
         assert_eq!(scores.len(), 1, "退避先のスコアが出る");
         assert_eq!(predictor.status().fallbacks, 1);
         assert_eq!(predictor.status().active, "markov");
@@ -504,15 +621,9 @@ done"#,
         );
 
         let stores = stores_with(&["/usr/bin/a"]);
-        let mut predictor = PluginPredictor::new(
-            cfg,
-            Box::new(Fixed {
-                name: "markov",
-                score: 0.5,
-            }),
-        );
+        let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.5)));
 
-        let scores = predictor.score_exes(ctx(&stores, &ModelDelta::default()));
+        let scores = tick(&mut predictor, ctx(&stores, &ModelDelta::default())).exe_scores;
         let id = stores.exes.id_by_key(&ExeKey::new("/usr/bin/a")).unwrap();
         assert_eq!(
             scores.get(&id).copied().map(f16::to_f32),
@@ -536,15 +647,9 @@ sleep 300"#,
         cfg.timeout = Duration::from_millis(300);
 
         let stores = stores_with(&["/usr/bin/a"]);
-        let mut predictor = PluginPredictor::new(
-            cfg,
-            Box::new(Fixed {
-                name: "markov",
-                score: 0.25,
-            }),
-        );
+        let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.25)));
 
-        let scores = predictor.score_exes(ctx(&stores, &ModelDelta::default()));
+        let scores = tick(&mut predictor, ctx(&stores, &ModelDelta::default())).exe_scores;
         let id = stores.exes.id_by_key(&ExeKey::new("/usr/bin/a")).unwrap();
         assert_eq!(scores.get(&id).copied().map(f16::to_f32), Some(0.25));
         assert_eq!(predictor.status().timeouts, 1);
@@ -562,15 +667,9 @@ sleep 300"#,
         );
 
         let stores = stores_with(&["/usr/bin/a"]);
-        let mut predictor = PluginPredictor::new(
-            cfg,
-            Box::new(Fixed {
-                name: "markov",
-                score: 0.5,
-            }),
-        );
+        let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.5)));
 
-        let _ = predictor.score_exes(ctx(&stores, &ModelDelta::default()));
+        let _ = tick(&mut predictor, ctx(&stores, &ModelDelta::default()));
         assert_eq!(
             predictor.status().active,
             "markov",
@@ -594,15 +693,9 @@ done"#,
         );
 
         let stores = stores_with(&["/usr/bin/a"]);
-        let mut predictor = PluginPredictor::new(
-            cfg,
-            Box::new(Fixed {
-                name: "markov",
-                score: 0.1,
-            }),
-        );
+        let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.1)));
 
-        let scores = predictor.score_exes(ctx(&stores, &ModelDelta::default()));
+        let scores = tick(&mut predictor, ctx(&stores, &ModelDelta::default())).exe_scores;
         assert_eq!(scores.len(), 1, "モデルに無いパスは載らない");
         assert_eq!(predictor.status().unknown_paths, 1);
     }
@@ -621,7 +714,7 @@ done"#,
             ..Default::default()
         };
 
-        let context = PredictionContext {
+        let context = ModelContext {
             stores: &stores,
             delta: &delta,
             scan_id: 9,

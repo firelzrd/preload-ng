@@ -4,7 +4,7 @@ use config::Config;
 use orchestrator::clock::SystemClock;
 use orchestrator::observation::{CompositeScanner, DefaultAdmissionPolicy, DefaultModelUpdater};
 use orchestrator::persistence::NoopRepository;
-use orchestrator::prediction::MarkovPredictor;
+use orchestrator::prediction::MarkovModel;
 use orchestrator::prefetch::{GreedyPrefetchPlanner, NoopPrefetcher};
 use orchestrator::{PreloadEngine, Services};
 
@@ -24,7 +24,7 @@ async fn procfs_scanner_observes_current_exe() {
         scanner: Box::new(CompositeScanner::procfs_only()),
         admission: Box::new(DefaultAdmissionPolicy::new(&config)),
         updater: Box::new(DefaultModelUpdater::new(&config)),
-        predictor: Box::new(MarkovPredictor::new(&config)),
+        model: Box::new(MarkovModel::new(&config)),
         planner: Box::new(GreedyPrefetchPlanner::new(&config)),
         prefetcher: Box::new(NoopPrefetcher),
         repo: Box::new(NoopRepository),

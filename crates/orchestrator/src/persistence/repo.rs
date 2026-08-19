@@ -2,9 +2,10 @@
 
 use crate::error::Error;
 use crate::persistence::{
-    ExeMapRecord, ExeRecord, MapRecord, MarkovRecord, SNAPSHOT_SCHEMA_VERSION, SnapshotMeta,
-    StateSnapshot, StoresSnapshot,
+    ExeMapRecord, ExeRecord, MapRecord, SNAPSHOT_SCHEMA_VERSION, SnapshotMeta, StateSnapshot,
+    StoresSnapshot,
 };
+use crate::prediction::{ModelRow, ModelState};
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -32,14 +33,7 @@ impl StateRepository for NoopRepository {
                 app_version: None,
                 created_at: None,
             },
-            state: StateSnapshot {
-                model_time: 0,
-                last_accounting_time: 0,
-                exes: Vec::new(),
-                maps: Vec::new(),
-                exe_maps: Vec::new(),
-                markov_edges: Vec::new(),
-            },
+            state: StateSnapshot::default(),
         })
     }
 
@@ -91,7 +85,7 @@ impl SqliteRepository {
         sqlx::query!("DELETE FROM exe_maps")
             .execute(&mut *tx)
             .await?;
-        sqlx::query!("DELETE FROM markovs")
+        sqlx::query!("DELETE FROM model_state")
             .execute(&mut *tx)
             .await?;
 
@@ -152,38 +146,48 @@ impl SqliteRepository {
             let map_path = map.map_key.path.to_string_lossy().to_string();
             let map_offset = map.map_key.offset as i64;
             let map_length = map.map_key.length as i64;
-            let prob = map.prob as f64;
             sqlx::query!(
-                "INSERT INTO exe_maps (exe_path, map_path, map_offset, map_length, prob) \
-                 VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO exe_maps (exe_path, map_path, map_offset, map_length) \
+                 VALUES (?, ?, ?, ?)",
                 exe_path,
                 map_path,
                 map_offset,
-                map_length,
-                prob
+                map_length
             )
             .execute(&mut *tx)
             .await?;
         }
 
-        for markov in &snapshot.state.markov_edges {
-            let ttl: Vec<u8> = rkyv::to_bytes::<rkyv::rancor::Error>(&markov.time_to_leave)
-                .map_err(|err| Error::RkyvSerialize(err.to_string()))?
-                .into();
-            let tp: Vec<u8> = rkyv::to_bytes::<rkyv::rancor::Error>(&markov.transition_prob)
-                .map_err(|err| Error::RkyvSerialize(err.to_string()))?
-                .into();
-            let exe_a = markov.exe_a.to_string_lossy().to_string();
-            let exe_b = markov.exe_b.to_string_lossy().to_string();
-            let both_running_time = markov.both_running_time as i64;
+        let model = &snapshot.state.model;
+        let model_name = model.name.clone();
+        let version = model.version as i64;
+        for row in &model.rows {
+            // キーは 2 本まで。単項のモデルは `key_b` を空にする。3 本以上は
+            // テーブルの形が受け付けないので、静かに切り詰めずに落とす。
+            let mut keys = row.keys.iter();
+            let Some(key_a) = keys.next().map(|p| p.to_string_lossy().to_string()) else {
+                return Err(Error::ModelRowShape("a model row carried no key".into()));
+            };
+            let key_b = keys
+                .next()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if keys.next().is_some() {
+                return Err(Error::ModelRowShape(format!(
+                    "a model row carried {} keys; model_state stores at most 2",
+                    row.keys.len()
+                )));
+            }
+            let values_json =
+                serde_json::to_string(&row.values).map_err(|err| Error::Json(err.to_string()))?;
             sqlx::query!(
-                "INSERT INTO markovs (exe_a, exe_b, time_to_leave, transition_prob, both_running_time) \
+                "INSERT INTO model_state (model_name, version, key_a, key_b, values_json) \
                  VALUES (?, ?, ?, ?, ?)",
-                exe_a,
-                exe_b,
-                ttl,
-                tp,
-                both_running_time
+                model_name,
+                version,
+                key_a,
+                key_b,
+                values_json
             )
             .execute(&mut *tx)
             .await?;
@@ -200,14 +204,7 @@ impl SqliteRepository {
             app_version: None,
             created_at: None,
         };
-        let mut state = StateSnapshot {
-            model_time: 0,
-            last_accounting_time: 0,
-            exes: Vec::new(),
-            maps: Vec::new(),
-            exe_maps: Vec::new(),
-            markov_edges: Vec::new(),
-        };
+        let mut state = StateSnapshot::default();
 
         let row = sqlx::query!(
             "SELECT schema_version as \"schema_version!\", app_version, created_at, \
@@ -259,7 +256,7 @@ impl SqliteRepository {
 
         let rows = sqlx::query!(
             "SELECT exe_path as \"exe_path!\", map_path as \"map_path!\", map_offset as \"map_offset!\", \
-             map_length as \"map_length!\", prob as \"prob!\" FROM exe_maps"
+             map_length as \"map_length!\" FROM exe_maps"
         )
         .fetch_all(&self.pool)
         .await?;
@@ -271,33 +268,45 @@ impl SqliteRepository {
                     row.map_offset as u64,
                     row.map_length as u64,
                 ),
-                prob: row.prob as f32,
             });
         }
 
         let rows = sqlx::query!(
-            "SELECT exe_a as \"exe_a!\", exe_b as \"exe_b!\", time_to_leave as \"time_to_leave!\", \
-             transition_prob as \"transition_prob!\", both_running_time as \"both_running_time!\" \
-             FROM markovs"
+            "SELECT model_name as \"model_name!\", version as \"version!\", key_a as \"key_a!\", \
+             key_b as \"key_b!\", values_json as \"values_json!\" FROM model_state"
         )
         .fetch_all(&self.pool)
         .await?;
+        // 1 つの DB には 1 つのモデルの状態しか入らない（保存時に全消しして
+        // 書き直す）。それでも最初の行の名乗りを採って残りを検査するのは、
+        // 手で書き足された DB を黙って混ぜないため。
+        let mut model = ModelState::default();
+        let mut mismatched = 0usize;
         for row in rows {
-            let ttl = row.time_to_leave;
-            let tp = row.transition_prob;
-            let time_to_leave: [f32; 4] = rkyv::from_bytes::<[f32; 4], rkyv::rancor::Error>(&ttl)
-                .map_err(|err| Error::RkyvDeserialize(err.to_string()))?;
-            let transition_prob: [[f32; 4]; 4] =
-                rkyv::from_bytes::<[[f32; 4]; 4], rkyv::rancor::Error>(&tp)
-                    .map_err(|err| Error::RkyvDeserialize(err.to_string()))?;
-            state.markov_edges.push(MarkovRecord {
-                exe_a: PathBuf::from(row.exe_a),
-                exe_b: PathBuf::from(row.exe_b),
-                time_to_leave,
-                transition_prob,
-                both_running_time: row.both_running_time as u64,
-            });
+            if model.rows.is_empty() && model.name.is_empty() {
+                model.name = row.model_name.clone();
+                model.version = row.version as u32;
+            }
+            if row.model_name != model.name || row.version as u32 != model.version {
+                mismatched += 1;
+                continue;
+            }
+            let values: Vec<f64> = serde_json::from_str(&row.values_json)
+                .map_err(|err| Error::Json(err.to_string()))?;
+            let mut keys = vec![PathBuf::from(row.key_a)];
+            if !row.key_b.is_empty() {
+                keys.push(PathBuf::from(row.key_b));
+            }
+            model.rows.push(ModelRow { keys, values });
         }
+        if mismatched > 0 {
+            tracing::warn!(
+                mismatched,
+                model = %model.name,
+                "ignored model_state rows written by a different model or layout"
+            );
+        }
+        state.model = model;
 
         Ok(StoresSnapshot { meta, state })
     }

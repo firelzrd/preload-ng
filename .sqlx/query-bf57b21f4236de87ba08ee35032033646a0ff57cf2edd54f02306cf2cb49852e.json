@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "DELETE FROM markovs",
+  "query": "DELETE FROM model_state",
   "describe": {
     "columns": [],
     "parameters": {
@@ -8,5 +8,5 @@
     },
     "nullable": []
   },
-  "hash": "1f65e0547bf987915f5448b278d3ec9059cf80b8ccf86f41865e020933c7b8a3"
+  "hash": "bf57b21f4236de87ba08ee35032033646a0ff57cf2edd54f02306cf2cb49852e"
 }

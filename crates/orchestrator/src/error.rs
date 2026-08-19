@@ -16,11 +16,12 @@ pub enum Error {
     #[error("sqlx error: {0}")]
     Sqlx(#[from] sqlx::Error),
 
-    #[error("serialization error: {0}")]
-    RkyvSerialize(String),
+    #[error("json error: {0}")]
+    Json(String),
 
-    #[error("deserialization error: {0}")]
-    RkyvDeserialize(String),
+    /// モデルが保管側の受け付けない形の行を出した。
+    #[error("model row shape: {0}")]
+    ModelRowShape(String),
 
     #[error("invalid path: {0}")]
     InvalidPath(PathBuf),

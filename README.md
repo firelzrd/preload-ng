@@ -72,7 +72,7 @@ counters.
 - **Arc\<Path\> interning**: Shared path references use `Arc<Path>` for O(1) clone instead of copying `PathBuf`.
 - **SIMD-friendly Markov updates**: Branchless transition probability updates, 4-lane parallel accumulators for map score aggregation, and AoS-to-SoA layout conversion for cache efficiency.
 - **fast_exp_neg()**: Range-reduction + 5th-order polynomial approximation (~20 ns → ~3–5 ns per call).
-- **fp16 storage**: MarkovEdge fields (`time_to_leave`, `transition_prob`) and Prediction scores stored as f16, halving per-entry memory. F16C SIMD batch conversion via the `half` crate; f32 serialization in the persistence layer for backward compatibility.
+- **fp16 storage**: MarkovEdge fields (`time_to_leave`, `transition_prob`) and Prediction scores stored as f16, halving per-entry memory. F16C SIMD batch conversion via the `half` crate; persisted as f64 JSON so a model's state stays readable with `sqlite3`.
 - **SQLite persistence tuning**: Batch INSERT with prepared statement reuse, WAL mode, `synchronous=NORMAL`, `mmap_size=256 MB`, `cache_size=8 MB`.
 - **target-cpu=native build**: Enables AVX2/FMA/BMI2 instruction sets via `.cargo/config.toml`.
 - **Poll-based fanotify**: Replaced fixed-sleep polling with `poll(2)` for lower latency event delivery.
