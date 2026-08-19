@@ -71,6 +71,20 @@ residency_ttl_cycles = 5
 #   $XDG_RUNTIME_DIR/preload-ng/status.sock (otherwise)
 status_socket = true
 
+# External observation plugins, run as child processes. See
+# docs/plugin-protocol.md. They are peers of the built-in procfs and fanotify
+# sources: a plugin failing shrinks what is observed, it does not stop the
+# daemon, and `doscan = false` + a plugin is a valid configuration.
+#
+# [[system.plugin]]
+# name = "pinned"
+# command = "/usr/libexec/preload-ng/pinned.py"
+# args = ["/etc/preload-ng/pinned.list"]
+# # Drop to this user before exec. preload-ng itself runs as root with
+# # CAP_SYS_ADMIN; a plugin that does not need that should not have it.
+# # If the name cannot be resolved the plugin is not started.
+# user = "nobody"
+
 [persistence]
 # Path to the state database.
 # Defaults to $XDG_CACHE_HOME/preload-ng/state.db (~/.cache/preload-ng/state.db).

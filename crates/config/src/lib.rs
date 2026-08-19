@@ -4,6 +4,7 @@ mod error;
 mod memory_policy;
 mod model;
 mod persistence;
+mod plugin;
 mod sort_strategy;
 mod system;
 
@@ -11,6 +12,7 @@ pub use error::Error;
 pub use memory_policy::MemoryPolicy;
 pub use model::Model;
 pub use persistence::Persistence;
+pub use plugin::PluginSpec;
 pub use sort_strategy::SortStrategy;
 pub use system::System;
 

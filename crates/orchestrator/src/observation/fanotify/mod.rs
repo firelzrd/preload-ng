@@ -215,14 +215,14 @@ impl Drop for FanotifyWatcher {
 /// だけ。procfs 走査のように毎回システムを歩き回るわけではない。
 pub struct FanotifySource {
     watcher: Arc<FanotifyWatcher>,
-    last_emitted: u64,
+    emitted: u64,
 }
 
 impl FanotifySource {
     pub fn new(watcher: Arc<FanotifyWatcher>) -> Self {
         Self {
             watcher,
-            last_emitted: 0,
+            emitted: 0,
         }
     }
 
@@ -235,7 +235,7 @@ impl FanotifySource {
 impl ObservationSource for FanotifySource {
     fn collect(&mut self, time: u64, _scan_id: u64) -> Result<SourceOutput, Error> {
         let events = self.watcher.drain(time);
-        self.last_emitted = events.len() as u64;
+        self.emitted = self.emitted.saturating_add(events.len() as u64);
         Ok(SourceOutput::from_events(events))
     }
 
@@ -248,7 +248,7 @@ impl ObservationSource for FanotifySource {
         Some(
             SourceStats {
                 name: "fanotify".to_string(),
-                events_emitted: self.last_emitted,
+                events_emitted: self.emitted,
                 // キュー溢れは観測の穴。取りこぼしとして第一級で報告する。
                 events_dropped: raw.queue_overflows.saturating_add(raw.events_dropped),
                 detail: Default::default(),

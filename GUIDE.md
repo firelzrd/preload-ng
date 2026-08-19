@@ -191,6 +191,47 @@ Example: `memavailable = 90` means the planner can use 90% of available memory.
   actually happens. `0` re-checks every cycle.
 - `status_socket`: Expose runtime status on a Unix socket for `preload-ng top`.
 
+### `[[system.plugin]]`
+
+External observation plugins, run as child processes. They report what programs
+are running and what files those use, and preload-ng folds that into the same
+model it builds from `/proc` and fanotify.
+
+```toml
+[[system.plugin]]
+name = "pinned"
+command = "/usr/libexec/preload-ng/pinned.py"
+args = ["/etc/preload-ng/pinned.list"]
+user = "nobody"
+```
+
+- `name`: shown in logs and as the source name in `preload-ng top`.
+- `command`: absolute path to the program.
+- `args`: arguments passed to it.
+- `user`: optional. Drop to this user before `exec`. preload-ng runs as root
+  with `CAP_SYS_ADMIN`; a plugin that does not need that should not have it. If
+  the name cannot be resolved the plugin is not started, rather than running
+  with privileges the configuration asked to give up.
+
+A plugin is a peer of the built-in sources, not an addition to them, so running
+only a plugin is a valid configuration:
+
+```toml
+[system]
+doscan = false
+fanotify = false
+```
+
+A plugin that exits is restarted with backoff; while it is down the daemon keeps
+running on whatever other sources it has. `preload-ng top` shows each source
+with its own event and drop counts, so a plugin that is failing or sending
+rejected data shows up as a number rather than as silence.
+
+Writing one: see [docs/plugin-protocol.md](./docs/plugin-protocol.md). The
+protocol is newline-delimited JSON over stdout, so a plugin can be written in
+any language; `examples/plugins/pinned.py` is a complete one in about 150 lines
+of dependency-free Python.
+
 ### `[persistence]`
 
 - `state_path`: Path to the SQLite state DB. Defaults to

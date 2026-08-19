@@ -5,6 +5,7 @@ mod composite;
 mod event;
 pub mod fanotify;
 mod model_updater;
+pub mod plugin;
 mod procfs_source;
 mod source;
 
@@ -16,6 +17,7 @@ pub use composite::CompositeScanner;
 pub use event::{Observation, ObservationEvent, ObservationOrigin, ScanWarning};
 pub use fanotify::{FanotifySource, FanotifyStats, FanotifyWatcher};
 pub use model_updater::{DefaultModelUpdater, ModelDelta, ModelUpdater};
+pub use plugin::{PluginConfig, PluginSource};
 pub use procfs_source::ProcfsSource;
 pub use source::{ObservationSource, SourceOutput, SourceStats};
 

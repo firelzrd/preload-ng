@@ -96,7 +96,8 @@ or future features.
   `CompositeScanner`, holds a `Vec<Box<dyn ObservationSource>>` and frames
   their output.
   - `ObservationSource`: one way of observing. `ProcfsSource` walks `/proc`;
-    `FanotifySource` drains the `FAN_OPEN` watcher. They are peers, so any
+    `FanotifySource` drains the `FAN_OPEN` watcher; `PluginSource` supervises an
+    external process (see `docs/plugin-protocol.md`). They are peers, so any
     combination is a valid configuration, and a source failing is a
     `ScanWarning`, not a dead daemon.
   - `MemStat` is deliberately **not** a source. It answers "how much memory is

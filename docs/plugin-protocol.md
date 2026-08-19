@@ -1,0 +1,171 @@
+# Observation plugin protocol
+
+preload-ng can take observations from external processes. A plugin reports what
+programs are running and what files they use; preload-ng folds that into the
+same model it builds from `/proc` and fanotify.
+
+Plugins are ordinary programs in any language. They run as child processes of
+the daemon and speak newline-delimited JSON over stdout.
+
+## Why out of process
+
+preload-ng runs as root with `CAP_SYS_ADMIN` — it needs that for fanotify.
+Loading third-party code into that process would give it the same privileges,
+and Rust has no stable ABI, so a compiled plugin would break on every toolchain
+bump. A child process avoids both: the daemon can drop privileges before `exec`,
+a crashing plugin cannot take the daemon down, and the plugin can be written in
+whatever language suits the job — eBPF tooling in C or Go, an experiment in
+Python.
+
+## Lifecycle
+
+The daemon starts the plugin, writes one `hello` line to its stdin, and reads
+messages from its stdout until the process exits. Anything on stderr is
+forwarded to the daemon's log.
+
+```
+daemon                                    plugin
+  |-- spawn (optionally as another user) ---->|
+  |-- {"type":"hello",...} on stdin --------->|
+  |<------------- {"type":"ready",...} -------|
+  |<------------- {"type":"exe_seen",...} ----|
+  |<------------- {"type":"map_seen",...} ----|
+  |                     ...                   |
+```
+
+A plugin that exits is restarted with exponential backoff (1s doubling to a
+60s ceiling). While it is down the daemon keeps running on its other sources;
+losing one observation source shrinks what is seen, it does not stop
+prefetching.
+
+On shutdown the daemon kills the plugin's whole **process group**. A plugin that
+spawns helpers should expect them to be killed too — and must not rely on
+outliving the daemon.
+
+## Messages
+
+One JSON object per line. Unknown message types are a protocol error, not
+something to ignore, so that a version mismatch is noticed rather than
+half-understood.
+
+### hello (daemon to plugin)
+
+```json
+{"type":"hello","protocol":1,"role":"observation_source"}
+```
+
+Sent once, then stdin is closed. A plugin may ignore it, but should check
+`protocol` and exit non-zero if it does not recognise the version.
+
+### ready (plugin to daemon)
+
+```json
+{"type":"ready","name":"ebpf-exec","protocol":1,"origin":"file_open"}
+```
+
+Send this once, before any events. `protocol` must be `1`; anything else makes
+the daemon reject the plugin and restart it. `name` is for diagnostics.
+
+`origin` declares what kind of observation this plugin makes, and applies to
+every event it sends. **There is no default, deliberately.**
+
+| `origin` | Meaning | Effect |
+|---|---|---|
+| `file_open` | "this file was just opened" | Counts towards preload-ng's own hit-rate measurement |
+| `proc_maps` | "this file is currently mapped" | Feeds the model; not used to confirm a hit |
+
+Declaring `file_open` when you are not observing opens silently inflates the
+precision preload-ng reports about itself. If you are reporting a standing set
+of files rather than observed opens, say `proc_maps`.
+
+### exe_seen (plugin to daemon)
+
+```json
+{"type":"exe_seen","path":"/usr/bin/firefox","pid":4242}
+```
+
+`path` must be absolute. `pid` only distinguishes processes within one cycle;
+use `0` if the observation is not tied to a live process.
+
+### map_seen (plugin to daemon)
+
+```json
+{"type":"map_seen","exe":"/usr/bin/firefox","path":"/lib/libxul.so","size":198000000}
+```
+
+`exe` and `path` must both be absolute. `size` is optional: omit it and the
+daemon calls `stat` itself, which costs a syscall per event, so send it if you
+already know it.
+
+### warning (plugin to daemon)
+
+```json
+{"type":"warning","message":"ring buffer overflow, 412 events lost"}
+```
+
+Reported as a scan warning and counted against the plugin. Use it for the
+plugin's own gaps — a dropped event is a hole in what preload-ng can measure,
+and it should be visible rather than silent.
+
+## What the daemon checks
+
+The plugin is not a trusted input. Before an event reaches the model:
+
+- Relative paths are rejected. They cannot be resolved later, so a prefetch
+  would fail on every cycle.
+- Paths containing `(deleted)` are rejected, matching the rule applied to
+  `/proc/[pid]/maps`.
+- Zero-length files are dropped; there is nothing to warm.
+- Unparseable lines are counted and skipped. One bad line does not end the
+  stream.
+
+Rejected messages are counted in the plugin's `events_dropped`, visible in
+`preload-ng top`, so a plugin sending relative paths shows up as a number
+rather than as silence.
+
+Filtering by path prefix or minimum size is **not** done here. That is the
+admission policy's job (`exeprefix`, `mapprefix`, `minsize`) and applies to
+plugin events exactly as it does to built-in ones.
+
+## Configuration
+
+```toml
+[[system.plugin]]
+name = "pinned"
+command = "/usr/libexec/preload-ng/pinned.py"
+args = ["/etc/preload-ng/pinned.list"]
+user = "nobody"
+```
+
+- `name` — shown in logs and in `preload-ng top` as the source name.
+- `command` — absolute path.
+- `user` — optional. Drops to that user before `exec`. If the name cannot be
+  resolved the plugin is **not started**: running it as root anyway would be the
+  opposite of what the setting asks for.
+
+Plugins are peers of the built-in sources, so this is a valid configuration:
+
+```toml
+[system]
+doscan = false      # no /proc scanning
+fanotify = false    # no open monitoring
+```
+
+with a plugin as the only source of observations.
+
+## Example
+
+`examples/plugins/pinned.py` keeps a fixed list of programs warm regardless of
+what the model predicts. It is ~150 lines of Python with no dependencies, and
+shows the whole protocol: reading `hello`, sending `ready` with an honest
+`origin`, resolving shared libraries, and emitting events.
+
+## Testing a plugin by hand
+
+The protocol is plain text, so a plugin can be driven from a shell:
+
+```bash
+echo '{"type":"hello","protocol":1,"role":"observation_source"}' | ./my-plugin
+```
+
+Anything it prints is what the daemon would see.

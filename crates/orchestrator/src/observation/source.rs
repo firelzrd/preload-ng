@@ -62,9 +62,17 @@ pub trait ObservationSource: Send + Sync {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceStats {
     pub name: String,
-    /// 直近の収集で出したイベント数。
+    /// 起動以降に出したイベントの**累計**。
+    ///
+    /// 直近の tick 分ではなく累計にするのは、[`events_dropped`](Self::events_dropped)
+    /// と意味を揃えるため。隣り合う 2 つの数の一方が瞬間値でもう一方が累計だと、
+    /// 並べて読んだときに必ず取り違える。
+    ///
+    /// バースト的に報告する情報源（外部プラグインは典型的にそうなる）では、
+    /// 瞬間値はほとんどの tick で 0 になり、動いていないように見えてしまう。
+    /// 「この情報源は何か出しているか」に答えられるのは累計のほう。
     pub events_emitted: u64,
-    /// 取りこぼした数。fanotify のキュー溢れなど。
+    /// 取りこぼした数の累計。fanotify のキュー溢れなど。
     pub events_dropped: u64,
     /// 情報源固有の値。
     pub detail: BTreeMap<String, u64>,

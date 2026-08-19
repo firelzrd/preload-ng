@@ -44,8 +44,8 @@ pub struct ProcfsSource {
     cache: FxHashMap<u32, CachedProcess>,
     scan_count: u64,
     map_rescan_interval: u64,
-    /// 直近の収集で出したイベント数。統計用。
-    last_emitted: u64,
+    /// 出したイベントの累計。統計用。
+    emitted: u64,
 }
 
 impl ProcfsSource {
@@ -60,7 +60,7 @@ impl Default for ProcfsSource {
             cache: FxHashMap::default(),
             scan_count: 0,
             map_rescan_interval: DEFAULT_MAP_RESCAN_INTERVAL,
-            last_emitted: 0,
+            emitted: 0,
         }
     }
 }
@@ -240,7 +240,7 @@ impl ObservationSource for ProcfsSource {
 
         // Replace cache with current PIDs only (prunes dead PIDs).
         self.cache = seen_pids;
-        self.last_emitted = events.len() as u64;
+        self.emitted = self.emitted.saturating_add(events.len() as u64);
 
         Ok(SourceOutput { events, warnings })
     }
@@ -253,7 +253,7 @@ impl ObservationSource for ProcfsSource {
         Some(
             SourceStats {
                 name: "procfs".to_string(),
-                events_emitted: self.last_emitted,
+                events_emitted: self.emitted,
                 // procfs 走査に取りこぼしの概念はない。読めなかったプロセスは
                 // ScanWarning として枠に載る。
                 events_dropped: 0,

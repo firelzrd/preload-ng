@@ -13,7 +13,7 @@ use orchestrator::{
     clock::SystemClock,
     observation::{
         CompositeScanner, DefaultAdmissionPolicy, DefaultModelUpdater, FanotifySource,
-        ObservationSource, ProcfsSource,
+        ObservationSource, PluginConfig, PluginSource, ProcfsSource,
     },
     persistence::{NoopRepository, SqliteRepository},
     prediction::MarkovPredictor,
@@ -284,7 +284,52 @@ fn build_scanner(config: &Config) -> CompositeScanner {
         }
     }
 
+    for spec in &config.system.plugin {
+        let drop_to = match resolve_user(spec.user.as_deref()) {
+            Ok(drop_to) => drop_to,
+            Err(err) => {
+                // 権限を落とせないなら起動しない。指定を無視して root のまま
+                // 走らせるのは、設定を書いた人の意図と正反対になる。
+                warn!(
+                    plugin = %spec.name,
+                    user = ?spec.user,
+                    %err,
+                    "not starting plugin: could not resolve the user to drop to"
+                );
+                continue;
+            }
+        };
+        info!(
+            plugin = %spec.name,
+            command = %spec.command.display(),
+            drops_privileges = drop_to.is_some(),
+            "starting observation plugin"
+        );
+        sources.push(Box::new(PluginSource::spawn(
+            spec.name.clone(),
+            PluginConfig {
+                command: spec.command.clone(),
+                args: spec.args.clone(),
+                drop_to,
+            },
+        )));
+    }
+
     CompositeScanner::new(sources)
+}
+
+/// ユーザ名を (uid, gid) へ解決する。
+///
+/// 指定が無ければ `None`（デーモンと同じ特権のまま）。名前が引けなければエラーに
+/// する。「落とせなかったので root のまま動かす」のは設定の意図と正反対なので、
+/// 呼び出し側はこれを見てプラグインの起動を諦める。
+fn resolve_user(user: Option<&str>) -> anyhow::Result<Option<(u32, u32)>> {
+    let Some(name) = user else {
+        return Ok(None);
+    };
+    let entry = nix::unistd::User::from_name(name)?
+        .ok_or_else(|| anyhow::anyhow!("no such user: {name}"))?;
+    Ok(Some((entry.uid.as_raw(), entry.gid.as_raw())))
 }
 
 /// Construct runtime services for a new configuration snapshot.

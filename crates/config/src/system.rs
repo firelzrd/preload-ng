@@ -62,6 +62,14 @@ pub struct System {
     /// re-check every cycle.
     pub residency_ttl_cycles: u64,
 
+    /// External observation plugins, launched as child processes.
+    ///
+    /// Each speaks newline-delimited JSON over stdout; see
+    /// `docs/plugin-protocol.md`. They are peers of the built-in procfs and
+    /// fanotify sources, so a plugin failing shrinks the observation rather
+    /// than stopping the daemon.
+    pub plugin: Vec<crate::PluginSpec>,
+
     /// Expose runtime status on a Unix socket for `preload-ng top`.
     ///
     /// The socket carries the paths of running executables, so it is created
@@ -92,6 +100,7 @@ impl Default for System {
             fanotify: true,
             prefetch_backend: "auto".to_string(),
             residency_ttl_cycles: 5,
+            plugin: Vec::new(),
             status_socket: true,
         }
     }
