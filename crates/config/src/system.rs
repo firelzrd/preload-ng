@@ -70,6 +70,14 @@ pub struct System {
     /// than stopping the daemon.
     pub plugin: Vec<crate::PluginSpec>,
 
+    /// External predictor plugin, launched as a child process.
+    ///
+    /// Singular, unlike `plugin`: only one predictor runs. When it does not
+    /// answer within its timeout the built-in predictor is used for that cycle,
+    /// and the status snapshot reports the substitution — otherwise an operator
+    /// would read benchmark numbers believing they measured their own model.
+    pub predictor: Option<crate::PredictorSpec>,
+
     /// Expose runtime status on a Unix socket for `preload-ng top`.
     ///
     /// The socket carries the paths of running executables, so it is created
@@ -101,6 +109,7 @@ impl Default for System {
             prefetch_backend: "auto".to_string(),
             residency_ttl_cycles: 5,
             plugin: Vec::new(),
+            predictor: None,
             status_socket: true,
         }
     }

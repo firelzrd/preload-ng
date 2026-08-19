@@ -227,6 +227,32 @@ running on whatever other sources it has. `preload-ng top` shows each source
 with its own event and drop counts, so a plugin that is failing or sending
 rejected data shows up as a number rather than as silence.
 
+### `[system.predictor]`
+
+An external predictor plugin, replacing the built-in Markov model. Singular:
+only one predictor runs.
+
+```toml
+[system.predictor]
+command = "/usr/libexec/preload-ng/recency.py"
+user = "nobody"
+timeout_ms = 5000
+```
+
+- `timeout_ms`: how long to wait for an answer each cycle. Defaults to a quarter
+  of `cycle`. It bounds the predictor's share of the cycle; it is not a target
+  for how fast a plugin should be.
+
+When no answer arrives in time the built-in predictor is used for that cycle,
+and `preload-ng top` shows the substitution in its header:
+
+```
+backend readahead  predictor recency.py->markov (12 fallbacks)
+```
+
+Check that before reading benchmark results: numbers gathered while the daemon
+was falling back describe the built-in predictor, not the plugin.
+
 Writing one: see [docs/plugin-protocol.md](./docs/plugin-protocol.md). The
 protocol is newline-delimited JSON over stdout, so a plugin can be written in
 any language; `examples/plugins/pinned.py` is a complete one in about 150 lines

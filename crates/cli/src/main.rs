@@ -16,7 +16,7 @@ use orchestrator::{
         ObservationSource, PluginConfig, PluginSource, ProcfsSource,
     },
     persistence::{NoopRepository, SqliteRepository},
-    prediction::MarkovPredictor,
+    prediction::{MarkovPredictor, PluginPredictor, PluginPredictorConfig, Predictor},
     prefetch::{GreedyPrefetchPlanner, NoopPrefetcher, PrefetchRegistry, Prefetcher},
 };
 use tokio::sync::mpsc;
@@ -337,11 +337,59 @@ fn build_reload_bundle(config: Config, no_prefetch: bool) -> ReloadBundle {
     ReloadBundle {
         admission: Box::new(DefaultAdmissionPolicy::new(&config)),
         updater: Box::new(DefaultModelUpdater::new(&config)),
-        predictor: Box::new(MarkovPredictor::new(&config)),
+        predictor: build_predictor(&config),
         planner: Box::new(GreedyPrefetchPlanner::new(&config)),
         prefetcher: build_prefetcher(&config, no_prefetch),
         config,
     }
+}
+
+/// 設定に従って予測器を組み立てる。
+///
+/// プラグインが指定されていれば、内蔵の Markov 予測器を退避先として包む。
+/// 応答が来ない tick は退避先が使われ、その事実は status に出る。
+fn build_predictor(config: &Config) -> Box<dyn Predictor + Send> {
+    let markov = Box::new(MarkovPredictor::new(config));
+    let Some(spec) = &config.system.predictor else {
+        return markov;
+    };
+
+    let drop_to = match resolve_user(spec.user.as_deref()) {
+        Ok(drop_to) => drop_to,
+        Err(err) => {
+            // 権限を落とせないなら起動しない。指定を無視して root のまま
+            // 走らせるのは、設定を書いた人の意図と正反対になる。
+            warn!(
+                user = ?spec.user,
+                %err,
+                "not using the predictor plugin: could not resolve the user to drop to"
+            );
+            return markov;
+        }
+    };
+
+    // 既定は cycle の 1/4。tick 全体の予算を予測器が食い潰さないための上限。
+    let timeout = spec
+        .timeout_ms
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(config.model.cycle / 4);
+
+    info!(
+        command = %spec.command.display(),
+        ?timeout,
+        drops_privileges = drop_to.is_some(),
+        "using an external predictor (falling back to markov when it does not answer)"
+    );
+
+    Box::new(PluginPredictor::new(
+        PluginPredictorConfig {
+            command: spec.command.clone(),
+            args: spec.args.clone(),
+            drop_to,
+            timeout,
+        },
+        markov,
+    ))
 }
 
 /// 設定に従って prefetch バックエンドを選ぶ。

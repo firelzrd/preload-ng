@@ -85,6 +85,17 @@ status_socket = true
 # # If the name cannot be resolved the plugin is not started.
 # user = "nobody"
 
+# An external predictor, replacing the built-in Markov model. Singular: only
+# one predictor runs. See docs/plugin-protocol.md.
+#
+# [system.predictor]
+# command = "/usr/libexec/preload-ng/recency.py"
+# user = "nobody"
+# # How long to wait for an answer each cycle. Defaults to cycle/4. A cycle
+# # with no answer uses the built-in predictor, and `preload-ng top` shows the
+# # substitution -- check it before reading benchmark numbers.
+# timeout_ms = 5000
+
 [persistence]
 # Path to the state database.
 # Defaults to $XDG_CACHE_HOME/preload-ng/state.db (~/.cache/preload-ng/state.db).

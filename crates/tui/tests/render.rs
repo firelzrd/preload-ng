@@ -9,6 +9,7 @@
 //!   - 情報源の取りこぼしが埋もれないこと
 
 use orchestrator::observation::SourceStats;
+use orchestrator::prediction::PredictorStatus;
 use orchestrator::{
     AccuracyView, Counts, MemoryView, PrefetchView, STATUS_SCHEMA_VERSION, ScoredExe,
     StatusSnapshot, TickTimings,
@@ -111,6 +112,7 @@ fn populated_snapshot() -> StatusSnapshot {
             },
         ],
         admission: None,
+        predictor: None,
         sources: vec![
             SourceStats::new("procfs").with_detail("tracked_pids", 151),
             SourceStats {
@@ -366,4 +368,48 @@ fn the_model_panel_shows_candidates_next_to_the_plan() {
     // どちらの話なのか判別できない。
     let screen = draw(&app_with(populated_snapshot()));
     assert!(screen.contains("940→214"), "{screen}");
+}
+
+#[test]
+fn a_predictor_falling_back_is_flagged() {
+    // プラグインが死んで内蔵の Markov が動いているのに気づかないと、利用者は
+    // 自分の予測器を評価しているつもりでベンチの数字を読むことになる。
+    let mut snapshot = populated_snapshot();
+    snapshot.predictor = Some(PredictorStatus {
+        configured: "recency.py".into(),
+        active: "markov".into(),
+        fallbacks: 12,
+        ..Default::default()
+    });
+    let screen = draw(&app_with(snapshot));
+
+    assert!(screen.contains("recency.py→markov"), "{screen}");
+    assert!(screen.contains("12 fallbacks"), "{screen}");
+}
+
+#[test]
+fn a_predictor_running_normally_is_shown_without_alarm() {
+    let mut snapshot = populated_snapshot();
+    snapshot.predictor = Some(PredictorStatus {
+        configured: "recency.py".into(),
+        active: "recency.py".into(),
+        ..Default::default()
+    });
+    let screen = draw(&app_with(snapshot));
+
+    assert!(screen.contains("predictor recency.py"), "{screen}");
+    // `→` そのものは候補数の表示（cand 940→214）が既に使っているので、
+    // 予測器の表記に限って確かめる。
+    assert!(
+        !screen.contains("recency.py→"),
+        "退避していないので矢印付きにはならない\n{screen}"
+    );
+    assert!(!screen.contains("fallbacks"), "{screen}");
+}
+
+#[test]
+fn the_builtin_predictor_needs_no_header_entry() {
+    // プラグインを使っていないときは特筆することがない。ヘッダは既に狭い。
+    let screen = draw(&app_with(populated_snapshot()));
+    assert!(!screen.contains("predictor"), "{screen}");
 }

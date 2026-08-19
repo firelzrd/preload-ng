@@ -1,11 +1,22 @@
-# Observation plugin protocol
+# Plugin protocol
 
-preload-ng can take observations from external processes. A plugin reports what
-programs are running and what files they use; preload-ng folds that into the
-same model it builds from `/proc` and fanotify.
+preload-ng can take observations *and predictions* from external processes.
+An observation plugin reports what programs are running and what files they
+use, which preload-ng folds into the same model it builds from `/proc` and
+fanotify. A predictor plugin replaces the built-in Markov model entirely.
 
 Plugins are ordinary programs in any language. They run as child processes of
-the daemon and speak newline-delimited JSON over stdout.
+the daemon and speak newline-delimited JSON.
+
+There are two roles, distinguished by the `role` field of the `hello` line:
+
+| Role | Direction | Configured as |
+|---|---|---|
+| `observation_source` | plugin to daemon, streaming | `[[system.plugin]]` (many) |
+| `predictor` | request and response, once per cycle | `[system.predictor]` (one) |
+
+Everything below the horizontal rule covers the predictor role; the rest
+describes observation sources.
 
 ## Why out of process
 
@@ -169,3 +180,115 @@ echo '{"type":"hello","protocol":1,"role":"observation_source"}' | ./my-plugin
 ```
 
 Anything it prints is what the daemon would see.
+
+
+---
+
+# Predictor role
+
+A predictor plugin answers one question per cycle: for each program, how likely
+is it to be needed next? The daemon turns those exe scores into map scores
+itself, so a plugin never deals with file offsets or lengths.
+
+## Lifecycle
+
+```
+daemon                                       plugin
+  |-- spawn (optionally as another user) ------->|
+  |-- {"type":"hello",...,"role":"predictor"} -->|
+  |<---------------- {"type":"ready",...} -------|
+  |                                              |
+  |  per cycle:                                  |
+  |-- {"type":"tick","scan_id":42,...} --------->|
+  |<-- {"type":"scores","scan_id":42,...} -------|
+```
+
+**No answer within the timeout means the built-in predictor is used for that
+cycle.** Being slow is not an error, but the daemon counts it and shows it, so a
+plugin that never answers cannot be mistaken for one that is working.
+
+## Messages
+
+### tick (daemon to plugin)
+
+```json
+{"type":"tick","scan_id":42,"model_time":840,"cycle_secs":20,
+ "running":["/usr/bin/vim"],"started":["/usr/bin/vim"],
+ "stopped":["/usr/bin/git"],"new_exes":["/usr/bin/node"]}
+```
+
+- `scan_id` -- echo this back. See below.
+- `model_time` -- the model's clock in seconds. Advances by `cycle_secs` per
+  tick, not by wall clock, so a daemon that was stopped overnight resumes where
+  it left off.
+- `running` -- everything running right now.
+- `started` / `stopped` / `new_exes` -- what changed this cycle.
+
+Only the delta is sent. The full model is far too large to ship every cycle
+(13693 mapped files on the machine this was developed on), so a plugin
+accumulates its own view from the stream.
+
+### scores (plugin to daemon)
+
+```json
+{"type":"scores","scan_id":42,"exes":[["/usr/bin/vim",0.94],["/usr/bin/git",0.11]]}
+```
+
+- **`scan_id` must match the tick being answered.** A response carrying any
+  other value is discarded and counted. Without this, an answer that arrived
+  after its timeout would be applied to the following cycle, prefetching for a
+  moment that has already passed.
+- Scores are 0.0 to 1.0. Out-of-range values are **dropped element-wise, not
+  clamped** -- clamping would make a broken predictor look like a working one,
+  and the point of this interface is to compare predictors honestly.
+- Paths must be absolute. Paths the daemon has never observed are counted and
+  ignored; a plugin cannot introduce programs the daemon does not know about.
+- An empty list is a valid answer meaning "nothing to predict this cycle", and
+  is distinct from not answering at all.
+
+### warning (plugin to daemon)
+
+Same as for observation sources; forwarded to the daemon's log.
+
+## Configuration
+
+```toml
+[system.predictor]
+command = "/usr/libexec/preload-ng/recency.py"
+args = []
+user = "nobody"
+timeout_ms = 5000
+```
+
+Singular, unlike `[[system.plugin]]`: only one predictor runs.
+
+`timeout_ms` defaults to a quarter of `cycle`. It bounds how much of the cycle
+the predictor may consume; it is not a target for how fast a plugin should be.
+
+## Seeing whether it is working
+
+`preload-ng top` shows the predictor in the header:
+
+```
+backend readahead  predictor recency.py                          <- plugin is answering
+backend readahead  predictor recency.py->markov (12 fallbacks)   <- substituted
+```
+
+The status snapshot carries the same under `predictor`, along with counts of
+timeouts, stale responses, rejected scores, and unknown paths. Check these
+before drawing conclusions from `cargo xtask bench accuracy`: numbers gathered
+while the daemon was falling back describe the built-in predictor, not yours.
+
+## State
+
+A predictor plugin keeps its own model and persists it itself. preload-ng does
+not save plugin state -- a model held by another process is that process's own
+business, and the daemon's snapshot schema has Markov-specific fields with
+nowhere to put anything else. A plugin starts cold on each daemon start unless
+it writes its own file.
+
+## Example
+
+`examples/plugins/recency.py` scores by how recently a program last ran,
+halving every 30 minutes of model time. It is deliberately weak: it exists as a
+floor to measure the Markov chain against.

@@ -31,3 +31,32 @@ pub struct PluginSpec {
     #[serde(default)]
     pub user: Option<String>,
 }
+
+/// 外部プロセスとして起動する予測器プラグイン。
+///
+/// ```toml
+/// [system.predictor]
+/// command = "/usr/libexec/preload-ng/recency.py"
+/// user = "nobody"
+/// timeout_ms = 5000
+/// ```
+///
+/// 観測プラグイン（`[[system.plugin]]`）と違い単数。予測器は 1 つしか選べない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredictorSpec {
+    pub command: PathBuf,
+
+    #[serde(default)]
+    pub args: Vec<String>,
+
+    /// exec の前に降格するユーザ名。
+    #[serde(default)]
+    pub user: Option<String>,
+
+    /// 応答を待つ上限（ミリ秒）。省略時は `cycle` の 1/4。
+    ///
+    /// これは tick 全体の予算を予測器が食い潰さないための上限であって、
+    /// プラグインの応答時間の目安ではない。超えた tick は内蔵の予測器へ退避する。
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}

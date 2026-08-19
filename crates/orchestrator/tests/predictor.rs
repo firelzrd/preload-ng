@@ -3,7 +3,7 @@
 use config::Config;
 use orchestrator::domain::{ExeKey, MapSegment, MarkovState};
 use orchestrator::observation::ModelDelta;
-use orchestrator::prediction::{MarkovPredictor, Predictor, derive_map_scores};
+use orchestrator::prediction::{MarkovPredictor, PredictionContext, Predictor, derive_map_scores};
 use orchestrator::stores::{EdgeKey, Stores};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,7 +34,13 @@ fn predictor_scores_non_running_exe_from_edge() {
     stores.attach_map(exe_a, map_id);
 
     let mut predictor = MarkovPredictor::new(&config);
-    let exe_scores = predictor.score_exes(&stores, &ModelDelta::default());
+    let delta = ModelDelta::default();
+    let exe_scores = predictor.score_exes(PredictionContext {
+        stores: &stores,
+        delta: &delta,
+        scan_id: 1,
+        cycle: config.model.cycle,
+    });
 
     let expected = 1.0 - (-1.0f32).exp();
     let a_score = exe_scores.get(&exe_a).copied().unwrap().to_f32();

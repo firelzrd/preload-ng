@@ -8,19 +8,52 @@ use config::Config;
 use half::f16;
 use rustc_hash::FxHashMap;
 
-pub trait Predictor: Send + Sync {
+/// 予測器。
+///
+/// `Sync` を要求しない。`score_exes` は `&mut self` を取り、エンジンが排他的に
+/// 所有するので、参照を複数スレッドで共有する経路がそもそも無い。プロセス外の
+/// 予測器はパイプの受信端（`Sync` でない）を持つため、使いもしない境界のために
+/// Mutex を挟むことになる。境界は実際に必要なものだけ書く。
+pub trait Predictor: Send {
     /// 各 exe が次のサイクルで必要になる確率。
-    ///
-    /// `delta` はこの tick で何が変わったか。`Stores` を読めない実装
-    /// （プロセス外の予測器）が自前のモデルを保つための唯一の入力なので、
-    /// 全体状態とは別に渡す。`&Stores` を読める実装は無視してよい。
     ///
     /// map のスコアはここでは出さない。exe スコアからの導出は
     /// [`derive_map_scores`] が引き受ける。
-    fn score_exes(&mut self, stores: &Stores, delta: &ModelDelta) -> FxHashMap<ExeId, f16>;
+    fn score_exes(&mut self, ctx: PredictionContext<'_>) -> FxHashMap<ExeId, f16>;
 
     /// 診断用の名前。実際に動いている実装を status に出すため。
     fn name(&self) -> &str;
+
+    /// プロセス外の実装だけが意味のある値を返す。
+    ///
+    /// 退避したことを表に出すための口。設定した予測器と実際に動いている実装が
+    /// 食い違っていることに気づけないと、利用者は自分の予測器を評価している
+    /// つもりでベンチの数字を読むことになる。
+    fn status(&self) -> Option<crate::prediction::PredictorStatus> {
+        None
+    }
+}
+
+/// 1 回の予測に渡す文脈。
+///
+/// 引数を並べずに構造体にするのは、`Stores` を読める実装と読めない実装で必要な
+/// ものが違い、今後も増えうるため。呼び出し側で位置を取り違える余地も消える。
+pub struct PredictionContext<'a> {
+    /// 累積された全体状態。プロセス外の実装は読めない。
+    pub stores: &'a Stores,
+    /// この tick で何が変わったか。
+    ///
+    /// `Stores` を読めない実装（プロセス外の予測器）が自前のモデルを保つための
+    /// 唯一の入力。`&Stores` を読める実装は無視してよい。
+    pub delta: &'a ModelDelta,
+    /// この tick の連番。
+    ///
+    /// プロセス外の実装が要求と応答を対応づけるのに使う。`model_time` を代用
+    /// できないのは、`cycle` が 1 秒未満のとき `as_secs()` が 0 になり
+    /// `model_time` が進まないため。
+    pub scan_id: u64,
+    /// サイクル長。予測器が減衰などの時間換算に使う。
+    pub cycle: std::time::Duration,
 }
 
 /// exe スコアから map スコアを導く。
@@ -127,9 +160,10 @@ impl MarkovPredictor {
 }
 
 impl Predictor for MarkovPredictor {
-    fn score_exes(&mut self, stores: &Stores, _delta: &ModelDelta) -> FxHashMap<ExeId, f16> {
+    fn score_exes(&mut self, ctx: PredictionContext<'_>) -> FxHashMap<ExeId, f16> {
         // Markov 予測器は全体状態から毎回計算し直すので、差分は使わない。
         // 差分が要るのは自前の累積を持つ実装（プロセス外の予測器）。
+        let stores = ctx.stores;
         // Pre-cache running state to avoid repeated store lookups per edge.
         let running: FxHashMap<ExeId, bool> = stores
             .exes
@@ -276,7 +310,13 @@ mod tests {
             let mut config = Config::default();
             config.model.use_correlation = use_correlation;
             let mut predictor = MarkovPredictor::new(&config);
-            let exe_scores = predictor.score_exes(&stores, &ModelDelta::default());
+            let delta = ModelDelta::default();
+            let exe_scores = predictor.score_exes(PredictionContext {
+                stores: &stores,
+                delta: &delta,
+                scan_id: 1,
+                cycle: config.model.cycle,
+            });
             let map_scores = derive_map_scores(&stores, &exe_scores);
 
             for score in exe_scores.values() {

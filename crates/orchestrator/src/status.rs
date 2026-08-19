@@ -15,6 +15,7 @@ use crate::domain::{MapId, MemStat};
 use crate::metrics::AccuracyView;
 use crate::observation::{AdmissionPolicyStats, SourceStats};
 use crate::prediction::Prediction;
+use crate::prediction::PredictorStatus;
 use crate::prefetch::{PrefetchPlan, PrefetchReport};
 use crate::stores::Stores;
 use half::f16;
@@ -51,8 +52,13 @@ pub struct StatusSnapshot {
     pub accuracy: AccuracyView,
     pub top_exes: Vec<ScoredExe>,
     pub admission: Option<AdmissionPolicyStats>,
-    /// 情報源ごとの統計。procfs / fanotify / 将来のプラグインが同列に並ぶ。
+    /// 情報源ごとの統計。procfs / fanotify / プラグインが同列に並ぶ。
     pub sources: Vec<SourceStats>,
+    /// 予測器の状態。プロセス外の予測器を使っているときだけ `Some`。
+    ///
+    /// 設定した予測器と実際に動いている実装が食い違っていること（退避）を
+    /// 見せるためのもの。
+    pub predictor: Option<PredictorStatus>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +154,7 @@ pub struct SnapshotInput<'a> {
     pub accuracy: AccuracyView,
     pub admission: Option<AdmissionPolicyStats>,
     pub sources: Vec<SourceStats>,
+    pub predictor: Option<PredictorStatus>,
     pub new_exes: usize,
     pub new_maps: usize,
     pub top_n: usize,
@@ -169,6 +176,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
         accuracy,
         admission,
         sources,
+        predictor,
         new_exes,
         new_maps,
         top_n,
@@ -221,6 +229,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
         top_exes: top_scored_exes(stores, prediction, top_n),
         admission,
         sources,
+        predictor,
     }
 }
 
@@ -337,6 +346,7 @@ mod tests {
             accuracy: AccuracyView::default(),
             admission: None,
             sources: Vec::new(),
+            predictor: None,
             new_exes: 0,
             new_maps: 0,
             top_n: DEFAULT_TOP_N,

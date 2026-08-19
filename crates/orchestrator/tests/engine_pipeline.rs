@@ -40,9 +40,9 @@ struct PathScorePredictor {
 impl Predictor for PathScorePredictor {
     fn score_exes(
         &mut self,
-        stores: &orchestrator::stores::Stores,
-        _delta: &orchestrator::observation::ModelDelta,
+        ctx: orchestrator::prediction::PredictionContext<'_>,
     ) -> rustc_hash::FxHashMap<orchestrator::domain::ExeId, half::f16> {
+        let stores = ctx.stores;
         // このダブルは map を直接狙うためのものだったが、trait は exe しか
         // 出せなくなった。map に付けたいスコアを、その map を使う exe へ
         // 付け替える。`derive_map_scores` が同じ値を map へ戻す

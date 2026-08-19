@@ -25,7 +25,7 @@ pub struct Services {
     pub scanner: Box<dyn Scanner + Send + Sync>,
     pub admission: Box<dyn AdmissionPolicy + Send + Sync>,
     pub updater: Box<dyn ModelUpdater + Send + Sync>,
-    pub predictor: Box<dyn Predictor + Send + Sync>,
+    pub predictor: Box<dyn Predictor + Send>,
     pub planner: Box<dyn PrefetchPlanner + Send + Sync>,
     pub prefetcher: Box<dyn Prefetcher + Send + Sync>,
     pub repo: Box<dyn StateRepository + Send + Sync>,
@@ -36,7 +36,7 @@ pub struct ReloadBundle {
     pub config: Config,
     pub admission: Box<dyn AdmissionPolicy + Send + Sync>,
     pub updater: Box<dyn ModelUpdater + Send + Sync>,
-    pub predictor: Box<dyn Predictor + Send + Sync>,
+    pub predictor: Box<dyn Predictor + Send>,
     pub planner: Box<dyn PrefetchPlanner + Send + Sync>,
     pub prefetcher: Box<dyn Prefetcher + Send + Sync>,
 }
@@ -163,10 +163,15 @@ impl PreloadEngine {
         let prediction = if self.config.system.dopredict {
             // 予測器は exe のスコアだけを出す。map への伝播はアルゴリズムに
             // 依存しない機械的な変換なので、実装ごとに書き直させない。
-            let exe_scores = self
-                .services
-                .predictor
-                .score_exes(&self.stores, &model_delta);
+            let exe_scores =
+                self.services
+                    .predictor
+                    .score_exes(crate::prediction::PredictionContext {
+                        stores: &self.stores,
+                        delta: &model_delta,
+                        scan_id: self.scan_id,
+                        cycle: self.config.model.cycle,
+                    });
             Prediction {
                 map_scores: crate::prediction::derive_map_scores(&self.stores, &exe_scores),
                 exe_scores,
@@ -320,6 +325,7 @@ impl PreloadEngine {
             accuracy: self.accuracy.view(),
             admission: self.services.admission.stats(),
             sources: self.services.scanner.source_stats(),
+            predictor: self.services.predictor.status(),
             new_exes: model_delta.new_exes.len(),
             new_maps: model_delta.new_maps.len(),
             top_n: DEFAULT_TOP_N,
@@ -399,7 +405,12 @@ impl PreloadEngine {
     }
 
     /// Persist current state via the configured repository.
-    pub async fn save(&self) -> Result<(), Error> {
+    ///
+    /// `&mut self` を取るのは、共有参照だと await をまたいだ借用のせいで
+    /// `PreloadEngine: Sync` が要求されるため。エンジンは排他所有なので
+    /// `&mut` に費用は無く、`Sync` を要求すると、パイプの受信端を持つ
+    /// プロセス外の予測器が入らなくなる（`Receiver` は `Sync` でない）。
+    pub async fn save(&mut self) -> Result<(), Error> {
         let snapshot = Self::snapshot_from_stores(&self.stores);
         self.services.repo.save(&snapshot).await
     }
@@ -705,8 +716,7 @@ mod tests {
     impl Predictor for Recording {
         fn score_exes(
             &mut self,
-            _stores: &Stores,
-            _delta: &ModelDelta,
+            _ctx: crate::prediction::PredictionContext<'_>,
         ) -> rustc_hash::FxHashMap<crate::domain::ExeId, half::f16> {
             self.record();
             Default::default()

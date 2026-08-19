@@ -12,7 +12,7 @@ pub use error::Error;
 pub use memory_policy::MemoryPolicy;
 pub use model::Model;
 pub use persistence::Persistence;
-pub use plugin::PluginSpec;
+pub use plugin::{PluginSpec, PredictorSpec};
 pub use sort_strategy::SortStrategy;
 pub use system::System;
 

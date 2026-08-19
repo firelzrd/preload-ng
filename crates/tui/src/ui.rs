@@ -22,12 +22,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // header
+            Constraint::Length(4), // header (identity + runtime)
             Constraint::Length(4), // memory
             Constraint::Length(4), // counters + sources
             Constraint::Length(9), // timings | accuracy
             Constraint::Min(6),    // top predictions
-            Constraint::Length(7), // logs
+            Constraint::Length(6), // logs
             Constraint::Length(1), // key hints
         ])
         .split(area);
@@ -56,7 +56,10 @@ fn block(title: &str) -> Block<'_> {
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     let snap = app.snapshot();
-    let mut spans = vec![
+
+    // 2 行に分ける。1 行に詰めると、幅 100 の端末で右端から切れ落ちる。切れるのは
+    // 常に最後に置いたもの（実測では退避の警告）で、それは最も見せたいものだった。
+    let mut identity = vec![
         Span::styled(
             "preload-ng",
             Style::default()
@@ -66,13 +69,12 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::raw(format!("  v{}", snap.app_version)),
         Span::raw(format!("  uptime {}", format::uptime(snap.uptime))),
         Span::raw(format!("  cycle {}s", snap.cycle.as_secs())),
-        Span::raw(format!("  backend {}", snap.backend)),
         Span::raw(format!("  tick #{}", snap.scan_id)),
         Span::raw(format!("  src {}", app.source_label())),
     ];
 
     if app.paused() {
-        spans.push(Span::styled(
+        identity.push(Span::styled(
             "  [PAUSED]",
             Style::default()
                 .fg(Color::Black)
@@ -84,7 +86,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     // スキーマ不一致は数字より先に気づかせる必要がある。フィールドが欠けたまま
     // それらしい値が並ぶと、古い値を現状と誤読する。
     if snap.scan_id > 0 && snap.schema_version != orchestrator::STATUS_SCHEMA_VERSION {
-        spans.push(Span::styled(
+        identity.push(Span::styled(
             format!(
                 "  [SCHEMA {} != {}]",
                 snap.schema_version,
@@ -94,10 +96,43 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
 
+    let runtime = Line::from(vec![
+        Span::styled("backend ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            snap.backend.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        predictor_span(snap),
+    ]);
+
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).block(block("status")),
+        Paragraph::new(vec![Line::from(identity), runtime]).block(block("status")),
         area,
     );
+}
+
+/// ヘッダに出す予測器の表示。
+///
+/// 退避しているとき（設定した予測器と実際に動いている実装が違うとき）を
+/// 目立たせる。これが見えないと、プラグインが死んで内蔵の Markov が動いている
+/// のに、利用者は自分の予測器を評価しているつもりでベンチの数字を読む。
+fn predictor_span(snap: &StatusSnapshot) -> Span<'static> {
+    let Some(status) = &snap.predictor else {
+        // プラグインを使っていない。内蔵の予測器しかありえないので特筆しない。
+        return Span::raw(String::new());
+    };
+
+    if status.configured == status.active {
+        return Span::raw(format!("  predictor {}", status.active));
+    }
+
+    Span::styled(
+        format!(
+            "  predictor {}→{} ({} fallbacks)",
+            status.configured, status.active, status.fallbacks
+        ),
+        Style::default().fg(Color::Black).bg(Color::Yellow),
+    )
 }
 
 fn render_memory(frame: &mut Frame, area: Rect, app: &App) {
