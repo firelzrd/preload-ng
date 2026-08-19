@@ -8,7 +8,10 @@ mod stats;
 pub use stats::FanotifyStats;
 
 use crate::domain::MapSegment;
-use crate::observation::{ObservationEvent, ObservationOrigin};
+use crate::error::Error;
+use crate::observation::{
+    ObservationEvent, ObservationOrigin, ObservationSource, SourceOutput, SourceStats,
+};
 use nix::sys::fanotify::{EventFFlags, Fanotify, InitFlags};
 use reader::{EventBuffer, reader_loop};
 use stats::FanotifyCounters;
@@ -203,5 +206,66 @@ impl Drop for FanotifyWatcher {
         if let Some(handle) = self.marker.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// [`FanotifyWatcher`] を情報源として見せる薄い層。
+///
+/// watcher 自体はバックグラウンドで動き続けるので、収集は溜まった分を引き取る
+/// だけ。procfs 走査のように毎回システムを歩き回るわけではない。
+pub struct FanotifySource {
+    watcher: Arc<FanotifyWatcher>,
+    last_emitted: u64,
+}
+
+impl FanotifySource {
+    pub fn new(watcher: Arc<FanotifyWatcher>) -> Self {
+        Self {
+            watcher,
+            last_emitted: 0,
+        }
+    }
+
+    /// fanotify が使える環境なら情報源を作る。使えなければ `None`。
+    pub fn try_new() -> Option<Self> {
+        FanotifyWatcher::try_new().map(Self::new)
+    }
+}
+
+impl ObservationSource for FanotifySource {
+    fn collect(&mut self, time: u64, _scan_id: u64) -> Result<SourceOutput, Error> {
+        let events = self.watcher.drain(time);
+        self.last_emitted = events.len() as u64;
+        Ok(SourceOutput::from_events(events))
+    }
+
+    fn name(&self) -> &str {
+        "fanotify"
+    }
+
+    fn stats(&self) -> Option<SourceStats> {
+        let raw = self.watcher.stats();
+        Some(
+            SourceStats {
+                name: "fanotify".to_string(),
+                events_emitted: self.last_emitted,
+                // キュー溢れは観測の穴。取りこぼしとして第一級で報告する。
+                events_dropped: raw.queue_overflows.saturating_add(raw.events_dropped),
+                detail: Default::default(),
+            }
+            .with_detail("marked_mounts", raw.marked_mounts as u64)
+            .with_detail("queue_overflows", raw.queue_overflows)
+            .with_detail("events_seen", raw.events_seen)
+            .with_detail("buffered_exes", raw.buffered_exes as u64)
+            .with_detail("buffered_maps", raw.buffered_maps as u64),
+        )
+    }
+}
+
+impl std::fmt::Debug for FanotifySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FanotifySource")
+            .field("watcher", &self.watcher)
+            .finish()
     }
 }

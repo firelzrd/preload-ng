@@ -48,7 +48,18 @@ pub enum ObservationOrigin {
 
 pub type Observation = Vec<ObservationEvent>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanWarning {
-    MapScanFailed { pid: u32, reason: String },
+    MapScanFailed {
+        pid: u32,
+        reason: String,
+    },
+    /// 情報源そのものが収集に失敗した。
+    ///
+    /// 観測は縮むが tick は続く。これを `Err` として上へ返すと `tick()` の `?` を
+    /// 経てデーモンが終了するので、一過性の失敗で常駐が落ちることになる。
+    SourceFailed {
+        source: String,
+        reason: String,
+    },
 }

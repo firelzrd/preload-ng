@@ -1,19 +1,23 @@
 #![forbid(unsafe_code)]
 
 mod admission;
+mod composite;
 mod event;
 pub mod fanotify;
 mod model_updater;
-mod procfs_scanner;
+mod procfs_source;
+mod source;
 
 pub use admission::{
     AdmissionDecision, AdmissionPolicy, AdmissionPolicyStats, Completeness, DefaultAdmissionPolicy,
     RejectReason,
 };
+pub use composite::CompositeScanner;
 pub use event::{Observation, ObservationEvent, ObservationOrigin, ScanWarning};
-pub use fanotify::{FanotifyStats, FanotifyWatcher};
+pub use fanotify::{FanotifySource, FanotifyStats, FanotifyWatcher};
 pub use model_updater::{DefaultModelUpdater, ModelDelta, ModelUpdater};
-pub use procfs_scanner::ProcfsScanner;
+pub use procfs_source::ProcfsSource;
+pub use source::{ObservationSource, SourceOutput, SourceStats};
 
 use crate::error::Error;
 
@@ -21,12 +25,12 @@ pub trait Scanner: Send + Sync {
     /// Scan the system and return an ordered observation event stream.
     fn scan(&mut self, time: u64, scan_id: u64) -> Result<Observation, Error>;
 
-    /// fanotify の統計。fanotify を使わない実装は `None` を返す。
+    /// 情報源ごとの統計。持たない実装は空を返す。
     ///
-    /// 監視の穴（キュー溢れ）は精度メトリクスの分母を欠けさせるので、精度の数値と
-    /// 並べて見えるところに出す必要がある。
-    fn fanotify_stats(&self) -> Option<FanotifyStats> {
-        None
+    /// 監視の穴（キュー溢れなど）は精度メトリクスの分母を欠けさせるので、精度の
+    /// 数値と並べて見えるところに出す必要がある。
+    fn source_stats(&self) -> Vec<SourceStats> {
+        Vec::new()
     }
 }
 

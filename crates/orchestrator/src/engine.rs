@@ -131,22 +131,13 @@ impl PreloadEngine {
         let tick_started = Instant::now();
         let mut timings = TickTimings::default();
 
+        // `doscan` はここでは見ない。どの情報源を使うかは Scanner の組み立て時に
+        // 決まっており、`doscan = false` は「procfs を情報源に入れない」を意味する。
+        // ここで観測ごと飛ばすと、fanotify が動いていてもイベントが捨てられ、
+        // 「procfs は使わず open 監視だけ」という構成が成立しなくなる。
+        // 情報源が 1 つも無ければ観測は枠だけになり、以降の段は自然に何もしない。
         let stage = Instant::now();
-        let observation = if self.config.system.doscan {
-            self.services.scanner.scan(now, self.scan_id)?
-        } else {
-            vec![
-                ObservationEvent::ObsBegin {
-                    time: now,
-                    scan_id: self.scan_id,
-                },
-                ObservationEvent::ObsEnd {
-                    time: now,
-                    scan_id: self.scan_id,
-                    warnings: Vec::new(),
-                },
-            ]
-        };
+        let observation = self.services.scanner.scan(now, self.scan_id)?;
         timings.scan = stage.elapsed();
 
         let memstat = observation.iter().find_map(|event| match event {
@@ -159,16 +150,13 @@ impl PreloadEngine {
         // 数えると既に走っているプロセスのマップで precision が水増しされる。
         self.record_observed_opens(&observation);
 
+        // 観測が枠だけなら更新も空になるので、ここでも `doscan` は見ない。
         let stage = Instant::now();
-        let model_delta = if self.config.system.doscan {
-            self.services.updater.apply(
-                &mut self.stores,
-                &observation,
-                self.services.admission.as_ref(),
-            )?
-        } else {
-            ModelDelta::default()
-        };
+        let model_delta = self.services.updater.apply(
+            &mut self.stores,
+            &observation,
+            self.services.admission.as_ref(),
+        )?;
         timings.update = stage.elapsed();
 
         let stage = Instant::now();
@@ -322,7 +310,7 @@ impl PreloadEngine {
             timings,
             accuracy: self.accuracy.view(),
             admission: self.services.admission.stats(),
-            fanotify: self.services.scanner.fanotify_stats(),
+            sources: self.services.scanner.source_stats(),
             new_exes: model_delta.new_exes.len(),
             new_maps: model_delta.new_maps.len(),
             top_n: DEFAULT_TOP_N,

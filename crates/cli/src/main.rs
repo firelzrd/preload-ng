@@ -11,7 +11,10 @@ use config::Config;
 use orchestrator::{
     ControlEvent, PreloadEngine, ReloadBundle, Services,
     clock::SystemClock,
-    observation::{DefaultAdmissionPolicy, DefaultModelUpdater, FanotifyWatcher, ProcfsScanner},
+    observation::{
+        CompositeScanner, DefaultAdmissionPolicy, DefaultModelUpdater, FanotifySource,
+        ObservationSource, ProcfsSource,
+    },
     persistence::{NoopRepository, SqliteRepository},
     prediction::MarkovPredictor,
     prefetch::{
@@ -44,12 +47,6 @@ async fn main() -> anyhow::Result<()> {
     priority::lower_process_priority();
     let config = load_config_from_cli(&cli)?;
 
-    let fanotify = if config.system.fanotify {
-        FanotifyWatcher::try_new()
-    } else {
-        None
-    };
-
     let repo = if cli.no_persist {
         Box::new(NoopRepository) as Box<dyn orchestrator::persistence::StateRepository>
     } else if let Some(path) = &config.persistence.state_path {
@@ -63,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
     let reload_bundle = build_reload_bundle(config.clone(), cli.no_prefetch);
 
     let services = Services {
-        scanner: Box::new(ProcfsScanner::new(fanotify)),
+        scanner: Box::new(build_scanner(&config)),
         admission: reload_bundle.admission,
         updater: reload_bundle.updater,
         predictor: reload_bundle.predictor,
@@ -267,6 +264,30 @@ fn default_state_path() -> Option<std::path::PathBuf> {
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
     Some(cache_dir.join("preload-ng").join("state.db"))
+}
+
+/// 設定に従って観測の情報源を組み立てる。
+///
+/// procfs と fanotify は対等な情報源で、どちらか一方だけの構成も成立する。
+/// `doscan = false` + `fanotify = true` は「プロセス走査はせず、open の監視だけ
+/// する」という意味を持つようになった（以前はこの組み合わせで観測そのものが
+/// 飛ばされ、fanotify が動いていてもイベントが捨てられていた）。
+fn build_scanner(config: &Config) -> CompositeScanner {
+    let mut sources: Vec<Box<dyn ObservationSource>> = Vec::new();
+
+    if config.system.doscan {
+        sources.push(Box::new(ProcfsSource::new()));
+    }
+
+    if config.system.fanotify {
+        match FanotifySource::try_new() {
+            Some(source) => sources.push(Box::new(source)),
+            // try_new が理由をログに出している。ここで重ねて言わない。
+            None => info!("fanotify unavailable; continuing without open monitoring"),
+        }
+    }
+
+    CompositeScanner::new(sources)
 }
 
 /// Construct runtime services for a new configuration snapshot.

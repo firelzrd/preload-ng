@@ -13,7 +13,7 @@
 
 use crate::domain::{MapId, MemStat};
 use crate::metrics::AccuracyView;
-use crate::observation::{AdmissionPolicyStats, FanotifyStats};
+use crate::observation::{AdmissionPolicyStats, SourceStats};
 use crate::prediction::Prediction;
 use crate::prefetch::{PrefetchPlan, PrefetchReport};
 use crate::stores::Stores;
@@ -51,7 +51,8 @@ pub struct StatusSnapshot {
     pub accuracy: AccuracyView,
     pub top_exes: Vec<ScoredExe>,
     pub admission: Option<AdmissionPolicyStats>,
-    pub fanotify: Option<FanotifyStats>,
+    /// 情報源ごとの統計。procfs / fanotify / 将来のプラグインが同列に並ぶ。
+    pub sources: Vec<SourceStats>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,7 +147,7 @@ pub struct SnapshotInput<'a> {
     pub timings: TickTimings,
     pub accuracy: AccuracyView,
     pub admission: Option<AdmissionPolicyStats>,
-    pub fanotify: Option<FanotifyStats>,
+    pub sources: Vec<SourceStats>,
     pub new_exes: usize,
     pub new_maps: usize,
     pub top_n: usize,
@@ -167,7 +168,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
         timings,
         accuracy,
         admission,
-        fanotify,
+        sources,
         new_exes,
         new_maps,
         top_n,
@@ -219,7 +220,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
         accuracy,
         top_exes: top_scored_exes(stores, prediction, top_n),
         admission,
-        fanotify,
+        sources,
     }
 }
 
@@ -335,7 +336,7 @@ mod tests {
             timings: TickTimings::default(),
             accuracy: AccuracyView::default(),
             admission: None,
-            fanotify: None,
+            sources: Vec::new(),
             new_exes: 0,
             new_maps: 0,
             top_n: DEFAULT_TOP_N,

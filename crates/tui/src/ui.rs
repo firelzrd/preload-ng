@@ -24,7 +24,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         .constraints([
             Constraint::Length(3), // header
             Constraint::Length(4), // memory
-            Constraint::Length(3), // counters
+            Constraint::Length(4), // counters + sources
             Constraint::Length(9), // timings | accuracy
             Constraint::Min(6),    // top predictions
             Constraint::Length(7), // logs
@@ -159,48 +159,72 @@ fn render_counters(frame: &mut Frame, area: Rect, app: &App) {
     let snap = app.snapshot();
     let c = snap.counts;
 
-    let mut spans = [
-        labelled("exes", c.exes.to_string()),
-        labelled("maps", c.maps.to_string()),
-        // 候補数と計画数を並べると、制約が予測器か予算かが一目で分かる。
-        labelled(
-            "cand",
-            format!("{}→{}", c.scored_maps, snap.prefetch.planned_maps),
-        ),
-        labelled("edges", c.markov_edges.to_string()),
-        labelled("active", c.active_exes.to_string()),
-        labelled("new", format!("{}e/{}m", c.new_exes, c.new_maps)),
-    ]
-    .concat();
-
-    match &snap.fanotify {
-        Some(f) => {
-            spans.extend(labelled("mounts", f.marked_mounts.to_string()));
-            // キュー溢れは観測の穴で、精度の分母が欠けている印。0 でないなら
-            // 目立たせないと、精度が低い理由を取り違える。
-            let style = if f.queue_overflows > 0 {
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            spans.push(Span::styled(
-                "overflow ",
-                Style::default().fg(Color::DarkGray),
-            ));
-            spans.push(Span::styled(format!("{}  ", f.queue_overflows), style));
-        }
-        None => {
-            spans.push(Span::styled(
-                "fanotify off  ",
-                Style::default().fg(Color::DarkGray),
-            ));
-        }
-    }
+    // モデルの規模と観測の状態は別種の情報なので行を分ける。1 行に詰めると
+    // 幅 100 の端末で情報源の側から切れ落ちる。
+    let model_line = Line::from(
+        [
+            labelled("exes", c.exes.to_string()),
+            labelled("maps", c.maps.to_string()),
+            // 候補数と計画数を並べると、制約が予測器か予算かが一目で分かる。
+            labelled(
+                "cand",
+                format!("{}→{}", c.scored_maps, snap.prefetch.planned_maps),
+            ),
+            labelled("edges", c.markov_edges.to_string()),
+            labelled("active", c.active_exes.to_string()),
+            labelled("new", format!("{}e/{}m", c.new_exes, c.new_maps)),
+        ]
+        .concat(),
+    );
 
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).block(block("model")),
+        Paragraph::new(vec![model_line, source_line(snap)]).block(block("model")),
         area,
     );
+}
+
+/// 情報源ごとの 1 行。procfs / fanotify / 将来のプラグインが同列に並ぶので、
+/// 情報源が増えても描画側の変更は要らない。
+fn source_line(snap: &StatusSnapshot) -> Line<'static> {
+    if snap.sources.is_empty() {
+        return Line::from(Span::styled(
+            "no sources — the model will stay empty",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let mut spans = vec![Span::styled(
+        "sources ",
+        Style::default().fg(Color::DarkGray),
+    )];
+
+    for source in &snap.sources {
+        spans.push(Span::styled(
+            format!("{} ", source.name),
+            Style::default().fg(Color::Cyan),
+        ));
+        spans.push(Span::styled(
+            source.events_emitted.to_string(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        // 取りこぼしは観測の穴で、精度の分母が欠けている印。0 でないなら
+        // 目立たせないと、精度が低い理由を取り違える。
+        if source.events_dropped > 0 {
+            spans.push(Span::styled(
+                format!(" drop {}", source.events_dropped),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if let Some(mounts) = source.detail.get("marked_mounts") {
+            spans.push(Span::styled(
+                format!(" mounts {mounts}"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        spans.push(Span::raw("   "));
+    }
+
+    Line::from(spans)
 }
 
 fn render_timings(frame: &mut Frame, area: Rect, app: &App) {

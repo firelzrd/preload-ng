@@ -2,7 +2,7 @@
 
 use config::Config;
 use orchestrator::clock::SystemClock;
-use orchestrator::observation::{DefaultAdmissionPolicy, DefaultModelUpdater, ProcfsScanner};
+use orchestrator::observation::{CompositeScanner, DefaultAdmissionPolicy, DefaultModelUpdater};
 use orchestrator::persistence::NoopRepository;
 use orchestrator::prediction::MarkovPredictor;
 use orchestrator::prefetch::{GreedyPrefetchPlanner, NoopPrefetcher};
@@ -21,7 +21,7 @@ async fn procfs_scanner_observes_current_exe() {
     config.system.dopredict = false;
 
     let services = Services {
-        scanner: Box::new(ProcfsScanner::default()),
+        scanner: Box::new(CompositeScanner::procfs_only()),
         admission: Box::new(DefaultAdmissionPolicy::new(&config)),
         updater: Box::new(DefaultModelUpdater::new(&config)),
         predictor: Box::new(MarkovPredictor::new(&config)),

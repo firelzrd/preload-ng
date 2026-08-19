@@ -6,9 +6,9 @@
 //! ここで押さえたいのは見た目の細部ではなく「読み手が誤解しないか」で、
 //! 特に次の 2 点は数値そのものより重要:
 //!   - 測定不能（fanotify なし）が 0% に見えないこと
-//!   - キュー溢れが埋もれないこと
+//!   - 情報源の取りこぼしが埋もれないこと
 
-use orchestrator::observation::FanotifyStats;
+use orchestrator::observation::SourceStats;
 use orchestrator::{
     AccuracyView, Counts, MemoryView, PrefetchView, STATUS_SCHEMA_VERSION, ScoredExe,
     StatusSnapshot, TickTimings,
@@ -111,14 +111,16 @@ fn populated_snapshot() -> StatusSnapshot {
             },
         ],
         admission: None,
-        fanotify: Some(FanotifyStats {
-            marked_mounts: 10,
-            queue_overflows: 0,
-            events_seen: 91_204,
-            events_dropped: 12,
-            buffered_exes: 3,
-            buffered_maps: 41,
-        }),
+        sources: vec![
+            SourceStats::new("procfs").with_detail("tracked_pids", 151),
+            SourceStats {
+                name: "fanotify".into(),
+                events_emitted: 3183,
+                events_dropped: 0,
+                detail: Default::default(),
+            }
+            .with_detail("marked_mounts", 10),
+        ],
     }
 }
 
@@ -211,15 +213,32 @@ fn unavailable_accuracy_is_not_shown_as_zero_percent() {
 }
 
 #[test]
-fn queue_overflow_is_visible() {
-    // 溢れは観測の穴。精度が低い理由を取り違えさせないため、埋もれてはいけない。
+fn dropped_events_are_visible() {
+    // 取りこぼしは観測の穴。精度が低い理由を取り違えさせないため、埋もれては
+    // いけない。情報源が何であっても同じ扱いになる。
     let mut snapshot = populated_snapshot();
-    if let Some(f) = snapshot.fanotify.as_mut() {
-        f.queue_overflows = 57;
-    }
+    snapshot.sources[1].events_dropped = 57;
     let screen = draw(&app_with(snapshot));
 
-    assert!(screen.contains("overflow 57"), "{screen}");
+    assert!(screen.contains("drop 57"), "{screen}");
+}
+
+#[test]
+fn every_source_appears_with_its_own_counters() {
+    // 情報源ごとに 1 区画。プラグイン情報源を足しても描画側の変更は要らない。
+    let screen = draw(&app_with(populated_snapshot()));
+    assert!(screen.contains("procfs"), "{screen}");
+    assert!(screen.contains("fanotify 3183"), "{screen}");
+    assert!(screen.contains("mounts 10"), "{screen}");
+}
+
+#[test]
+fn having_no_sources_at_all_is_flagged() {
+    // 情報源ゼロならモデルは永遠に空。静かに動き続けさせない。
+    let mut snapshot = populated_snapshot();
+    snapshot.sources.clear();
+    let screen = draw(&app_with(snapshot));
+    assert!(screen.contains("no sources"), "{screen}");
 }
 
 #[test]

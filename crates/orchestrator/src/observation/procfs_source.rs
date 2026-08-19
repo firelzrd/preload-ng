@@ -1,16 +1,23 @@
 #![forbid(unsafe_code)]
 
-use crate::domain::{MapSegment, MemStat};
+//! `/proc` を走査してプロセスとマップを観測する情報源。
+//!
+//! 出すのは `ExeSeen` と `MapSeen{origin: ProcMaps}` だけ。観測の枠と
+//! システムのメモリ状態は [`CompositeScanner`](super::CompositeScanner) が付ける。
+//!
+//! `ProcMaps` は「今マップされている」であって「今開かれた」ではない。この
+//! 区別は精度計測に効くので、`origin` として残す。
+
+use crate::domain::MapSegment;
 use crate::error::Error;
-use crate::observation::ObservationOrigin;
-use crate::observation::fanotify::FanotifyWatcher;
-use crate::observation::{Observation, ObservationEvent, ScanWarning, Scanner};
+use crate::observation::{
+    ObservationEvent, ObservationOrigin, ObservationSource, ScanWarning, SourceOutput, SourceStats,
+};
 use procfs::process::MMapPath;
-use procfs::{Current, Meminfo, page_size, vmstat};
 use rustc_hash::FxHashMap;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::{debug, trace};
+use tracing::debug;
 
 /// How often (in scan cycles) to re-scan maps of already-known processes.
 const DEFAULT_MAP_RESCAN_INTERVAL: u64 = 5;
@@ -33,36 +40,32 @@ struct CachedMap {
 }
 
 #[derive(Debug)]
-pub struct ProcfsScanner {
-    fanotify: Option<Arc<FanotifyWatcher>>,
+pub struct ProcfsSource {
     cache: FxHashMap<u32, CachedProcess>,
     scan_count: u64,
     map_rescan_interval: u64,
+    /// 直近の収集で出したイベント数。統計用。
+    last_emitted: u64,
 }
 
-impl ProcfsScanner {
-    pub fn new(fanotify: Option<Arc<FanotifyWatcher>>) -> Self {
-        Self {
-            fanotify,
-            cache: FxHashMap::default(),
-            scan_count: 0,
-            map_rescan_interval: DEFAULT_MAP_RESCAN_INTERVAL,
-        }
+impl ProcfsSource {
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
-impl Default for ProcfsScanner {
+impl Default for ProcfsSource {
     fn default() -> Self {
         Self {
-            fanotify: None,
             cache: FxHashMap::default(),
             scan_count: 0,
             map_rescan_interval: DEFAULT_MAP_RESCAN_INTERVAL,
+            last_emitted: 0,
         }
     }
 }
 
-impl ProcfsScanner {
+impl ProcfsSource {
     fn sanitize_path(path: &Path) -> Option<Arc<Path>> {
         if !path.has_root() {
             return None;
@@ -73,30 +76,6 @@ impl ProcfsScanner {
         }
         let trimmed = path_str.split(".#prelink#.").next()?;
         Some(Arc::from(Path::new(trimmed)))
-    }
-
-    fn read_memstat() -> Result<MemStat, Error> {
-        let mem = Meminfo::current()?;
-        let vm = vmstat()?;
-        let page = page_size() as i64;
-        let pagein = vm.get("pgpgin").map(|v| v * page / 1024).unwrap_or(0);
-        let pageout = vm.get("pgpgout").map(|v| v * page / 1024).unwrap_or(0);
-
-        let slab_reclaim = mem.s_reclaimable.unwrap_or(0);
-        let reserves = (mem.mem_total / 200).max(64 * 1024 * 1024);
-        let available = mem
-            .mem_free
-            .saturating_add(slab_reclaim / 2)
-            .saturating_sub(reserves);
-
-        Ok(MemStat {
-            total: mem.mem_total / 1024,
-            available: available / 1024,
-            free: mem.mem_free / 1024,
-            cached: mem.cached / 1024,
-            pagein,
-            pageout,
-        })
     }
 
     /// Read maps for a process and produce events, caching the results.
@@ -171,12 +150,12 @@ impl ProcfsScanner {
     }
 }
 
-impl Scanner for ProcfsScanner {
-    fn scan(&mut self, time: u64, scan_id: u64) -> Result<Observation, Error> {
+impl ObservationSource for ProcfsSource {
+    fn collect(&mut self, time: u64, scan_id: u64) -> Result<SourceOutput, Error> {
+        let _ = scan_id;
         self.scan_count += 1;
         let mut events = Vec::new();
         let mut warnings = Vec::new();
-        events.push(ObservationEvent::ObsBegin { time, scan_id });
 
         // Track which PIDs are seen this cycle.
         let mut seen_pids =
@@ -203,7 +182,7 @@ impl Scanner for ProcfsScanner {
             let is_same_process = cached.map(|c| c.starttime == starttime).unwrap_or(false);
 
             if is_same_process {
-                let cached = cached.unwrap();
+                let cached = cached.expect("is_same_process implies Some");
                 let exe_path = cached.exe_path.clone();
                 events.push(ObservationEvent::ExeSeen {
                     path: exe_path.clone(),
@@ -261,42 +240,26 @@ impl Scanner for ProcfsScanner {
 
         // Replace cache with current PIDs only (prunes dead PIDs).
         self.cache = seen_pids;
+        self.last_emitted = events.len() as u64;
 
-        // Drain fanotify events (file-open monitoring).
-        if let Some(watcher) = &self.fanotify {
-            let fan_events = watcher.drain(time);
-            let fan_exes = fan_events
-                .iter()
-                .filter(|e| matches!(e, ObservationEvent::ExeSeen { .. }))
-                .count();
-            let fan_maps = fan_events
-                .iter()
-                .filter(|e| matches!(e, ObservationEvent::MapSeen { .. }))
-                .count();
-            debug!(fan_exes, fan_maps, "fanotify drain");
-            events.extend(fan_events);
-        }
-
-        if let Ok(mem) = Self::read_memstat() {
-            events.push(ObservationEvent::MemStat { mem });
-        }
-
-        events.push(ObservationEvent::ObsEnd {
-            time,
-            scan_id,
-            warnings,
-        });
-
-        trace!(
-            scan_id,
-            event_count = events.len(),
-            cached_pids = self.cache.len(),
-            "observation collected"
-        );
-        Ok(events)
+        Ok(SourceOutput { events, warnings })
     }
 
-    fn fanotify_stats(&self) -> Option<crate::observation::FanotifyStats> {
-        self.fanotify.as_ref().map(|w| w.stats())
+    fn name(&self) -> &str {
+        "procfs"
+    }
+
+    fn stats(&self) -> Option<SourceStats> {
+        Some(
+            SourceStats {
+                name: "procfs".to_string(),
+                events_emitted: self.last_emitted,
+                // procfs 走査に取りこぼしの概念はない。読めなかったプロセスは
+                // ScanWarning として枠に載る。
+                events_dropped: 0,
+                detail: Default::default(),
+            }
+            .with_detail("tracked_pids", self.cache.len() as u64),
+        )
     }
 }
