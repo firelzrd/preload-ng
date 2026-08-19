@@ -87,7 +87,11 @@ async fn main() -> anyhow::Result<()> {
     // status ソケットは失敗しても致命的ではない。状態が見えないだけで prefetch
     // は動くので、起動そのものは止めない。
     let status_task = if config.system.status_socket {
-        match status_server::default_socket_path() {
+        match cli
+            .status_socket
+            .clone()
+            .or_else(status_server::default_socket_path)
+        {
             Some(path) => status_server::spawn(path, status_rx.clone(), cancel.clone()).await,
             None => {
                 warn!("no runtime directory available; status socket disabled");

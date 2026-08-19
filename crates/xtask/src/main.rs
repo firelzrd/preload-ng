@@ -38,6 +38,9 @@ const DEFAULT_STARTUP_CANDIDATES: &[&str] = &[
 
 /// バックエンド比較に使う既定コーパス。ある程度の総量がないと、1 回の計測が
 /// 短すぎてノイズに埋もれる。
+/// 精度計測のワークロード。順序は毎周同じで、Markov が遷移を学習できる長さにする。
+const DEFAULT_ACCURACY_APPS: &[&str] = &["git", "grep", "sed", "awk", "python3", "node"];
+
 const DEFAULT_CORPUS_DIRS: &[&str] = &["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"];
 
 #[derive(Parser)]
@@ -114,6 +117,29 @@ enum BenchCommands {
         target: Vec<String>,
     },
 
+    /// Measure the prediction accuracy learning curve on a synthetic workload.
+    ///
+    /// Starts an isolated daemon with its own state DB and socket, runs a fixed
+    /// application sequence repeatedly, and samples precision/recall each round.
+    /// Needs root (the daemon needs fanotify to observe file opens at all).
+    ///
+    /// The absolute numbers describe a repeating synthetic sequence and are
+    /// easier to predict than real use. Compare runs against each other; do not
+    /// read the values as "preload-ng is N% accurate".
+    Accuracy {
+        #[arg(long, default_value_t = 12)]
+        rounds: usize,
+        /// Daemon cycle length. Short so that every round contains a tick.
+        #[arg(long, default_value_t = 5)]
+        cycle: u64,
+        /// Applications to cycle through. Defaults to a probe of common tools.
+        #[arg(long)]
+        app: Vec<String>,
+        /// Path to the preload-ng binary under test.
+        #[arg(long, default_value = "target/release/cli")]
+        daemon: PathBuf,
+    },
+
     /// Diff two saved result files.
     ///
     /// Needs no root.
@@ -151,6 +177,12 @@ async fn main() -> Result<()> {
             closure,
             drop_caches,
         } => residency(&paths, closure, drop_caches),
+        Commands::Bench(BenchCommands::Accuracy {
+            rounds,
+            cycle,
+            app,
+            daemon,
+        }) => bench_accuracy(rounds, cycle, &app, &daemon, &cli.results_dir),
         Commands::Bench(BenchCommands::Compare { before, after }) => compare(&before, &after),
     }
 }
@@ -320,6 +352,81 @@ async fn bench_startup(
     );
 
     let path = save(results_dir, "startup", metrics, notes)?;
+    println!("\nsaved to {}", path.display());
+    Ok(())
+}
+
+fn bench_accuracy(
+    rounds: usize,
+    cycle: u64,
+    requested: &[String],
+    daemon: &std::path::Path,
+    results_dir: &std::path::Path,
+) -> Result<()> {
+    if !daemon.exists() {
+        bail!(
+            "{} does not exist. Build it first: cargo build --release",
+            daemon.display()
+        );
+    }
+
+    let names: Vec<&str> = if requested.is_empty() {
+        DEFAULT_ACCURACY_APPS.to_vec()
+    } else {
+        requested.iter().map(String::as_str).collect()
+    };
+    let (targets, skipped) = bench::startup::discover(&names);
+    for reason in &skipped {
+        println!("skipped {reason}");
+    }
+    if targets.is_empty() {
+        bail!("no runnable applications for the workload");
+    }
+
+    let dir = tempfile::tempdir().context("failed to create a temporary directory")?;
+    let config = bench::accuracy::write_config(dir.path(), cycle)?;
+    let socket = dir.path().join("status.sock");
+
+    println!(
+        "\nrunning {rounds} rounds over {} applications (cycle {cycle}s)\n",
+        targets.len()
+    );
+
+    let outcome = bench::accuracy::run(&bench::accuracy::Options {
+        daemon: daemon.to_path_buf(),
+        config,
+        socket,
+        rounds,
+        apps: targets.iter().map(|t| t.binary.clone()).collect(),
+        // cycle より長く待たないと、周回のあいだに tick が挟まらない。
+        settle: std::time::Duration::from_secs(cycle + 1),
+    })?;
+
+    print!("{}", bench::accuracy::render(&outcome));
+
+    let mut metrics = BTreeMap::new();
+    if let Some(s) = outcome.precision_summary() {
+        metrics.insert("precision".to_string(), s);
+    }
+    if let Some(s) = outcome.recall_summary() {
+        metrics.insert("recall".to_string(), s);
+    }
+    if let Some(s) = outcome.tick_summary() {
+        metrics.insert("tick_millis".to_string(), s);
+    }
+
+    let mut notes = outcome.notes.clone();
+    notes.push(format!(
+        "workload: {} apps x {rounds} rounds, cycle {cycle}s",
+        targets.len()
+    ));
+    notes.push(
+        "Synthetic repeating sequence: easier to predict than real use. Use for \
+         before/after comparison, not as an absolute accuracy figure."
+            .to_string(),
+    );
+
+    let path = save(results_dir, "accuracy", metrics, notes)?;
     println!("\nsaved to {}", path.display());
     Ok(())
 }

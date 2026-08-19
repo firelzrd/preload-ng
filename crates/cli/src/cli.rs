@@ -33,6 +33,13 @@ pub struct Cli {
     #[arg(short, long, action = clap::ArgAction::Count)]
     pub verbose: u8,
 
+    /// Override the status socket path.
+    ///
+    /// Useful for running a second, isolated daemon (benchmarks, testing)
+    /// without disturbing the one serving the default path.
+    #[arg(long, value_name = "PATH")]
+    pub status_socket: Option<PathBuf>,
+
     /// Run the daemon with an attached terminal UI.
     ///
     /// Logs go to the UI's log pane instead of stdout, since ratatui owns the
