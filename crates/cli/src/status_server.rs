@@ -44,9 +44,7 @@ fn is_root() -> bool {
 /// 戻り値のタスクはキャンセルされるまで走り続ける。
 pub async fn bind(path: &Path) -> io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        // 状態には実行中プロセスのパス一覧が含まれる。他ユーザに読ませない。
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        ensure_socket_dir(dir)?;
     }
 
     clear_stale_socket(path).await?;
@@ -55,6 +53,37 @@ pub async fn bind(path: &Path) -> io::Result<UnixListener> {
     // bind の後に設定する。bind 前にファイルは存在しないため。
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
+}
+
+/// ソケットを置くディレクトリを用意する。
+///
+/// **既存ディレクトリの権限は決して変更しない。**
+///
+/// 以前ここは `create_dir_all` のあと無条件に `chmod 0700` していた。ソケットの
+/// パスは `--status-socket` で任意に指定でき、`parent()` はそのまま既存の共有
+/// ディレクトリになりうる。root で動くデーモンに `--status-socket /tmp/x.sock` を
+/// 渡すと `chmod 700 /tmp` が実行され、システム全体が壊れる。実際にこの開発機で
+/// 起こした（`/tmp` が `drwx------` になり、X11 のソケットも systemd のユーザ単位も
+/// 動かなくなった）。
+///
+/// 権限を決めてよいのは**自分が作ったディレクトリだけ**という原則に直した。
+/// 既存のものは触らない。状態を他人に読ませない役目は、ソケット自体の 0600 が
+/// 果たす（ディレクトリの 0700 は多層防御であって、単独の防壁ではない）。
+///
+/// `create_dir_all` ではなく `create_dir` を使うのは、綴りを誤ったパスを渡された
+/// ときにディレクトリ階層を勝手に作り上げないため。既定のパス（`/run/preload-ng`、
+/// `$XDG_RUNTIME_DIR/preload-ng`）はいずれも親が既に存在する。
+fn ensure_socket_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            // 自分で作ったものなので安全に設定できる。`mkdir(2)` のモードは
+            // umask で削られるため、作成後に明示的に設定し直す。
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        }
+        // 既にある。ここで権限を触ってはいけない。
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// 残骸のソケットファイルを片付ける。
@@ -211,6 +240,55 @@ mod tests {
 
         cancel.cancel();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn binding_never_changes_an_existing_directory() {
+        // 回帰テスト。以前は親ディレクトリを無条件に 0700 にしていたため、
+        // `--status-socket /tmp/x.sock` を root で指定すると `chmod 700 /tmp` に
+        // なり、システム全体が壊れた。共有ディレクトリを模した 1777 を用意し、
+        // bind 後も変わらないことを確かめる。
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+
+        let before = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(before, 0o1777, "前提の確認");
+
+        let _listener = bind(&shared.join("status.sock")).await.expect("bind");
+
+        let after = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            after, 0o1777,
+            "既存ディレクトリの権限を変えてはいけない（{after:o} になった）"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_directory_we_create_is_private() {
+        // 自分で作ったものには 0700 を設定してよい。
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("preload-ng");
+
+        let _listener = bind(&ours.join("status.sock")).await.expect("bind");
+
+        let mode = std::fs::metadata(&ours).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700, "作成したディレクトリは 0700");
+    }
+
+    #[tokio::test]
+    async fn a_missing_grandparent_is_an_error_not_a_created_tree() {
+        // 綴りを誤ったパスを渡されたときに階層を勝手に作らない。
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("no").join("such").join("place");
+
+        let err = match bind(&deep.join("status.sock")).await {
+            Err(err) => err,
+            Ok(_) => panic!("親が無いパスで成功してはいけない"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        assert!(!dir.path().join("no").exists(), "階層を作っていないこと");
     }
 
     #[tokio::test]
