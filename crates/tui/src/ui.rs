@@ -137,14 +137,19 @@ fn render_memory(frame: &mut Frame, area: Rect, app: &App) {
     );
 
     let plan_ratio = ratio(mem.planned_bytes, mem.budget_bytes);
+    let p = &snap.prefetch;
     frame.render_widget(
         Gauge::default()
             .gauge_style(Style::default().fg(Color::Green))
             .percent(format::gauge_percent(plan_ratio))
+            // 計画のうち実際にディスクから引いた分を併記する。差が大きいほど、
+            // 予算が既に常駐しているものに費やされていることになる。
             .label(format!(
-                "plan {} / budget {}",
+                "plan {} / budget {}   fetched {}   already cached {}",
                 format::bytes(mem.planned_bytes),
                 format::bytes(mem.budget_bytes),
+                format::bytes(p.fetched_bytes),
+                format::bytes(p.skipped_cached_bytes),
             )),
         inner[1],
     );
@@ -157,6 +162,11 @@ fn render_counters(frame: &mut Frame, area: Rect, app: &App) {
     let mut spans = [
         labelled("exes", c.exes.to_string()),
         labelled("maps", c.maps.to_string()),
+        // 候補数と計画数を並べると、制約が予測器か予算かが一目で分かる。
+        labelled(
+            "cand",
+            format!("{}→{}", c.scored_maps, snap.prefetch.planned_maps),
+        ),
         labelled("edges", c.markov_edges.to_string()),
         labelled("active", c.active_exes.to_string()),
         labelled("new", format!("{}e/{}m", c.new_exes, c.new_maps)),

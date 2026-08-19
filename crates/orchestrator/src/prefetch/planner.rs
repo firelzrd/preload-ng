@@ -3,6 +3,7 @@
 use crate::domain::{MapId, MemStat};
 use crate::prediction::Prediction;
 use crate::prefetch::PrefetchPlan;
+use crate::prefetch::residency::ResidencyCache;
 use crate::stores::Stores;
 use config::{Config, SortStrategy};
 use half::f16;
@@ -14,7 +15,21 @@ const DEFAULT_BLOCK_SIZE: u64 = 4096;
 
 pub trait PrefetchPlanner: Send + Sync {
     /// Create a prefetch plan from prediction scores and memory stats.
-    fn plan(&self, prediction: &Prediction, stores: &Stores, memstat: &MemStat) -> PrefetchPlan;
+    ///
+    /// `resident` carries what the previous cycles found already cached. Maps it
+    /// vouches for are left out: warming them is a no-op, and confirming that
+    /// costs an mmap/mincore/munmap round trip each (~14us). Measured on a
+    /// 31 GiB host with a trained model, every one of 6448 planned maps was
+    /// already resident and the prefetch stage spent 90ms of a 130ms tick
+    /// fetching nothing.
+    fn plan(
+        &self,
+        prediction: &Prediction,
+        stores: &Stores,
+        memstat: &MemStat,
+        resident: &ResidencyCache,
+        now: u64,
+    ) -> PrefetchPlan;
 }
 
 #[derive(Debug)]
@@ -46,11 +61,22 @@ impl GreedyPrefetchPlanner {
 }
 
 impl PrefetchPlanner for GreedyPrefetchPlanner {
-    fn plan(&self, prediction: &Prediction, stores: &Stores, memstat: &MemStat) -> PrefetchPlan {
+    fn plan(
+        &self,
+        prediction: &Prediction,
+        stores: &Stores,
+        memstat: &MemStat,
+        resident: &ResidencyCache,
+        now: u64,
+    ) -> PrefetchPlan {
         let mut items: Vec<(MapId, f16)> = prediction
             .map_scores
             .iter()
             .filter(|(_, score)| **score > f16::ZERO)
+            // 既に載っていると分かっているものは計画に入れない。予算が空くだけで
+            // なく、確認の syscall もまるごと省ける。記憶には期限があり、メモリが
+            // 減れば一括で捨てられるので、追い出されたものは戻ってくる。
+            .filter(|(id, _)| !resident.believed_resident(**id, now))
             .map(|(id, score)| (*id, *score))
             .collect();
         items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
@@ -195,10 +221,82 @@ mod tests {
     use super::*;
     use crate::domain::MapSegment;
     use crate::prediction::Prediction;
+    use crate::prefetch::residency::ResidencyCache;
     use crate::stores::Stores;
     use config::{Config, MemoryPolicy, SortStrategy};
     use proptest::prelude::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn maps_believed_resident_are_left_out_of_the_plan() {
+        // 既に載っているマップを計画に入れても、prefetcher が mincore で飛ばすので
+        // I/O は起きない。しかし確認自体が 1 マップ約 14us かかり、実測では
+        // それが tick の 70% を占めていた。計画の段階で外す。
+        let config = Config::default();
+        let planner = GreedyPrefetchPlanner::new(&config);
+
+        let mut stores = Stores::default();
+        let mut prediction = Prediction::default();
+        let cold = stores.ensure_map(MapSegment::new("/map/cold", 0, 4096, 0));
+        let warm = stores.ensure_map(MapSegment::new("/map/warm", 0, 4096, 0));
+        prediction.map_scores.insert(cold, f16::from_f32(0.5));
+        prediction.map_scores.insert(warm, f16::from_f32(0.9));
+
+        let mem = MemStat {
+            total: 1_000_000,
+            available: 1_000_000,
+            free: 0,
+            cached: 0,
+            pagein: 0,
+            pageout: 0,
+        };
+
+        let mut resident = ResidencyCache::new(5);
+        resident.record_resident(1, [warm]);
+
+        let plan = planner.plan(&prediction, &stores, &mem, &resident, 2);
+        assert_eq!(
+            plan.maps,
+            vec![cold],
+            "スコアが高くても、載っていると分かっているものは計画に入れない"
+        );
+        assert_eq!(plan.total_bytes, 4096);
+    }
+
+    #[test]
+    fn an_expired_residency_hint_lets_the_map_back_in() {
+        let config = Config::default();
+        let planner = GreedyPrefetchPlanner::new(&config);
+
+        let mut stores = Stores::default();
+        let mut prediction = Prediction::default();
+        let warm = stores.ensure_map(MapSegment::new("/map/warm", 0, 4096, 0));
+        prediction.map_scores.insert(warm, f16::from_f32(0.9));
+
+        let mem = MemStat {
+            total: 1_000_000,
+            available: 1_000_000,
+            free: 0,
+            cached: 0,
+            pagein: 0,
+            pageout: 0,
+        };
+
+        let mut resident = ResidencyCache::new(5);
+        resident.record_resident(1, [warm]);
+
+        assert!(
+            planner
+                .plan(&prediction, &stores, &mem, &resident, 3)
+                .maps
+                .is_empty()
+        );
+        assert_eq!(
+            planner.plan(&prediction, &stores, &mem, &resident, 6).maps,
+            vec![warm],
+            "期限が切れたら調べ直す"
+        );
+    }
 
     proptest! {
         #[test]
@@ -236,7 +334,9 @@ mod tests {
                 pageout: 0,
             };
 
-            let plan = planner.plan(&prediction, &stores, &mem);
+            // 常駐の記憶は空 = 何も省かない。予算の性質だけを検証する。
+            let resident = ResidencyCache::new(0);
+            let plan = planner.plan(&prediction, &stores, &mem, &resident, 0);
             let budget_bytes = planner.available_kb(&mem) * 1024;
 
             prop_assert!(plan.total_bytes <= budget_bytes);

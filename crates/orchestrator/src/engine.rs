@@ -10,7 +10,7 @@ use crate::persistence::{
     StateRepository, StateSnapshot, StoresSnapshot,
 };
 use crate::prediction::{Prediction, Predictor};
-use crate::prefetch::{PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher};
+use crate::prefetch::{PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher, ResidencyCache};
 use crate::status::{
     DEFAULT_TOP_N, SnapshotInput, StatusSnapshot, TickTimings, build_snapshot, planned_path_sizes,
 };
@@ -68,6 +68,8 @@ pub struct PreloadEngine {
     /// 0 人でも送信は成功するので、TUI を使わない通常運転に費用がかからない。
     status_tx: watch::Sender<StatusSnapshot>,
     accuracy: AccuracyTracker,
+    /// 「もう載っている」と分かったマップの記憶。毎 tick の再確認を省くため。
+    residency: ResidencyCache,
 }
 
 impl PreloadEngine {
@@ -76,6 +78,7 @@ impl PreloadEngine {
         Ok(Self {
             status_tx: watch::Sender::new(StatusSnapshot::default()),
             accuracy: AccuracyTracker::new(AccuracyConfig::default()),
+            residency: ResidencyCache::new(config.system.residency_ttl_cycles),
             config,
             services,
             stores: Stores::default(),
@@ -111,6 +114,7 @@ impl PreloadEngine {
         Ok(Self {
             status_tx: watch::Sender::new(StatusSnapshot::default()),
             accuracy: AccuracyTracker::new(AccuracyConfig::default()),
+            residency: ResidencyCache::new(config.system.residency_ttl_cycles),
             config,
             services,
             stores,
@@ -175,10 +179,26 @@ impl PreloadEngine {
         };
         timings.predict = stage.elapsed();
 
+        // 追い出しはメモリ逼迫でしか起きない。利用可能量が目に見えて減っていたら
+        // 常駐の記憶を捨て、温め直しの機会を逃さないようにする。
+        if let Some(mem) = memstat
+            && self
+                .residency
+                .observe_available(mem.available.saturating_mul(1024))
+        {
+            debug!("available memory fell; dropped cached residency hints");
+        }
+
         let stage = Instant::now();
         let plan = if self.config.system.dopredict {
             if let Some(mem) = memstat {
-                self.services.planner.plan(&prediction, &self.stores, &mem)
+                self.services.planner.plan(
+                    &prediction,
+                    &self.stores,
+                    &mem,
+                    &self.residency,
+                    self.scan_id,
+                )
             } else {
                 PrefetchPlan::empty()
             }
@@ -194,6 +214,10 @@ impl PreloadEngine {
         // 精度の記録は prefetch の後。失敗したパスを除くには結果が要る。温められ
         // なかったファイルを分母に残すと、権限のないファイルが計画に居座るだけで
         // precision が下がり続け、予測の質と読み取りの失敗が混ざる。
+        self.residency
+            .record_resident(self.scan_id, prefetch.fully_resident.iter().copied());
+        self.residency.prune(self.scan_id);
+
         let failed: rustc_hash::FxHashSet<std::sync::Arc<std::path::Path>> = prefetch
             .failures
             .iter()
@@ -416,6 +440,12 @@ impl PreloadEngine {
             bundle.config.persistence.state_path = self.config.persistence.state_path.clone();
         }
 
+        if bundle.config.system.residency_ttl_cycles != self.config.system.residency_ttl_cycles {
+            // 期限が変わったら記憶を作り直す。古い期限で入れた項目を新しい期限で
+            // 判定すると、意図より長く（または短く）信じることになる。
+            self.residency = ResidencyCache::new(bundle.config.system.residency_ttl_cycles);
+        }
+
         self.config = bundle.config;
         self.services.admission = bundle.admission;
         self.services.updater = bundle.updater;
@@ -592,7 +622,9 @@ mod tests {
     use crate::observation::{ModelUpdater, Observation, ObservationEvent, Scanner};
     use crate::persistence::NoopRepository;
     use crate::prediction::{Prediction, Predictor};
-    use crate::prefetch::{PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher};
+    use crate::prefetch::{
+        PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher, ResidencyCache,
+    };
     use crate::stores::EdgeKey;
     use async_trait::async_trait;
     use proptest::prelude::*;
@@ -686,6 +718,8 @@ mod tests {
             _prediction: &Prediction,
             _stores: &Stores,
             _memstat: &MemStat,
+            _resident: &ResidencyCache,
+            _now: u64,
         ) -> PrefetchPlan {
             self.record();
             PrefetchPlan {

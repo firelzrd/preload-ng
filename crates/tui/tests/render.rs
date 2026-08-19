@@ -56,6 +56,7 @@ fn populated_snapshot() -> StatusSnapshot {
             maps: 8331,
             markov_edges: 24102,
             active_exes: 37,
+            scored_maps: 940,
             new_exes: 2,
             new_maps: 19,
         },
@@ -79,6 +80,8 @@ fn populated_snapshot() -> StatusSnapshot {
             planned_maps: 214,
             issued_maps: 214,
             total_bytes: 4 * 1024 * 1024 * 1024,
+            fetched_bytes: 512 * 1024 * 1024,
+            skipped_cached_bytes: 4 * 1024 * 1024 * 1024 - 512 * 1024 * 1024,
             failures: 0,
         },
         accuracy: AccuracyView {
@@ -324,4 +327,24 @@ fn hypothetical_accuracy_is_marked_when_nothing_is_read() {
         screen.contains("hypothetical"),
         "印の意味が画面内で説明される\n{screen}"
     );
+}
+
+#[test]
+fn the_memory_panel_separates_fetched_from_already_cached() {
+    // 計画バイト数だけ見ると「毎 tick 4 GiB 読んでいる」と誤読する。実際に
+    // ディスクから引いたのは 512 MiB で、残りは既に載っていた分。この差は
+    // プランナが常駐状況を見ずに予算を配っていることの直接の指標なので、
+    // 画面に出す。
+    let screen = draw(&app_with(populated_snapshot()));
+    assert!(screen.contains("fetched 512.0 MiB"), "{screen}");
+    assert!(screen.contains("already cached 3.5 GiB"), "{screen}");
+}
+
+#[test]
+fn the_model_panel_shows_candidates_next_to_the_plan() {
+    // 候補 940 のうち 214 しか計画に入っていない = 予算が効いている。
+    // 候補自体が少ないなら直すべきは予測器のほうで、この 2 つを並べないと
+    // どちらの話なのか判別できない。
+    let screen = draw(&app_with(populated_snapshot()));
+    assert!(screen.contains("940→214"), "{screen}");
 }

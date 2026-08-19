@@ -25,6 +25,7 @@ pub use prediction::{MarkovPredictor, Prediction, PredictionSummary, Predictor};
 pub use prefetch::{
     GreedyPrefetchPlanner, MadvisePrefetcher, NoopPrefetcher, PosixFadvisePrefetcher, PrefetchPlan,
     PrefetchPlanner, PrefetchReport, Prefetcher, ReadPrefetcher, ReadaheadPrefetcher,
+    ResidencyCache,
 };
 
 pub use clock::{Clock, SystemClock};

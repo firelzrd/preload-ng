@@ -328,15 +328,17 @@ impl MadvisePrefetcher {
     /// Single-pass prefetch: one mmap covers mincore check and madvise together,
     /// avoiding the redundant mmap that `execute_concurrent` + `uncached_ranges`
     /// would otherwise require.
+    /// 戻り値は「常駐していなくて実際に advise した」バイト数。予算のうち
+    /// どれだけが既に載っているものに費やされたかを知るために報告する。
     fn do_madvise_fused(
         path: &std::path::Path,
         offset: i64,
         length: i64,
-    ) -> Result<(), std::io::Error> {
+    ) -> Result<u64, std::io::Error> {
         use nix::sys::mman;
 
         if length <= 0 {
-            return Ok(());
+            return Ok(0);
         }
 
         #[allow(unsafe_code)]
@@ -386,12 +388,14 @@ impl MadvisePrefetcher {
         // `force_page_cache_ra()` でデバイスの readahead 窓にクランプされる。
         // readahead(2) と同じく、呼び出し側で刻む必要がある。
         let window = ra_window::for_file(&file) as usize;
+        let advised = std::cell::Cell::new(0u64);
         let advise = |abs_start: usize, abs_end: usize| {
             let start = abs_start.max(orig_start);
             let end = abs_end.min(orig_end);
             if end <= start {
                 return;
             }
+            advised.set(advised.get().saturating_add((end - start) as u64));
             let mut cursor = start;
             while cursor < end {
                 let chunk_end = (cursor + window).min(end);
@@ -441,7 +445,7 @@ impl MadvisePrefetcher {
             let _ = mman::munmap(addr, aligned_length);
         }
 
-        Ok(())
+        Ok(advised.get())
     }
 }
 
@@ -592,44 +596,44 @@ async fn execute_concurrent_whole<F>(
     prefetch_fn: F,
 ) -> PrefetchReport
 where
-    F: Fn(&std::path::Path, i64, i64) -> Result<(), std::io::Error> + Send + Sync + 'static + Clone,
+    F: Fn(&std::path::Path, i64, i64) -> Result<u64, std::io::Error>
+        + Send
+        + Sync
+        + 'static
+        + Clone,
 {
     let mut report = PrefetchReport::default();
     let concurrency = concurrency.max(1);
+    let tasks = plan_tasks(plan, stores);
 
-    let tasks: Vec<(
-        crate::domain::MapKey,
-        std::sync::Arc<std::path::Path>,
-        i64,
-        i64,
-    )> = plan
-        .maps
-        .iter()
-        .filter_map(|map_id| {
-            let map = stores.maps.get(*map_id)?;
-            Some((
-                map.key(),
-                map.path.clone(),
-                map.offset as i64,
-                map.length as i64,
-            ))
-        })
-        .collect();
-
-    let mut stream = stream::iter(tasks).map(move |(map_key, path, offset, length)| {
+    let mut stream = stream::iter(tasks).map(move |(map_id, map_key, path, offset, length)| {
         let f = prefetch_fn.clone();
         async move {
-            let join = tokio::task::spawn_blocking(move || f(&path, offset, length)).await;
+            let join = tokio::task::spawn_blocking(move || {
+                f(&path, offset, length).map(|fetched| (fetched, length as u64))
+            })
+            .await;
             match join {
-                Ok(result) => (map_key, result),
-                Err(err) => (map_key, Err(std::io::Error::other(err))),
+                Ok(result) => (map_id, map_key, result),
+                Err(err) => (map_id, map_key, Err(std::io::Error::other(err))),
             }
         }
     });
 
-    while let Some((map_key, result)) = stream.by_ref().buffer_unordered(concurrency).next().await {
+    while let Some((map_id, map_key, result)) =
+        stream.by_ref().buffer_unordered(concurrency).next().await
+    {
         match result {
-            Ok(()) => report.num_maps += 1,
+            Ok((fetched, planned)) => {
+                report.num_maps += 1;
+                report.fetched_bytes = report.fetched_bytes.saturating_add(fetched);
+                report.skipped_cached_bytes = report
+                    .skipped_cached_bytes
+                    .saturating_add(planned.saturating_sub(fetched));
+                if fetched == 0 && planned > 0 {
+                    report.fully_resident.push(map_id);
+                }
+            }
             Err(err) => {
                 debug!(?map_key, %err, "prefetch failed");
                 report.failures.push(map_key);
@@ -639,6 +643,33 @@ where
 
     report.total_bytes = plan.total_bytes;
     report
+}
+
+/// 計画の各エントリを (key, path, offset, length) に展開する。
+#[allow(clippy::type_complexity)]
+fn plan_tasks(
+    plan: &PrefetchPlan,
+    stores: &Stores,
+) -> Vec<(
+    crate::domain::MapId,
+    crate::domain::MapKey,
+    std::sync::Arc<std::path::Path>,
+    i64,
+    i64,
+)> {
+    plan.maps
+        .iter()
+        .filter_map(|map_id| {
+            let map = stores.maps.get(*map_id)?;
+            Some((
+                *map_id,
+                map.key(),
+                map.path.clone(),
+                map.offset as i64,
+                map.length as i64,
+            ))
+        })
+        .collect()
 }
 
 async fn execute_concurrent<F>(
@@ -652,54 +683,47 @@ where
 {
     let mut report = PrefetchReport::default();
     let concurrency = concurrency.max(1);
+    let tasks = plan_tasks(plan, stores);
 
-    let tasks: Vec<(
-        crate::domain::MapKey,
-        std::sync::Arc<std::path::Path>,
-        i64,
-        i64,
-    )> = plan
-        .maps
-        .iter()
-        .filter_map(|map_id| {
-            let map = stores.maps.get(*map_id)?;
-            Some((
-                map.key(),
-                map.path.clone(),
-                map.offset as i64,
-                map.length as i64,
-            ))
-        })
-        .collect();
-
-    let mut stream = stream::iter(tasks).map(move |(map_key, path, offset, length)| {
+    let mut stream = stream::iter(tasks).map(move |(map_id, map_key, path, offset, length)| {
         let f = readahead_fn.clone();
         async move {
             let join = tokio::task::spawn_blocking(move || {
                 // Use mincore to skip already-cached pages.
                 let ranges = uncached_ranges(&path, offset, length);
-                if ranges.is_empty() {
-                    return Ok(()); // fully cached
-                }
+                let fetched: u64 = ranges.iter().map(|(_, len)| *len as u64).sum();
                 for (range_offset, range_length) in ranges {
                     f(&path, range_offset, range_length)?;
                 }
-                Ok(())
+                Ok((fetched, length as u64))
             })
             .await;
             match join {
-                Ok(result) => (map_key, result),
+                Ok(result) => (map_id, map_key, result),
                 Err(err) => {
                     let err = std::io::Error::other(err);
-                    (map_key, Err(err))
+                    (map_id, map_key, Err(err))
                 }
             }
         }
     });
 
-    while let Some((map_key, result)) = stream.by_ref().buffer_unordered(concurrency).next().await {
+    while let Some((map_id, map_key, result)) =
+        stream.by_ref().buffer_unordered(concurrency).next().await
+    {
         match result {
-            Ok(()) => report.num_maps += 1,
+            Ok((fetched, planned)) => {
+                report.num_maps += 1;
+                report.fetched_bytes = report.fetched_bytes.saturating_add(fetched);
+                report.skipped_cached_bytes = report
+                    .skipped_cached_bytes
+                    .saturating_add(planned.saturating_sub(fetched));
+                // 1 バイトも取りに行かなかった = 全ページ常駐。次の tick では
+                // 調べ直さない。
+                if fetched == 0 && planned > 0 {
+                    report.fully_resident.push(map_id);
+                }
+            }
             Err(err) => {
                 debug!(?map_key, %err, "prefetch failed");
                 report.failures.push(map_key);

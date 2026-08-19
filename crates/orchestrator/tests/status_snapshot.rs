@@ -53,7 +53,10 @@ impl Prefetcher for CountingPrefetcher {
     ) -> PrefetchReport {
         PrefetchReport {
             num_maps: plan.maps.len(),
+            fully_resident: Vec::new(),
             total_bytes: plan.total_bytes,
+            fetched_bytes: plan.total_bytes,
+            skipped_cached_bytes: 0,
             failures: Vec::new(),
         }
     }

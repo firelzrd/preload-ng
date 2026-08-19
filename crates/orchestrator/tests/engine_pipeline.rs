@@ -78,7 +78,10 @@ impl Prefetcher for SpyPrefetcher {
         self.plans.lock().unwrap().push(plan.clone());
         PrefetchReport {
             num_maps: plan.maps.len(),
+            fully_resident: Vec::new(),
             total_bytes: plan.total_bytes,
+            fetched_bytes: plan.total_bytes,
+            skipped_cached_bytes: 0,
             failures: Vec::new(),
         }
     }

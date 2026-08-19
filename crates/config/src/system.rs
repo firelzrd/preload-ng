@@ -53,6 +53,19 @@ pub struct System {
     /// Prefetch backend selection.
     pub prefetch_backend: PrefetchBackend,
 
+    /// How many cycles to trust a "this map is already cached" observation.
+    ///
+    /// Confirming residency costs an mmap/mincore/munmap round trip per map
+    /// (~14us). On a machine with spare memory the page cache already holds
+    /// what is needed, so nearly every planned map is resident and re-checking
+    /// them dominates the cycle. Remembering the answer for a few cycles
+    /// removes that cost.
+    ///
+    /// The memory of it is dropped early whenever available memory falls
+    /// noticeably, since that is when eviction actually happens. Set to 0 to
+    /// re-check every cycle.
+    pub residency_ttl_cycles: u64,
+
     /// Expose runtime status on a Unix socket for `preload-ng top`.
     ///
     /// The socket carries the paths of running executables, so it is created
@@ -82,6 +95,7 @@ impl Default for System {
             policy_cache_capacity: 1024,
             fanotify: true,
             prefetch_backend: PrefetchBackend::Auto,
+            residency_ttl_cycles: 5,
             status_socket: true,
         }
     }

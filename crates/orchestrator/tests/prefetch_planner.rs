@@ -6,6 +6,7 @@ use orchestrator::domain::{MapSegment, MemStat};
 use orchestrator::prediction::Prediction;
 use orchestrator::prefetch::GreedyPrefetchPlanner;
 use orchestrator::prefetch::PrefetchPlanner;
+use orchestrator::prefetch::ResidencyCache;
 use orchestrator::stores::Stores;
 use std::os::linux::fs::MetadataExt;
 use tempfile::tempdir;
@@ -53,7 +54,7 @@ fn planner_selects_maps_within_budget() {
         pageout: 0,
     };
 
-    let plan = planner.plan(&prediction, &stores, &mem);
+    let plan = planner.plan(&prediction, &stores, &mem, &ResidencyCache::new(0), 0);
 
     assert_eq!(plan.maps.len(), 2);
     assert!(plan.maps.contains(&map_a));
@@ -101,7 +102,7 @@ fn planner_sorts_by_block_with_score_tiebreak() {
         pageout: 0,
     };
 
-    let plan = planner.plan(&prediction, &stores, &mem);
+    let plan = planner.plan(&prediction, &stores, &mem, &ResidencyCache::new(0), 0);
 
     assert_eq!(plan.maps, vec![map_b, map_c, map_a]);
 }
@@ -147,7 +148,7 @@ fn planner_sorts_by_inode_with_score_tiebreak() {
         pageout: 0,
     };
 
-    let plan = planner.plan(&prediction, &stores, &mem);
+    let plan = planner.plan(&prediction, &stores, &mem, &ResidencyCache::new(0), 0);
 
     let expected = if inode_a <= inode_b {
         vec![map_a, map_b]

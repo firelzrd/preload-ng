@@ -60,6 +60,12 @@ pub struct Counts {
     pub maps: usize,
     pub markov_edges: usize,
     pub active_exes: usize,
+    /// 正のスコアが付いた map の数 = prefetch の候補数。
+    ///
+    /// `maps` との差は予測器が拾えていない分、[`PrefetchView::planned_maps`] との
+    /// 差は予算で削られた分。どちらが効いているかを見分けるために両方を出す。
+    /// 候補が少ないのに予算が余っているなら、直すべきは予算配分ではなく予測器。
+    pub scored_maps: usize,
     /// 直近の tick で新しく観測された exe / map の数。
     pub new_exes: usize,
     pub new_maps: usize,
@@ -102,7 +108,16 @@ pub struct PrefetchView {
     pub planned_maps: usize,
     /// 実際に処理できたマップ数。
     pub issued_maps: usize,
+    /// 計画に入ったバイト数。
     pub total_bytes: u64,
+    /// ページキャッシュに無くて実際に取りに行ったバイト数。
+    pub fetched_bytes: u64,
+    /// 既に常駐していたため省略したバイト数。
+    ///
+    /// これが `total_bytes` の大半を占めるなら、プランナは予算のほとんどを
+    /// 「既に載っているもの」に割り当てている。予算は有限なので、その分だけ
+    /// まだ冷たい有用なマップが計画から漏れていることになる。
+    pub skipped_cached_bytes: u64,
     pub failures: usize,
 }
 
@@ -163,6 +178,11 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
         maps: stores.maps.iter().count(),
         markov_edges: stores.markov.iter().count(),
         active_exes: stores.active.exes().len(),
+        scored_maps: prediction
+            .map_scores
+            .values()
+            .filter(|score| **score > f16::ZERO)
+            .count(),
         new_exes,
         new_maps,
     };
@@ -192,6 +212,8 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
             planned_maps: plan.maps.len(),
             issued_maps: report.num_maps,
             total_bytes: report.total_bytes,
+            fetched_bytes: report.fetched_bytes,
+            skipped_cached_bytes: report.skipped_cached_bytes,
             failures: report.failures.len(),
         },
         accuracy,
