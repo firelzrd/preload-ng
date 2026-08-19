@@ -14,8 +14,10 @@ config = { path = "../config" }
 orchestrator = { path = "../orchestrator" }
 anyhow = "1.0.100"
 libc.workspace = true
+nix.workspace = true
+serde_json.workspace = true
+tui = { path = "../tui" }
 
 [dev-dependencies]
 proptest.workspace = true
-nix.workspace = true
 tempfile.workspace = true

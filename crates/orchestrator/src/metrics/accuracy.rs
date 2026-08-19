@@ -71,11 +71,24 @@ pub struct AccuracyView {
     pub prefetched: u64,
     pub covered_opens: u64,
     pub eligible_opens: u64,
+    /// prefetch が実際に I/O を行っているか。
+    ///
+    /// `--no-prefetch` や `prefetch_concurrency = 0` では [`NoopPrefetcher`] が
+    /// 選ばれ、計画は立つが 1 バイトも読まない。このとき precision / recall は
+    /// 「もし prefetch していたら当たっていたか」という有用な仮定の値だが、
+    /// [`wasted_bytes`] は違う。読んでいないものを「無駄に読んだ」と報告するのは
+    /// 端的に誤りなので、この旗が false のとき `wasted_bytes` は 0 に保たれる。
+    ///
+    /// [`NoopPrefetcher`]: crate::prefetch::NoopPrefetcher
+    /// [`wasted_bytes`]: Self::wasted_bytes
+    pub io_performed: bool,
     /// 実際にディスクから引いたのに使われなかったバイト数の推定。
     ///
     /// 直前の tick でも計画に入っていたパスは、`mincore` により再読み込みが
     /// 起きないので加算しない。同じファイルを毎 tick 計画に入れ続けても
     /// I/O コストは 1 回分でしかないため。
+    ///
+    /// [`io_performed`](Self::io_performed) が false の間は常に 0。
     pub wasted_bytes: u64,
     /// tick ごとの precision。TUI のスパークライン用に古い順で並ぶ。
     pub precision_history: Vec<f32>,
@@ -91,6 +104,7 @@ impl Default for AccuracyView {
             prefetched: 0,
             covered_opens: 0,
             eligible_opens: 0,
+            io_performed: false,
             wasted_bytes: 0,
             precision_history: Vec::new(),
         }
@@ -102,6 +116,8 @@ struct Entry {
     bytes: u64,
     /// このバッチで初めて計画に入ったか。実 I/O が発生したのはこれだけ。
     fresh: bool,
+    /// 無駄バイトの計上対象か。prefetch が no-op のときは false。
+    counts_io: bool,
     hit: bool,
 }
 
@@ -129,6 +145,8 @@ pub struct AccuracyTracker {
     /// 直前のバッチに含まれていたパス。`fresh` 判定に使う。
     previous_paths: FxHashSet<Arc<Path>>,
     available: bool,
+    /// 一度でも実 I/O を行う prefetcher で記録したか。
+    io_performed: bool,
 }
 
 impl AccuracyTracker {
@@ -140,6 +158,7 @@ impl AccuracyTracker {
             coverage: VecDeque::new(),
             previous_paths: FxHashSet::default(),
             available: false,
+            io_performed: false,
         }
     }
 
@@ -151,17 +170,35 @@ impl AccuracyTracker {
         self.available = available;
     }
 
-    /// tick で計画した prefetch を記録する。
+    /// tick で温めたものを記録する。
     ///
     /// 呼び出しは tick ごとに 1 回。`scan_id` は単調増加でなければならない。
-    pub fn record_prefetch<I>(&mut self, scan_id: u64, planned: I)
-    where
+    ///
+    /// `failed` には prefetch が失敗したパスを渡す。失敗したファイルは温まって
+    /// いないので、当たっても外れても判断材料にならない。分母に残すと、権限が
+    /// ないファイルが計画に居座るだけで precision が下がり続ける。
+    ///
+    /// `io_performed` は prefetcher が実際にディスクを読むかどうか
+    /// （[`Prefetcher::performs_io`](crate::prefetch::Prefetcher::performs_io)）。
+    /// false の場合も予測の当否は記録するが、無駄バイトは計上しない。
+    pub fn record_prefetch<I>(
+        &mut self,
+        scan_id: u64,
+        planned: I,
+        failed: &FxHashSet<Arc<Path>>,
+        io_performed: bool,
+    ) where
         I: IntoIterator<Item = (Arc<Path>, u64)>,
     {
+        self.io_performed |= io_performed;
+
         let mut entries: FxHashMap<Arc<Path>, Entry> = FxHashMap::default();
         let mut paths: FxHashSet<Arc<Path>> = FxHashSet::default();
 
         for (path, bytes) in planned {
+            if failed.contains(&path) {
+                continue;
+            }
             let fresh = !self.previous_paths.contains(&path);
             paths.insert(Arc::clone(&path));
             // 同じファイルの別セグメントが複数入ることがある。バイト数は合算し、
@@ -172,6 +209,8 @@ impl AccuracyTracker {
                 .or_insert(Entry {
                     bytes,
                     fresh,
+                    // I/O をしていないなら「引いたのに使わなかった」は成立しない。
+                    counts_io: io_performed,
                     hit: false,
                 });
         }
@@ -229,7 +268,7 @@ impl AccuracyTracker {
                 outcome.prefetched += 1;
                 if entry.hit {
                     outcome.hits += 1;
-                } else if entry.fresh {
+                } else if entry.fresh && entry.counts_io {
                     outcome.wasted_bytes = outcome.wasted_bytes.saturating_add(entry.bytes);
                 }
             }
@@ -260,6 +299,7 @@ impl AccuracyTracker {
 
         AccuracyView {
             available: self.available,
+            io_performed: self.io_performed,
             precision: ratio(hits, prefetched),
             recall: ratio(covered_opens, eligible_opens),
             hits,
@@ -296,6 +336,15 @@ mod tests {
         t
     }
 
+    /// 失敗なし・実 I/O ありの通常経路。
+    fn record<const N: usize>(
+        t: &mut AccuracyTracker,
+        scan_id: u64,
+        planned: [(Arc<Path>, u64); N],
+    ) {
+        t.record_prefetch(scan_id, planned, &FxHashSet::default(), true);
+    }
+
     #[test]
     fn view_is_unavailable_until_marked() {
         let t = AccuracyTracker::new(Config::default());
@@ -305,12 +354,12 @@ mod tests {
     #[test]
     fn hit_within_horizon_counts() {
         let mut t = tracker(2, 100);
-        t.record_prefetch(1, [(p("/lib/a.so"), 100)]);
+        record(&mut t, 1, [(p("/lib/a.so"), 100)]);
         t.record_opens([(p("/lib/a.so"), true)]);
 
         // 窓を抜けさせる: scan_id 1 は now=4 で now-1=3 > horizon=2 となり expire。
         for scan in 2..=4 {
-            t.record_prefetch(scan, []);
+            record(&mut t, scan, []);
         }
 
         let v = t.view();
@@ -323,9 +372,9 @@ mod tests {
     #[test]
     fn open_after_horizon_does_not_count() {
         let mut t = tracker(2, 100);
-        t.record_prefetch(1, [(p("/lib/a.so"), 100)]);
+        record(&mut t, 1, [(p("/lib/a.so"), 100)]);
         for scan in 2..=4 {
-            t.record_prefetch(scan, []);
+            record(&mut t, scan, []);
         }
         // バッチ 1 は既に窓を抜けている。今さら開かれても的中にはならない。
         t.record_opens([(p("/lib/a.so"), true)]);
@@ -341,11 +390,11 @@ mod tests {
     fn repeated_plan_entries_count_bytes_once() {
         let mut t = tracker(1, 100);
         // 同じファイルを 3 tick 連続で計画に入れる。mincore により実 I/O は初回だけ。
-        t.record_prefetch(1, [(p("/lib/a.so"), 100)]);
-        t.record_prefetch(2, [(p("/lib/a.so"), 100)]);
-        t.record_prefetch(3, [(p("/lib/a.so"), 100)]);
+        record(&mut t, 1, [(p("/lib/a.so"), 100)]);
+        record(&mut t, 2, [(p("/lib/a.so"), 100)]);
+        record(&mut t, 3, [(p("/lib/a.so"), 100)]);
         for scan in 4..=6 {
-            t.record_prefetch(scan, []);
+            record(&mut t, scan, []);
         }
 
         let v = t.view();
@@ -360,9 +409,9 @@ mod tests {
     fn multiple_segments_of_same_file_merge() {
         let mut t = tracker(1, 100);
         // 同一ファイルの別セグメント。open はセグメントを区別しないので 1 件に畳む。
-        t.record_prefetch(1, [(p("/lib/a.so"), 100), (p("/lib/a.so"), 200)]);
+        record(&mut t, 1, [(p("/lib/a.so"), 100), (p("/lib/a.so"), 200)]);
         for scan in 2..=3 {
-            t.record_prefetch(scan, []);
+            record(&mut t, scan, []);
         }
 
         let v = t.view();
@@ -373,7 +422,7 @@ mod tests {
     #[test]
     fn recall_only_counts_eligible_opens() {
         let mut t = tracker(3, 100);
-        t.record_prefetch(1, [(p("/lib/a.so"), 100)]);
+        record(&mut t, 1, [(p("/lib/a.so"), 100)]);
         t.record_opens([
             (p("/lib/a.so"), true),      // 適格・温まっていた
             (p("/lib/b.so"), true),      // 適格・温まっていない
@@ -391,7 +440,7 @@ mod tests {
     fn history_bounds_both_windows() {
         let mut t = tracker(0, 3);
         for scan in 1..=20 {
-            t.record_prefetch(scan, [(p("/lib/a.so"), 10)]);
+            record(&mut t, scan, [(p("/lib/a.so"), 10)]);
             t.record_opens([(p("/lib/a.so"), true)]);
         }
 
@@ -411,10 +460,10 @@ mod tests {
     #[test]
     fn horizon_zero_expires_immediately_on_next_tick() {
         let mut t = tracker(0, 100);
-        t.record_prefetch(1, [(p("/lib/a.so"), 100)]);
+        record(&mut t, 1, [(p("/lib/a.so"), 100)]);
         // 同じ tick 内の open は的中。
         t.record_opens([(p("/lib/a.so"), true)]);
-        t.record_prefetch(2, []);
+        record(&mut t, 2, []);
 
         let v = t.view();
         assert_eq!(v.hits, 1);
@@ -425,7 +474,7 @@ mod tests {
     fn empty_plan_produces_zero_denominator_not_nan() {
         let mut t = tracker(1, 100);
         for scan in 1..=5 {
-            t.record_prefetch(scan, []);
+            record(&mut t, scan, []);
         }
         let v = t.view();
         assert!(v.precision.is_finite());
@@ -434,12 +483,67 @@ mod tests {
     }
 
     #[test]
+    fn no_io_backend_reports_zero_wasted_bytes() {
+        // `--no-prefetch` / `prefetch_concurrency = 0` では NoopPrefetcher が選ばれ、
+        // 計画は立つが 1 バイトも読まない。読んでいないものを「無駄に読んだ」と
+        // 報告するのは誤り。予測の当否は依然として有用なので記録は続ける。
+        let mut t = tracker(0, 100);
+        t.record_prefetch(1, [(p("/lib/a.so"), 4096)], &FxHashSet::default(), false);
+        t.record_prefetch(2, [], &FxHashSet::default(), false);
+
+        let v = t.view();
+        assert!(!v.io_performed, "I/O をしていないことが分かる");
+        assert_eq!(v.wasted_bytes, 0, "読んでいない分を無駄として数えない");
+        assert_eq!(v.prefetched, 1, "予測の当否は引き続き測る");
+    }
+
+    #[test]
+    fn io_flag_latches_once_a_real_backend_runs() {
+        let mut t = tracker(0, 100);
+        t.record_prefetch(1, [(p("/lib/a.so"), 100)], &FxHashSet::default(), false);
+        assert!(!t.view().io_performed);
+
+        // SIGHUP で prefetch を有効に切り替えた場合。
+        t.record_prefetch(2, [(p("/lib/b.so"), 200)], &FxHashSet::default(), true);
+        t.record_prefetch(3, [], &FxHashSet::default(), true);
+
+        let v = t.view();
+        assert!(v.io_performed);
+        assert_eq!(
+            v.wasted_bytes, 200,
+            "I/O があった分だけを計上する。noop 期間の 100 は含めない"
+        );
+    }
+
+    #[test]
+    fn failed_paths_are_excluded_from_the_denominator() {
+        // 温められなかったファイルを分母に残すと、権限のないファイルが計画に
+        // 居座るだけで precision が下がり続け、予測の質と読み取りの失敗が混ざる。
+        let mut t = tracker(0, 100);
+        let failed: FxHashSet<Arc<Path>> = [p("/lib/denied.so")].into_iter().collect();
+        t.record_prefetch(
+            1,
+            [(p("/lib/ok.so"), 100), (p("/lib/denied.so"), 999)],
+            &failed,
+            true,
+        );
+        t.record_opens([(p("/lib/ok.so"), true)]);
+        t.record_prefetch(2, [], &FxHashSet::default(), true);
+
+        let v = t.view();
+        assert_eq!(v.prefetched, 1, "失敗したファイルは判断材料にしない");
+        assert_eq!(v.hits, 1);
+        assert_eq!(v.precision, 1.0);
+        assert_eq!(v.wasted_bytes, 0, "失敗した 999 バイトは無駄にも数えない");
+    }
+
+    #[test]
     fn fresh_flag_resets_when_path_leaves_the_plan() {
         let mut t = tracker(0, 100);
-        t.record_prefetch(1, [(p("/lib/a.so"), 100)]);
-        t.record_prefetch(2, []); // 計画から外れる
-        t.record_prefetch(3, [(p("/lib/a.so"), 100)]); // 再び入る = 再度ディスクから引く
-        t.record_prefetch(4, []);
+        record(&mut t, 1, [(p("/lib/a.so"), 100)]);
+        record(&mut t, 2, []); // 計画から外れる
+        record(&mut t, 3, [(p("/lib/a.so"), 100)]); // 再び入る = 再度ディスクから引く
+        record(&mut t, 4, []);
 
         let v = t.view();
         assert_eq!(

@@ -22,6 +22,15 @@ pub trait Prefetcher: Send + Sync {
     /// configured value does not tell an operator what is actually running.
     /// Reporting it from the implementation keeps the two from drifting apart.
     fn name(&self) -> &'static str;
+
+    /// Whether this backend actually reads from disk.
+    ///
+    /// `NoopPrefetcher` plans but never reads, so reporting bytes it "wasted"
+    /// would be false. Accuracy metrics use this to keep prediction quality
+    /// (still meaningful without I/O) separate from I/O cost (not).
+    fn performs_io(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +44,10 @@ impl Prefetcher for NoopPrefetcher {
 
     fn name(&self) -> &'static str {
         "noop"
+    }
+
+    fn performs_io(&self) -> bool {
+        false
     }
 }
 

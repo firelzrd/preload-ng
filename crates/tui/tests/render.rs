@@ -1,0 +1,327 @@
+//! 描画のスナップショット検証。
+//!
+//! `TestBackend` に描いてバッファを文字列化し、画面に出るべき情報が実際に
+//! 出ているかを確かめる。端末は起動しない。
+//!
+//! ここで押さえたいのは見た目の細部ではなく「読み手が誤解しないか」で、
+//! 特に次の 2 点は数値そのものより重要:
+//!   - 測定不能（fanotify なし）が 0% に見えないこと
+//!   - キュー溢れが埋もれないこと
+
+use orchestrator::observation::FanotifyStats;
+use orchestrator::{
+    AccuracyView, Counts, MemoryView, PrefetchView, STATUS_SCHEMA_VERSION, ScoredExe,
+    StatusSnapshot, TickTimings,
+};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use std::time::Duration;
+use tui::{App, LogBuffer};
+
+const WIDTH: u16 = 100;
+const HEIGHT: u16 = 34;
+
+/// バッファを行ごとの文字列にする。
+fn draw(app: &App) -> String {
+    let backend = TestBackend::new(WIDTH, HEIGHT);
+    let mut terminal = Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|frame| tui::ui::render(frame, app))
+        .expect("draw");
+
+    let buffer = terminal.backend().buffer();
+    (0..HEIGHT)
+        .map(|y| {
+            (0..WIDTH)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn populated_snapshot() -> StatusSnapshot {
+    StatusSnapshot {
+        schema_version: STATUS_SCHEMA_VERSION,
+        app_version: "0.3.4".into(),
+        scan_id: 137,
+        model_time: 2740,
+        uptime: Duration::from_secs(8047),
+        cycle: Duration::from_secs(20),
+        backend: "readahead".into(),
+        counts: Counts {
+            exes: 412,
+            maps: 8331,
+            markov_edges: 24102,
+            active_exes: 37,
+            new_exes: 2,
+            new_maps: 19,
+        },
+        memory: Some(MemoryView {
+            total_bytes: 32 * 1024 * 1024 * 1024,
+            available_bytes: 17 * 1024 * 1024 * 1024,
+            free_bytes: 15 * 1024 * 1024 * 1024,
+            cached_bytes: 3 * 1024 * 1024 * 1024,
+            budget_bytes: 16 * 1024 * 1024 * 1024,
+            planned_bytes: 4 * 1024 * 1024 * 1024,
+        }),
+        timings: TickTimings {
+            scan: Duration::from_micros(12_400),
+            update: Duration::from_micros(3_100),
+            predict: Duration::from_micros(7_800),
+            plan: Duration::from_micros(1_200),
+            prefetch: Duration::from_micros(21_000),
+            total: Duration::from_micros(45_500),
+        },
+        prefetch: PrefetchView {
+            planned_maps: 214,
+            issued_maps: 214,
+            total_bytes: 4 * 1024 * 1024 * 1024,
+            failures: 0,
+        },
+        accuracy: AccuracyView {
+            available: true,
+            io_performed: true,
+            precision: 0.782,
+            recall: 0.614,
+            hits: 3201,
+            prefetched: 4094,
+            covered_opens: 880,
+            eligible_opens: 1433,
+            wasted_bytes: 412 * 1024 * 1024,
+            precision_history: vec![0.4, 0.5, 0.62, 0.7, 0.75, 0.78],
+        },
+        top_exes: vec![
+            ScoredExe {
+                path: "/usr/bin/firefox".into(),
+                score: 0.94,
+                maps: 184,
+                bytes: 412 * 1024 * 1024,
+            },
+            ScoredExe {
+                path: "/home/user/.local/share/Steam/steamapps/common/A Very Long Game Name/game/bin/linux64/libengine.so".into(),
+                score: 0.31,
+                maps: 12,
+                bytes: 198 * 1024 * 1024,
+            },
+        ],
+        admission: None,
+        fanotify: Some(FanotifyStats {
+            marked_mounts: 10,
+            queue_overflows: 0,
+            events_seen: 91_204,
+            events_dropped: 12,
+            buffered_exes: 3,
+            buffered_maps: 41,
+        }),
+    }
+}
+
+fn app_with(snapshot: StatusSnapshot) -> App {
+    let mut app = App::new(LogBuffer::new(), None, "socket".into());
+    app.apply(snapshot);
+    app
+}
+
+#[test]
+fn renders_headline_state() {
+    let screen = draw(&app_with(populated_snapshot()));
+
+    assert!(screen.contains("preload-ng"), "{screen}");
+    assert!(screen.contains("v0.3.4"), "{screen}");
+    assert!(
+        screen.contains("02:14:07"),
+        "uptime が HH:MM:SS で出る\n{screen}"
+    );
+    assert!(screen.contains("cycle 20s"), "{screen}");
+    assert!(
+        screen.contains("backend readahead"),
+        "実際に動いているバックエンドが出る\n{screen}"
+    );
+    assert!(screen.contains("tick #137"), "{screen}");
+}
+
+#[test]
+fn renders_memory_and_budget() {
+    let screen = draw(&app_with(populated_snapshot()));
+
+    assert!(screen.contains("32.0 GiB"), "総メモリ\n{screen}");
+    assert!(screen.contains("17.0 GiB"), "利用可能\n{screen}");
+    assert!(screen.contains("budget 16.0 GiB"), "{screen}");
+    assert!(screen.contains("plan 4.0 GiB"), "{screen}");
+}
+
+#[test]
+fn renders_counters_and_mounts() {
+    let screen = draw(&app_with(populated_snapshot()));
+
+    assert!(screen.contains("412"), "exe 数\n{screen}");
+    assert!(screen.contains("8331"), "map 数\n{screen}");
+    assert!(screen.contains("24102"), "エッジ数\n{screen}");
+    assert!(
+        screen.contains("mounts 10"),
+        "マーク済みマウント数\n{screen}"
+    );
+}
+
+#[test]
+fn renders_stage_timings_separately() {
+    let screen = draw(&app_with(populated_snapshot()));
+
+    // 段ごとに分かれていないと、どこが遅いのか分からない。
+    for stage in ["scan", "update", "predict", "plan", "prefetch", "total"] {
+        assert!(screen.contains(stage), "段 {stage} が出ていない\n{screen}");
+    }
+    assert!(screen.contains("12.4 ms"), "scan の実測値\n{screen}");
+    assert!(screen.contains("21.0 ms"), "prefetch の実測値\n{screen}");
+    assert!(screen.contains("45.5 ms"), "合計\n{screen}");
+}
+
+#[test]
+fn renders_accuracy_when_measurable() {
+    let screen = draw(&app_with(populated_snapshot()));
+
+    assert!(screen.contains("78.2%"), "precision\n{screen}");
+    assert!(screen.contains("61.4%"), "recall\n{screen}");
+    assert!(screen.contains("412.0 MiB"), "無駄バイト\n{screen}");
+    assert!(screen.contains("3201/4094"), "的中/温めた\n{screen}");
+}
+
+#[test]
+fn unavailable_accuracy_is_not_shown_as_zero_percent() {
+    // これを 0% と表示すると、fanotify が動いていないことに気づけない。
+    let mut snapshot = populated_snapshot();
+    snapshot.accuracy = AccuracyView::default();
+    let screen = draw(&app_with(snapshot));
+
+    assert!(screen.contains("unavailable"), "{screen}");
+    assert!(
+        screen.contains("CAP_SYS_ADMIN"),
+        "測れない理由と対処が出ること\n{screen}"
+    );
+    assert!(
+        !screen.contains("precision"),
+        "測れないときに精度の数字を出さないこと\n{screen}"
+    );
+}
+
+#[test]
+fn queue_overflow_is_visible() {
+    // 溢れは観測の穴。精度が低い理由を取り違えさせないため、埋もれてはいけない。
+    let mut snapshot = populated_snapshot();
+    if let Some(f) = snapshot.fanotify.as_mut() {
+        f.queue_overflows = 57;
+    }
+    let screen = draw(&app_with(snapshot));
+
+    assert!(screen.contains("overflow 57"), "{screen}");
+}
+
+#[test]
+fn long_paths_are_truncated_not_wrapped() {
+    // 幅 100 の画面では、パス列に使えるのは 72 文字。上のフィクスチャの Steam の
+    // パスは 110 文字あるので必ず切り詰めが起きる。
+    let screen = draw(&app_with(populated_snapshot()));
+
+    assert!(
+        screen.contains("/usr/bin/firefox"),
+        "短いパスはそのまま\n{screen}"
+    );
+    // 長いパスは先頭を削って末尾を残す。識別に効くのはファイル名のほう。
+    assert!(screen.contains("libengine.so"), "末尾が残る\n{screen}");
+    assert!(screen.contains('…'), "切り詰めの印が出る\n{screen}");
+    assert!(
+        !screen.contains("/home/user/.local/share/Steam"),
+        "先頭側が削られている\n{screen}"
+    );
+
+    for line in screen.lines() {
+        assert!(
+            line.chars().count() <= WIDTH as usize,
+            "行が折り返さず幅に収まる: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn empty_snapshot_does_not_panic_and_says_so() {
+    // 起動直後、まだ tick していない状態。ゼロ除算やゼロ幅で落ちないこと。
+    let app = App::new(LogBuffer::new(), None, "embedded".into());
+    let screen = draw(&app);
+
+    assert!(screen.contains("preload-ng"), "{screen}");
+    // 未受信と「観測したが空」は別の状態。ここで CAP_SYS_ADMIN を案内すると、
+    // root で動かしていても権限の問題だと誤診させる。
+    assert!(
+        screen.contains("waiting for the first snapshot"),
+        "まだ何も届いていないことが分かる\n{screen}"
+    );
+    assert!(
+        !screen.contains("CAP_SYS_ADMIN"),
+        "原因が確定する前に権限のせいにしない\n{screen}"
+    );
+}
+
+#[test]
+fn readonly_source_hides_save_and_reload_hints() {
+    // 効かないキーを案内すると、押しても何も起きない理由が分からない。
+    let screen = draw(&app_with(populated_snapshot()));
+    assert!(screen.contains("q quit"), "{screen}");
+    assert!(screen.contains("p pause"), "{screen}");
+    assert!(
+        screen.contains("read-only"),
+        "読み取り専用であることを明示する\n{screen}"
+    );
+    assert!(!screen.contains("s save"), "{screen}");
+}
+
+#[test]
+fn schema_mismatch_is_flagged() {
+    // 古い `preload-ng top` が新しいデーモンに繋いだ場合。フィールドが欠けたまま
+    // それらしい数字が並ぶより、不一致を先に見せる。
+    let mut snapshot = populated_snapshot();
+    snapshot.schema_version = STATUS_SCHEMA_VERSION + 1;
+    let screen = draw(&app_with(snapshot));
+
+    assert!(screen.contains("SCHEMA"), "{screen}");
+}
+
+#[test]
+fn renders_at_a_small_terminal_without_panicking() {
+    // 小さい端末でレイアウトが破綻して落ちないこと。ratatui は領域が負に
+    // なるとパニックしうる。
+    let app = app_with(populated_snapshot());
+    for (w, h) in [(20u16, 10u16), (40, 15), (80, 24), (200, 60)] {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| tui::ui::render(frame, &app))
+            .unwrap_or_else(|e| panic!("{w}x{h} で描画に失敗: {e}"));
+    }
+}
+
+#[test]
+fn hypothetical_accuracy_is_marked_when_nothing_is_read() {
+    // `--no-prefetch` では計画は立つが 1 バイトも読まない。このとき
+    // 「wasted 0 B」とだけ書くと無駄がないのだと読めてしまうし、precision を
+    // 実測と同じ見た目で出すと取り違える。
+    let mut snapshot = populated_snapshot();
+    snapshot.accuracy.io_performed = false;
+    snapshot.accuracy.wasted_bytes = 0;
+    let screen = draw(&app_with(snapshot));
+
+    assert!(
+        screen.contains("wasted n/a (prefetch disabled)"),
+        "読んでいないことを明示する\n{screen}"
+    );
+    assert!(
+        screen.contains("precision*"),
+        "仮定の値だと分かる印\n{screen}"
+    );
+    assert!(
+        screen.contains("hypothetical"),
+        "印の意味が画面内で説明される\n{screen}"
+    );
+}

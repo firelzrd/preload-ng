@@ -3,9 +3,10 @@
 mod cli;
 mod priority;
 mod signals;
+mod status_server;
 
 use clap::Parser;
-use cli::Cli;
+use cli::{Cli, Command};
 use config::Config;
 use orchestrator::{
     ControlEvent, PreloadEngine, ReloadBundle, Services,
@@ -22,11 +23,24 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
+use tui::{ControlHandle, EmbeddedSource, LogBuffer, SocketSource, TuiCommand};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    init_tracing(cli.verbose);
+
+    // `top` はデーモンを起動しない。優先度も下げないし設定も読まない。
+    if let Some(Command::Top { socket }) = &cli.command {
+        init_tracing(cli.verbose, None);
+        return run_top(socket.clone()).await;
+    }
+
+    // TUI モードでは ratatui が端末を占有するので、stdout へ書くレイヤは挿さない。
+    // 代わりにリングバッファへ溜め、ログ pane に出す。
+    let logs = cli.tui.then(LogBuffer::new);
+    init_tracing(cli.verbose, logs.clone());
+
     priority::lower_process_priority();
     let config = load_config_from_cli(&cli)?;
 
@@ -59,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
         clock: Box::new(SystemClock),
     };
 
-    let mut engine = PreloadEngine::load(config, services).await?;
+    let mut engine = PreloadEngine::load(config.clone(), services).await?;
 
     if cli.once {
         let report = engine.tick().await?;
@@ -68,16 +82,134 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let cancel = CancellationToken::new();
-    signals::install_ctrl_c(cancel.clone());
+    let status_rx = engine.status_rx();
+
+    // status ソケットは失敗しても致命的ではない。状態が見えないだけで prefetch
+    // は動くので、起動そのものは止めない。
+    let status_task = if config.system.status_socket {
+        match status_server::default_socket_path() {
+            Some(path) => status_server::spawn(path, status_rx.clone(), cancel.clone()).await,
+            None => {
+                warn!("no runtime directory available; status socket disabled");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let (control_tx, control_rx) = mpsc::unbounded_channel();
-    install_signal_handlers(cli.clone(), control_tx);
+    install_signal_handlers(cli.clone(), control_tx.clone());
 
-    engine.run_until(cancel, control_rx).await?;
+    let result = if cli.tui {
+        run_with_tui(
+            engine,
+            cli.clone(),
+            cancel.clone(),
+            control_rx,
+            control_tx,
+            status_rx,
+            logs,
+        )
+        .await
+    } else {
+        signals::install_ctrl_c(cancel.clone());
+        engine.run_until(cancel.clone(), control_rx).await?;
+        Ok(())
+    };
+
+    cancel.cancel();
+    if let Some(task) = status_task {
+        let _ = task.await;
+    }
+    result
+}
+
+/// エンジンを別タスクで回しつつ、前面で TUI を描く。
+///
+/// TUI が終了したらエンジンも畳む。逆にエンジンが落ちた場合は `watch` の Sender が
+/// 消えて `EmbeddedSource::next` が `None` を返すので、TUI 側も自然に抜ける。
+async fn run_with_tui(
+    mut engine: PreloadEngine,
+    cli: Cli,
+    cancel: CancellationToken,
+    control_rx: mpsc::UnboundedReceiver<ControlEvent>,
+    control_tx: mpsc::UnboundedSender<ControlEvent>,
+    status_rx: tokio::sync::watch::Receiver<orchestrator::StatusSnapshot>,
+    logs: Option<LogBuffer>,
+) -> anyhow::Result<()> {
+    let engine_cancel = cancel.clone();
+    let engine_task =
+        tokio::spawn(async move { engine.run_until(engine_cancel, control_rx).await });
+
+    // TUI の操作意図を ControlEvent へ翻訳する。Reload は設定の読み直しと
+    // サービス構築を伴い、それは CLI 側の責務なので TUI からは意図だけが届く。
+    let (tui_tx, mut tui_rx) = mpsc::unbounded_channel::<TuiCommand>();
+    let bridge_cli = cli.clone();
+    tokio::spawn(async move {
+        while let Some(command) = tui_rx.recv().await {
+            let event = match command {
+                TuiCommand::Save => ControlEvent::SaveNow,
+                TuiCommand::Reload => match load_config_from_cli(&bridge_cli) {
+                    Ok(config) => ControlEvent::Reload(Box::new(build_reload_bundle(
+                        config,
+                        bridge_cli.no_prefetch,
+                    ))),
+                    Err(err) => {
+                        warn!(?err, "failed to reload config");
+                        continue;
+                    }
+                },
+            };
+            if control_tx.send(event).is_err() {
+                break;
+            }
+        }
+    });
+
+    let source = EmbeddedSource::new(status_rx, Some(ControlHandle::new(tui_tx)));
+    let logs = logs.unwrap_or_default();
+
+    let ui_result = tui::run(source, logs).await;
+
+    // 利用者が抜けたらデーモンも畳む。`--tui` は「見ながら動かす」ためのモードで、
+    // 画面を閉じた後も裏で走り続けるのは意図に反する。
+    cancel.cancel();
+    match engine_task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err.into()),
+        Err(err) => return Err(anyhow::anyhow!("engine task panicked: {err}")),
+    }
+    ui_result.map_err(Into::into)
+}
+
+/// 稼働中デーモンの status ソケットに接続して TUI を出す。
+async fn run_top(socket: Option<std::path::PathBuf>) -> anyhow::Result<()> {
+    let path = match socket.or_else(status_server::default_socket_path) {
+        Some(path) => path,
+        None => anyhow::bail!(
+            "cannot determine the status socket path: XDG_RUNTIME_DIR is unset. \
+             Pass --socket PATH explicitly."
+        ),
+    };
+
+    let source = match SocketSource::connect(&path).await {
+        Ok(source) => source,
+        // 「繋がりません」だけでは、デーモンが動いていないのか権限が足りないのか
+        // 分からない。理由ごとに対処を出す。
+        Err(err) => anyhow::bail!("{}", SocketSource::explain_failure(&path, &err)),
+    };
+
+    tui::run(source, LogBuffer::new()).await?;
     Ok(())
 }
 
-fn init_tracing(verbosity: u8) {
+/// tracing を初期化する。
+///
+/// `logs` が `Some` のときは stdout へ書かず、リングバッファへ溜める。TUI モードで
+/// stdout に書くと ratatui の描画と混ざって画面が壊れるが、ログを捨てると
+/// 「なぜこの数字なのか」の手がかりが失われるため、行き先を替えるだけにする。
+fn init_tracing(verbosity: u8, logs: Option<LogBuffer>) {
     let default_level = match verbosity {
         0 => "info",
         1 => "debug",
@@ -87,7 +219,20 @@ fn init_tracing(verbosity: u8) {
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
 
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    match logs {
+        Some(buffer) => {
+            tracing_subscriber::registry()
+                .with(env_filter)
+                .with(buffer.layer())
+                .init();
+        }
+        None => {
+            tracing_subscriber::registry()
+                .with(env_filter)
+                .with(tracing_subscriber::fmt::layer())
+                .init();
+        }
+    }
 }
 
 /// Load configuration files and apply CLI overrides.

@@ -52,6 +52,13 @@ pub struct System {
 
     /// Prefetch backend selection.
     pub prefetch_backend: PrefetchBackend,
+
+    /// Expose runtime status on a Unix socket for `preload-ng top`.
+    ///
+    /// The socket carries the paths of running executables, so it is created
+    /// mode 0600 inside a 0700 directory. Disable it if even that is more
+    /// exposure than you want; the daemon works the same either way.
+    pub status_socket: bool,
 }
 
 impl Default for System {
@@ -75,6 +82,7 @@ impl Default for System {
             policy_cache_capacity: 1024,
             fanotify: true,
             prefetch_backend: PrefetchBackend::Auto,
+            status_socket: true,
         }
     }
 }

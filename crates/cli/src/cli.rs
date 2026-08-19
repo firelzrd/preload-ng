@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
 /// Command line interface for preload-ng.
@@ -32,6 +32,29 @@ pub struct Cli {
     /// Increase verbosity (-v, -vv, -vvv).
     #[arg(short, long, action = clap::ArgAction::Count)]
     pub verbose: u8,
+
+    /// Run the daemon with an attached terminal UI.
+    ///
+    /// Logs go to the UI's log pane instead of stdout, since ratatui owns the
+    /// terminal.
+    #[arg(long, conflicts_with = "once")]
+    pub tui: bool,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum Command {
+    /// Attach to a running daemon and show its status.
+    Top {
+        /// Path to the daemon's status socket.
+        ///
+        /// Defaults to /run/preload-ng/status.sock when root, otherwise
+        /// $XDG_RUNTIME_DIR/preload-ng/status.sock.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+    },
 }
 
 impl Cli {

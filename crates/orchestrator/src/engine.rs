@@ -187,15 +187,24 @@ impl PreloadEngine {
         };
         timings.plan = stage.elapsed();
 
-        // 計画は prefetch 実行前に記録する。実行後だと、失敗したマップが計画から
-        // 消えるわけではないのに記録漏れの余地が生まれる。「温めると決めた」判断
-        // そのものを評価したいので、記録するのは計画のほう。
-        self.accuracy
-            .record_prefetch(self.scan_id, planned_path_sizes(&plan, &self.stores));
-
         let stage = Instant::now();
         let prefetch = self.services.prefetcher.execute(&plan, &self.stores).await;
         timings.prefetch = stage.elapsed();
+
+        // 精度の記録は prefetch の後。失敗したパスを除くには結果が要る。温められ
+        // なかったファイルを分母に残すと、権限のないファイルが計画に居座るだけで
+        // precision が下がり続け、予測の質と読み取りの失敗が混ざる。
+        let failed: rustc_hash::FxHashSet<std::sync::Arc<std::path::Path>> = prefetch
+            .failures
+            .iter()
+            .map(|key| key.path.clone())
+            .collect();
+        self.accuracy.record_prefetch(
+            self.scan_id,
+            planned_path_sizes(&plan, &self.stores),
+            &failed,
+            self.services.prefetcher.performs_io(),
+        );
 
         // Remove maps whose files no longer exist on disk.
         if !prefetch.failures.is_empty() {
