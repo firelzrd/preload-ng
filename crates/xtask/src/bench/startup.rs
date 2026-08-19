@@ -35,7 +35,6 @@ use crate::cache;
 use crate::prefetch_harness::{Corpus, build_prefetcher, shared_object_closure};
 use crate::stats::Summary;
 use anyhow::{Context, Result, bail};
-use config::PrefetchBackend;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -194,7 +193,7 @@ pub async fn run(
 
             // --- preheated ---
             cache::drop_caches()?;
-            let prefetcher = build_prefetcher(&PrefetchBackend::Readahead, concurrency);
+            let prefetcher = build_prefetcher("readahead", concurrency)?;
             let _ = corpus.prefetch_with(prefetcher.as_ref()).await;
             // 非同期バックエンドの読み込み完了を待ってから起動する。待たずに
             // 起動すると、prefetch の効果とアプリ自身の読み込みが混ざる。

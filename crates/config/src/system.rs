@@ -5,16 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum PrefetchBackend {
-    #[default]
-    Auto,
-    Readahead,
-    Madvise,
-    Read,
-}
-
 #[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -50,8 +40,14 @@ pub struct System {
     /// Enable fanotify file-open monitoring for broader prefetch coverage.
     pub fanotify: bool,
 
-    /// Prefetch backend selection.
-    pub prefetch_backend: PrefetchBackend,
+    /// Prefetch backend by name, or "auto" to pick the best usable one.
+    ///
+    /// A name rather than a fixed set of values, so a backend added by a
+    /// third-party crate is selectable the same way the built-in ones are.
+    /// Validation happens at startup against what is actually registered,
+    /// which lets a typo be answered with the list of available names instead
+    /// of a parse error that cannot mention them.
+    pub prefetch_backend: String,
 
     /// How many cycles to trust a "this map is already cached" observation.
     ///
@@ -94,7 +90,7 @@ impl Default for System {
             policy_cache_ttl: Duration::from_secs(300),
             policy_cache_capacity: 1024,
             fanotify: true,
-            prefetch_backend: PrefetchBackend::Auto,
+            prefetch_backend: "auto".to_string(),
             residency_ttl_cycles: 5,
             status_socket: true,
         }

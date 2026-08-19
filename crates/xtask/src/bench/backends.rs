@@ -6,7 +6,7 @@
 //! しているので、その妥当性をここで検証する。
 
 use crate::cache;
-use crate::prefetch_harness::{BENCHMARKED_BACKENDS, Corpus, backend_name, build_prefetcher};
+use crate::prefetch_harness::{BENCHMARKED_BACKENDS, Corpus, build_prefetcher};
 use crate::stats::Summary;
 use anyhow::Result;
 use std::path::PathBuf;
@@ -54,7 +54,7 @@ pub async fn run(
             cache::drop_caches()?;
             cache::assert_cold(&corpus.paths, cache::COLD_THRESHOLD)?;
 
-            let prefetcher = build_prefetcher(backend, concurrency);
+            let prefetcher = build_prefetcher(backend, concurrency)?;
             let cpu_before = self_cpu_secs();
             let started = Instant::now();
             let _ = corpus.prefetch_with(prefetcher.as_ref()).await;
@@ -75,7 +75,7 @@ pub async fn run(
         }
 
         measurements.push(BackendMeasurement {
-            backend: backend_name(backend),
+            backend,
             issue_secs: Summary::from_samples(&issue).expect("trials >= 1"),
             residency: Summary::from_samples(&residency).expect("trials >= 1"),
             cpu_secs: Summary::from_samples(&cpu).expect("trials >= 1"),

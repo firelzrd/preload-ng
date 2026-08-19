@@ -5,7 +5,7 @@
 //! 見て `auto` の第一候補を決めると、何もしていないバックエンドが勝ちうる。
 
 use crate::cache;
-use crate::prefetch_harness::{BENCHMARKED_BACKENDS, Corpus, backend_name, build_prefetcher};
+use crate::prefetch_harness::{BENCHMARKED_BACKENDS, Corpus, build_prefetcher};
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -42,7 +42,7 @@ pub async fn run(paths: &[PathBuf], concurrency: usize) -> Result<Vec<BackendRes
         cache::assert_cold(&corpus.paths, cache::COLD_THRESHOLD)?;
         let cold_residency = cache::weighted_residency(&corpus.paths)?;
 
-        let prefetcher = build_prefetcher(backend, concurrency);
+        let prefetcher = build_prefetcher(backend, concurrency)?;
         let started = Instant::now();
         let report = corpus.prefetch_with(prefetcher.as_ref()).await;
         let elapsed = started.elapsed();
@@ -53,7 +53,7 @@ pub async fn run(paths: &[PathBuf], concurrency: usize) -> Result<Vec<BackendRes
         let warm_residency = cache::weighted_residency(&corpus.paths)?;
 
         results.push(BackendResult {
-            backend: backend_name(backend),
+            backend,
             cold_residency,
             warm_residency,
             elapsed,

@@ -17,10 +17,7 @@ use orchestrator::{
     },
     persistence::{NoopRepository, SqliteRepository},
     prediction::MarkovPredictor,
-    prefetch::{
-        ConcurrentPrefetcher, GreedyPrefetchPlanner, MadviseStrategy, NoopPrefetcher, Prefetcher,
-        ReadStrategy, ReadaheadStrategy,
-    },
+    prefetch::{GreedyPrefetchPlanner, NoopPrefetcher, PrefetchRegistry, Prefetcher},
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -302,10 +299,15 @@ fn build_reload_bundle(config: Config, no_prefetch: bool) -> ReloadBundle {
     }
 }
 
-/// Select the prefetcher implementation based on configuration and CLI flags.
-fn build_prefetcher(config: &Config, no_prefetch: bool) -> Box<dyn Prefetcher> {
-    use config::PrefetchBackend;
-
+/// 設定に従って prefetch バックエンドを選ぶ。
+///
+/// 名前の解決は [`PrefetchRegistry`] が行う。第三者のクレートを足す場合は、
+/// ここで `registry.register_strategy(..)` を呼べば組み込みと同列に並ぶ。
+///
+/// 解決に失敗したら prefetch を止める（`NoopPrefetcher`）。黙って別の
+/// バックエンドに差し替えると、設定に書いたものが動いているつもりのまま
+/// 別物が動くことになる。
+fn build_prefetcher(config: &Config, no_prefetch: bool) -> Box<dyn Prefetcher + Send + Sync> {
     if no_prefetch {
         return Box::new(NoopPrefetcher);
     }
@@ -318,39 +320,22 @@ fn build_prefetcher(config: &Config, no_prefetch: bool) -> Box<dyn Prefetcher> {
             .unwrap_or(1),
     };
 
-    match config.system.prefetch_backend {
-        PrefetchBackend::Readahead => {
-            info!(concurrency, backend = "readahead", "prefetcher selected");
-            Box::new(ConcurrentPrefetcher::new(ReadaheadStrategy, concurrency))
+    let registry = PrefetchRegistry::with_builtins();
+    match registry.build(&config.system.prefetch_backend, concurrency) {
+        Ok(prefetcher) => {
+            // 解決後の名前を出す。`auto` のとき設定値は「何が動いているか」を
+            // 答えないので、実装が名乗る名前のほうを報告する。
+            info!(
+                backend = prefetcher.name(),
+                requested = %config.system.prefetch_backend,
+                concurrency,
+                "prefetcher selected"
+            );
+            prefetcher
         }
-        PrefetchBackend::Madvise => {
-            info!(concurrency, backend = "madvise", "prefetcher selected");
-            Box::new(ConcurrentPrefetcher::new(MadviseStrategy, concurrency))
-        }
-        PrefetchBackend::Read => {
-            info!(concurrency, backend = "read", "prefetcher selected");
-            Box::new(ConcurrentPrefetcher::new(ReadStrategy, concurrency))
-        }
-        PrefetchBackend::Auto => {
-            // readahead が使えるならそれ。実測でページキャッシュの充填は
-            // read と同じ 100% に達し、スループットは 4.4 倍速い。
-            if ReadaheadStrategy::probe() {
-                info!(
-                    concurrency,
-                    backend = "readahead",
-                    "prefetcher auto-selected"
-                );
-                Box::new(ConcurrentPrefetcher::new(ReadaheadStrategy, concurrency))
-            } else {
-                // readahead(2) の無いカーネル。madvise も同じ fadvise 経路を通る
-                // ので、そこが無いなら実際に読む read しか残らない。
-                info!(
-                    concurrency,
-                    backend = "read",
-                    "prefetcher auto-selected (fallback)"
-                );
-                Box::new(ConcurrentPrefetcher::new(ReadStrategy, concurrency))
-            }
+        Err(err) => {
+            warn!(%err, "prefetching disabled");
+            Box::new(NoopPrefetcher)
         }
     }
 }

@@ -167,6 +167,11 @@ Example: `memavailable = 90` means the planner can use 90% of available memory.
 - `exeprefix`: Allowed/denied executable prefixes. Use `!/path` to deny; the
   longest matching prefix wins.
 - `mapprefix`: Allowed/denied map prefixes (same matching rules as `exeprefix`).
+- `prefetch_backend`: Backend name. Built in: `auto`, `readahead`, `madvise`,
+  `read`. `auto` picks the fastest one usable on this system. A misspelled or
+  unavailable name is reported at startup together with the list of names that
+  do work — prefetching is then disabled rather than silently substituted, so
+  what you configured is what runs or nothing does.
 - `sortstrategy`: `none | path | block | inode`.
 - `prefetch_concurrency`: Number of parallel prefetch workers. Omit the field
   for auto (CPU cores). `0` disables prefetch entirely. Values above 1 now

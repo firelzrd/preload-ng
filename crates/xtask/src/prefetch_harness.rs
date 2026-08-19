@@ -5,45 +5,27 @@
 //! [`Prefetcher`] 実装をそのまま実行する。
 
 use anyhow::{Result, bail};
-use config::PrefetchBackend;
 use orchestrator::domain::MapSegment;
-use orchestrator::prefetch::{
-    ConcurrentPrefetcher, MadviseStrategy, PrefetchPlan, PrefetchReport, Prefetcher, ReadStrategy,
-    ReadaheadStrategy,
-};
+use orchestrator::prefetch::{PrefetchPlan, PrefetchRegistry, PrefetchReport, Prefetcher};
 use orchestrator::stores::Stores;
 use std::path::{Path, PathBuf};
 
-/// ベンチ対象のバックエンド一覧。`Auto` は「どれかを選ぶ」ものなので含めない。
-pub const BENCHMARKED_BACKENDS: &[PrefetchBackend] = &[
-    PrefetchBackend::Readahead,
-    PrefetchBackend::Madvise,
-    PrefetchBackend::Read,
-];
+/// ベンチ対象のバックエンド名。`auto` は「どれかを選ぶ」ものなので含めない。
+///
+/// レジストリから引くのではなく明示するのは、ベンチ結果のキーが実行環境で
+/// 変わらないようにするため。第三者のバックエンドを測りたい場合は
+/// `--backend` で名指しする（未実装）。
+pub const BENCHMARKED_BACKENDS: &[&str] = &["readahead", "madvise", "read"];
 
-pub fn backend_name(backend: &PrefetchBackend) -> &'static str {
-    match backend {
-        PrefetchBackend::Auto => "auto",
-        PrefetchBackend::Readahead => "readahead",
-        PrefetchBackend::Madvise => "madvise",
-        PrefetchBackend::Read => "read",
-    }
-}
-
-pub fn build_prefetcher(backend: &PrefetchBackend, concurrency: usize) -> Box<dyn Prefetcher> {
-    match backend {
-        PrefetchBackend::Readahead => {
-            Box::new(ConcurrentPrefetcher::new(ReadaheadStrategy, concurrency))
-        }
-        PrefetchBackend::Madvise => {
-            Box::new(ConcurrentPrefetcher::new(MadviseStrategy, concurrency))
-        }
-        // `Auto` は起動時にどれかを選ぶだけで、それ自体の実装はない。ベンチで
-        // 名指しされたら read に落とすのではなく、選択の対象外だと明示する。
-        PrefetchBackend::Read | PrefetchBackend::Auto => {
-            Box::new(ConcurrentPrefetcher::new(ReadStrategy, concurrency))
-        }
-    }
+/// 名前から prefetcher を作る。組み込みのレジストリをそのまま使うので、
+/// ベンチが測るのは製品と同じ選択経路になる。
+pub fn build_prefetcher(
+    backend: &str,
+    concurrency: usize,
+) -> Result<Box<dyn Prefetcher + Send + Sync>> {
+    PrefetchRegistry::with_builtins()
+        .build(backend, concurrency)
+        .map_err(Into::into)
 }
 
 /// ファイル一覧から「全部を温める」計画を作る。
@@ -240,10 +222,19 @@ mod tests {
     }
 
     #[test]
-    fn backend_names_are_stable() {
-        // 保存したレポートのキーになるので、勝手に変わると過去との比較が切れる。
-        assert_eq!(backend_name(&PrefetchBackend::Readahead), "readahead");
-        assert_eq!(backend_name(&PrefetchBackend::Madvise), "madvise");
-        assert_eq!(backend_name(&PrefetchBackend::Read), "read");
+    fn benchmarked_backends_all_resolve() {
+        // ベンチのキーになる名前が、レジストリで実際に解決できること。
+        // 名前が変わると過去の結果と比較できなくなる。
+        for name in BENCHMARKED_BACKENDS {
+            let prefetcher = build_prefetcher(name, 1)
+                .unwrap_or_else(|err| panic!("{name} が解決できない: {err}"));
+            assert_eq!(&prefetcher.name(), name);
+        }
+    }
+
+    #[test]
+    fn auto_is_not_a_benchmark_target() {
+        // `auto` は「どれかを選ぶ」ものなので、それ自体を測っても意味がない。
+        assert!(!BENCHMARKED_BACKENDS.contains(&"auto"));
     }
 }

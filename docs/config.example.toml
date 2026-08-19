@@ -36,11 +36,14 @@ mapprefix = ["!/proc/", "!/sys/", "!/dev/", "!/tmp/", "!/run/", "/"]
 # Enable fanotify file-open monitoring for broader prefetch coverage.
 # Requires CAP_SYS_ADMIN. Falls back gracefully if unavailable.
 fanotify = true
-# Prefetch backend: auto | readahead | madvise | read.
-# auto: select the fastest available backend automatically.
-# readahead: readahead(2) syscall — no userspace buffer copy.
-# madvise: mmap + madvise(MADV_WILLNEED) — effective for large files.
-# read: posix_fadvise + read loop — traditional portable method.
+# Prefetch backend by name. Built in: auto | readahead | madvise | read.
+# A crate registering its own backend adds to this list; an unknown name is
+# reported at startup along with what is actually available.
+# auto: pick the fastest backend that is usable here.
+# readahead: readahead(2) — no userspace buffer copy. Measured 1470 MiB/s.
+# madvise: mmap + madvise(MADV_WILLNEED). Measured 1449 MiB/s.
+# read: posix_fadvise(SEQUENTIAL) + read. Always fills the cache, but copies
+#       through userspace: measured 341 MiB/s and the most CPU of the three.
 prefetch_backend = "auto"
 # Note: preload-ng automatically sets nice(19) and ionice IDLE class at
 # startup to minimize impact on foreground applications.

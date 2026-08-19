@@ -25,8 +25,8 @@ pub use persistence::{NoopRepository, SqliteRepository, StateRepository, StoresS
 pub use prediction::{MarkovPredictor, Prediction, PredictionSummary, Predictor};
 pub use prefetch::{
     ConcurrentPrefetcher, FetchStrategy, GreedyPrefetchPlanner, MadviseStrategy, NoopPrefetcher,
-    PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher, ReadStrategy, ReadaheadStrategy,
-    ResidencyCache,
+    PrefetchPlan, PrefetchPlanner, PrefetchRegistry, PrefetchReport, Prefetcher, ReadStrategy,
+    ReadaheadStrategy, RegistryError, ResidencyCache,
 };
 
 pub use clock::{Clock, SystemClock};
