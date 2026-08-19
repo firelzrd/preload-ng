@@ -4,7 +4,8 @@ use config::{Config, MemoryPolicy, SortStrategy};
 use orchestrator::clock::SystemClock;
 use orchestrator::domain::{MapSegment, MemStat};
 use orchestrator::observation::{
-    DefaultAdmissionPolicy, DefaultModelUpdater, Observation, ObservationEvent, Scanner,
+    DefaultAdmissionPolicy, DefaultModelUpdater, Observation, ObservationEvent, ObservationSource,
+    Scanner,
 };
 use orchestrator::persistence::{NoopRepository, SqliteRepository};
 use orchestrator::prediction::{Prediction, Predictor};
@@ -81,6 +82,10 @@ impl Prefetcher for SpyPrefetcher {
             failures: Vec::new(),
         }
     }
+
+    fn name(&self) -> &'static str {
+        "spy"
+    }
 }
 
 #[tokio::test]
@@ -101,10 +106,12 @@ async fn engine_tick_flows_through_pipeline() {
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
             map: MapSegment::from_arc(map_a.clone(), 0, 2048, 0),
+            source: ObservationSource::ProcMaps,
         },
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
             map: MapSegment::from_arc(map_b.clone(), 0, 1024, 0),
+            source: ObservationSource::ProcMaps,
         },
         ObservationEvent::MemStat {
             mem: MemStat {
@@ -184,10 +191,12 @@ async fn engine_persists_and_loads_state() {
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
             map: MapSegment::from_arc(map_a.clone(), 0, 2048, 10),
+            source: ObservationSource::ProcMaps,
         },
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
             map: MapSegment::from_arc(map_b.clone(), 0, 1024, 10),
+            source: ObservationSource::ProcMaps,
         },
         ObservationEvent::ObsEnd {
             time: 10,

@@ -72,7 +72,14 @@ impl ModelUpdater for DefaultModelUpdater {
                         .entry(path.clone())
                         .or_insert_with(|| CandidateExe::new(path.clone(), *pid));
                 }
-                ObservationEvent::MapSeen { exe_path, map } => {
+                // 出所は問わない。procfs の「マップされている」も fanotify の「開かれた」も、
+                // 「この exe はこのファイルを使う」という同じ証拠として扱う。区別が
+                // 要るのは精度計測（metrics::accuracy）だけ。
+                ObservationEvent::MapSeen {
+                    exe_path,
+                    map,
+                    source: _,
+                } => {
                     let candidate = candidates
                         .entry(exe_path.clone())
                         .or_insert_with(|| CandidateExe::new(exe_path.clone(), 0));

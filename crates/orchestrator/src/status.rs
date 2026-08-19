@@ -1,0 +1,481 @@
+#![forbid(unsafe_code)]
+
+//! エンジンの内部状態を外へ出すための単一のスナップショット型。
+//!
+//! TUI・status ソケット・ベンチハーネスはいずれも「エンジンが今どうなっているか」を
+//! 必要とする。三者それぞれに専用の口を生やすと状態の定義が三重化し、片方だけ直す
+//! 事故が起きる。ここで定義した [`StatusSnapshot`] が唯一の表現で、供給経路
+//! （プロセス内 `watch` チャネル / Unix ソケット越しの NDJSON）だけが分かれる。
+//!
+//! 生成は [`build_snapshot`] という自由関数に閉じてある。エンジンは publish する
+//! だけなので、スナップショットの中身は入出力を持たない純粋な変換として単体
+//! テストできる。
+
+use crate::domain::{MapId, MemStat};
+use crate::metrics::AccuracyView;
+use crate::observation::{AdmissionPolicyStats, FanotifyStats};
+use crate::prediction::Prediction;
+use crate::prefetch::{PrefetchPlan, PrefetchReport};
+use crate::stores::Stores;
+use half::f16;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// スナップショットの表現バージョン。
+///
+/// `preload-ng top` は別バージョンのデーモンに接続しうる。フィールドが増減した
+/// ときに黙って一部が欠けた表示になるより、不一致を検出して警告できるほうがよい。
+/// 互換性を壊す変更（フィールドの削除・意味の変更）のときだけ上げる。
+pub const STATUS_SCHEMA_VERSION: u32 = 1;
+
+/// 既定で載せる上位予測の件数。TUI が一画面に出せる量を超えて送っても無駄になる。
+pub const DEFAULT_TOP_N: usize = 32;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub schema_version: u32,
+    /// デーモンのバージョン（`CARGO_PKG_VERSION`）。
+    pub app_version: String,
+    pub scan_id: u64,
+    /// モデル内部の論理時刻（秒）。実時刻ではなく cycle の積算。
+    pub model_time: u64,
+    pub uptime: Duration,
+    pub cycle: Duration,
+    /// 実際に選択された prefetch バックエンド名。
+    pub backend: String,
+    /// 直近の tick が終わってからの経過時間ではなく、tick を開始した時点の連番。
+    pub counts: Counts,
+    pub memory: Option<MemoryView>,
+    pub timings: TickTimings,
+    pub prefetch: PrefetchView,
+    pub accuracy: AccuracyView,
+    pub top_exes: Vec<ScoredExe>,
+    pub admission: Option<AdmissionPolicyStats>,
+    pub fanotify: Option<FanotifyStats>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    pub exes: usize,
+    pub maps: usize,
+    pub markov_edges: usize,
+    pub active_exes: usize,
+    /// 直近の tick で新しく観測された exe / map の数。
+    pub new_exes: usize,
+    pub new_maps: usize,
+}
+
+/// メモリ関連の値。単位はすべて **バイト**。
+///
+/// [`MemStat`] は KB 単位（`ProcfsScanner::read_memstat` が `/1024` している）だが、
+/// 消費側で単位を取り違える事故を避けるため、ここでバイトに正規化して外へ出す。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryView {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub free_bytes: u64,
+    pub cached_bytes: u64,
+    /// プランナが使ってよいと判断した予算。
+    pub budget_bytes: u64,
+    /// 実際に計画に入ったバイト数。
+    pub planned_bytes: u64,
+}
+
+/// tick の各段の所要時間。
+///
+/// 段ごとに分けるのは、遅くなったときにどこが原因かを推測せずに済ませるため。
+/// 特に prefetch 段は I/O 待ちを含むので、他の段と混ぜると CPU コストの評価が
+/// できなくなる。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickTimings {
+    pub scan: Duration,
+    pub update: Duration,
+    pub predict: Duration,
+    pub plan: Duration,
+    pub prefetch: Duration,
+    pub total: Duration,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefetchView {
+    /// 計画に入ったマップ数。
+    pub planned_maps: usize,
+    /// 実際に処理できたマップ数。
+    pub issued_maps: usize,
+    pub total_bytes: u64,
+    pub failures: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoredExe {
+    pub path: String,
+    pub score: f32,
+    pub maps: usize,
+    pub bytes: u64,
+}
+
+/// スナップショット生成への入力。
+///
+/// 引数を 10 個並べると呼び出し側で取り違えるので構造体にまとめる。参照だけを
+/// 持つのでコピーは発生しない。
+pub struct SnapshotInput<'a> {
+    pub scan_id: u64,
+    pub uptime: Duration,
+    pub cycle: Duration,
+    pub backend: &'a str,
+    pub stores: &'a Stores,
+    pub prediction: &'a Prediction,
+    pub plan: &'a PrefetchPlan,
+    pub report: &'a PrefetchReport,
+    pub memstat: Option<MemStat>,
+    pub timings: TickTimings,
+    pub accuracy: AccuracyView,
+    pub admission: Option<AdmissionPolicyStats>,
+    pub fanotify: Option<FanotifyStats>,
+    pub new_exes: usize,
+    pub new_maps: usize,
+    pub top_n: usize,
+}
+
+/// [`StatusSnapshot`] を組み立てる。副作用なし。
+pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
+    let SnapshotInput {
+        scan_id,
+        uptime,
+        cycle,
+        backend,
+        stores,
+        prediction,
+        plan,
+        report,
+        memstat,
+        timings,
+        accuracy,
+        admission,
+        fanotify,
+        new_exes,
+        new_maps,
+        top_n,
+    } = input;
+
+    let counts = Counts {
+        exes: stores.exes.iter().count(),
+        maps: stores.maps.iter().count(),
+        markov_edges: stores.markov.iter().count(),
+        active_exes: stores.active.exes().len(),
+        new_exes,
+        new_maps,
+    };
+
+    let memory = memstat.map(|mem| MemoryView {
+        // MemStat は KB。バイトへ戻す際に u64 の乗算で溢れないよう saturating。
+        total_bytes: mem.total.saturating_mul(1024),
+        available_bytes: mem.available.saturating_mul(1024),
+        free_bytes: mem.free.saturating_mul(1024),
+        cached_bytes: mem.cached.saturating_mul(1024),
+        budget_bytes: plan.budget_bytes,
+        planned_bytes: plan.total_bytes,
+    });
+
+    StatusSnapshot {
+        schema_version: STATUS_SCHEMA_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        scan_id,
+        model_time: stores.model_time,
+        uptime,
+        cycle,
+        backend: backend.to_string(),
+        counts,
+        memory,
+        timings,
+        prefetch: PrefetchView {
+            planned_maps: plan.maps.len(),
+            issued_maps: report.num_maps,
+            total_bytes: report.total_bytes,
+            failures: report.failures.len(),
+        },
+        accuracy,
+        top_exes: top_scored_exes(stores, prediction, top_n),
+        admission,
+        fanotify,
+    }
+}
+
+/// 予測スコアの高い順に exe を並べ、上位 `top_n` 件を返す。
+///
+/// スコアが同点のときはパスで決める。同点の並びが tick ごとに揺れると TUI の行が
+/// ちらついて読めなくなるため、順序は決定的でなければならない。
+fn top_scored_exes(stores: &Stores, prediction: &Prediction, top_n: usize) -> Vec<ScoredExe> {
+    if top_n == 0 {
+        return Vec::new();
+    }
+
+    let mut scored: Vec<(&crate::domain::ExeKey, f16, usize, u64)> = prediction
+        .exe_scores
+        .iter()
+        .filter(|(_, score)| **score > f16::ZERO)
+        .filter_map(|(exe_id, score)| {
+            let exe = stores.exes.get(*exe_id)?;
+            let (maps, bytes) = exe_map_footprint(stores, *exe_id);
+            Some((&exe.key, *score, maps, bytes))
+        })
+        .collect();
+
+    scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    scored.truncate(top_n);
+
+    scored
+        .into_iter()
+        .map(|(key, score, maps, bytes)| ScoredExe {
+            path: key.path().to_string_lossy().into_owned(),
+            score: score.to_f32(),
+            maps,
+            bytes,
+        })
+        .collect()
+}
+
+fn exe_map_footprint(stores: &Stores, exe_id: crate::domain::ExeId) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for map_id in stores.exe_maps.maps_for_exe(exe_id) {
+        if let Some(map) = stores.maps.get(map_id) {
+            count += 1;
+            bytes = bytes.saturating_add(map.length);
+        }
+    }
+    (count, bytes)
+}
+
+/// 計画に含まれるマップのパス集合。精度計測へ渡す用。
+pub fn planned_paths(plan: &PrefetchPlan, stores: &Stores) -> Vec<std::sync::Arc<std::path::Path>> {
+    let mut paths = Vec::with_capacity(plan.maps.len());
+    for map_id in &plan.maps {
+        if let Some(map) = stores.maps.get(*map_id) {
+            paths.push(map.path.clone());
+        }
+    }
+    paths
+}
+
+/// 計画に含まれるマップの (パス, バイト数)。無駄バイト計測へ渡す用。
+pub fn planned_path_sizes(
+    plan: &PrefetchPlan,
+    stores: &Stores,
+) -> Vec<(std::sync::Arc<std::path::Path>, u64)> {
+    let mut out = Vec::with_capacity(plan.maps.len());
+    for map_id in &plan.maps {
+        if let Some(map) = stores.maps.get(*map_id) {
+            out.push((map.path.clone(), map.length));
+        }
+    }
+    out
+}
+
+/// 計画に含まれる `MapId` をそのまま返す（テスト用の補助）。
+pub fn planned_ids(plan: &PrefetchPlan) -> &[MapId] {
+    &plan.maps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{ExeKey, MapSegment};
+
+    fn stores_with(exes: &[(&str, &[(&str, u64)])]) -> Stores {
+        let mut stores = Stores::default();
+        for (exe_path, maps) in exes {
+            let exe_id = stores.ensure_exe(ExeKey::new(*exe_path));
+            for (map_path, len) in *maps {
+                let map_id = stores.ensure_map(MapSegment::new(*map_path, 0, *len, 0));
+                stores.attach_map(exe_id, map_id);
+            }
+        }
+        stores
+    }
+
+    fn base_input<'a>(
+        stores: &'a Stores,
+        prediction: &'a Prediction,
+        plan: &'a PrefetchPlan,
+        report: &'a PrefetchReport,
+    ) -> SnapshotInput<'a> {
+        SnapshotInput {
+            scan_id: 7,
+            uptime: Duration::from_secs(120),
+            cycle: Duration::from_secs(20),
+            backend: "readahead",
+            stores,
+            prediction,
+            plan,
+            report,
+            memstat: None,
+            timings: TickTimings::default(),
+            accuracy: AccuracyView::default(),
+            admission: None,
+            fanotify: None,
+            new_exes: 0,
+            new_maps: 0,
+            top_n: DEFAULT_TOP_N,
+        }
+    }
+
+    #[test]
+    fn counts_reflect_stores() {
+        let stores = stores_with(&[
+            ("/usr/bin/a", &[("/lib/a1.so", 100), ("/lib/a2.so", 200)]),
+            ("/usr/bin/b", &[("/lib/b1.so", 300)]),
+        ]);
+        let prediction = Prediction::default();
+        let plan = PrefetchPlan {
+            maps: Vec::new(),
+            total_bytes: 0,
+            budget_bytes: 0,
+        };
+        let report = PrefetchReport::default();
+
+        let snap = build_snapshot(base_input(&stores, &prediction, &plan, &report));
+
+        assert_eq!(snap.counts.exes, 2);
+        assert_eq!(snap.counts.maps, 3);
+        assert_eq!(snap.schema_version, STATUS_SCHEMA_VERSION);
+        assert_eq!(snap.scan_id, 7);
+    }
+
+    #[test]
+    fn memory_view_converts_kb_to_bytes() {
+        let stores = Stores::default();
+        let prediction = Prediction::default();
+        let plan = PrefetchPlan {
+            maps: Vec::new(),
+            total_bytes: 4096,
+            budget_bytes: 8192,
+        };
+        let report = PrefetchReport::default();
+
+        let mut input = base_input(&stores, &prediction, &plan, &report);
+        input.memstat = Some(MemStat {
+            total: 1024,
+            available: 512,
+            free: 256,
+            cached: 128,
+            pagein: 0,
+            pageout: 0,
+        });
+
+        let snap = build_snapshot(input);
+        let mem = snap.memory.expect("memstat provided");
+        assert_eq!(mem.total_bytes, 1024 * 1024);
+        assert_eq!(mem.available_bytes, 512 * 1024);
+        assert_eq!(mem.budget_bytes, 8192);
+        assert_eq!(mem.planned_bytes, 4096);
+    }
+
+    #[test]
+    fn top_exes_sorted_by_score_then_path() {
+        let stores = stores_with(&[
+            ("/usr/bin/low", &[("/lib/l.so", 10)]),
+            ("/usr/bin/high", &[("/lib/h1.so", 20), ("/lib/h2.so", 30)]),
+            ("/usr/bin/aaa_tie", &[("/lib/t1.so", 40)]),
+            ("/usr/bin/zzz_tie", &[("/lib/t2.so", 50)]),
+        ]);
+
+        let mut prediction = Prediction::default();
+        for (id, exe) in stores.exes.iter() {
+            let score = match exe.key.path().to_str().unwrap() {
+                "/usr/bin/high" => 0.9,
+                "/usr/bin/low" => 0.1,
+                _ => 0.5, // 同点の 2 件
+            };
+            prediction.exe_scores.insert(id, f16::from_f32(score));
+        }
+
+        let plan = PrefetchPlan {
+            maps: Vec::new(),
+            total_bytes: 0,
+            budget_bytes: 0,
+        };
+        let report = PrefetchReport::default();
+        let snap = build_snapshot(base_input(&stores, &prediction, &plan, &report));
+
+        let paths: Vec<&str> = snap.top_exes.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/usr/bin/high",
+                "/usr/bin/aaa_tie",
+                "/usr/bin/zzz_tie",
+                "/usr/bin/low",
+            ],
+            "同点はパス昇順で決定的に並ぶこと"
+        );
+
+        let high = &snap.top_exes[0];
+        assert_eq!(high.maps, 2);
+        assert_eq!(high.bytes, 50);
+    }
+
+    #[test]
+    fn top_exes_respects_top_n_and_skips_zero_scores() {
+        let stores = stores_with(&[
+            ("/usr/bin/a", &[("/lib/a.so", 1)]),
+            ("/usr/bin/b", &[("/lib/b.so", 1)]),
+            ("/usr/bin/zero", &[("/lib/z.so", 1)]),
+        ]);
+
+        let mut prediction = Prediction::default();
+        for (id, exe) in stores.exes.iter() {
+            let score = if exe.key.path().ends_with("zero") {
+                0.0
+            } else {
+                0.5
+            };
+            prediction.exe_scores.insert(id, f16::from_f32(score));
+        }
+
+        let plan = PrefetchPlan {
+            maps: Vec::new(),
+            total_bytes: 0,
+            budget_bytes: 0,
+        };
+        let report = PrefetchReport::default();
+
+        let mut input = base_input(&stores, &prediction, &plan, &report);
+        input.top_n = 1;
+        let snap = build_snapshot(input);
+        assert_eq!(snap.top_exes.len(), 1);
+
+        let mut input = base_input(&stores, &prediction, &plan, &report);
+        input.top_n = 10;
+        let snap = build_snapshot(input);
+        assert_eq!(
+            snap.top_exes.len(),
+            2,
+            "score 0 の exe は候補ではないので載せない"
+        );
+
+        let mut input = base_input(&stores, &prediction, &plan, &report);
+        input.top_n = 0;
+        let snap = build_snapshot(input);
+        assert!(snap.top_exes.is_empty());
+    }
+
+    #[test]
+    fn snapshot_roundtrips_through_json() {
+        let stores = stores_with(&[("/usr/bin/a", &[("/lib/a.so", 128)])]);
+        let prediction = Prediction::default();
+        let plan = PrefetchPlan {
+            maps: Vec::new(),
+            total_bytes: 0,
+            budget_bytes: 0,
+        };
+        let report = PrefetchReport::default();
+        let snap = build_snapshot(base_input(&stores, &prediction, &plan, &report));
+
+        // status ソケットは NDJSON なので、往復して等しくなることが前提。
+        let line = serde_json::to_string(&snap).expect("serialize");
+        assert!(!line.contains('\n'), "NDJSON の 1 行に改行が混ざらないこと");
+        let back: StatusSnapshot = serde_json::from_str(&line).expect("deserialize");
+        assert_eq!(snap, back);
+    }
+}

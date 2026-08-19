@@ -8,7 +8,7 @@ mod stats;
 pub use stats::FanotifyStats;
 
 use crate::domain::MapSegment;
-use crate::observation::ObservationEvent;
+use crate::observation::{ObservationEvent, ObservationSource};
 use nix::sys::fanotify::{EventFFlags, Fanotify, InitFlags};
 use reader::{EventBuffer, reader_loop};
 use stats::FanotifyCounters;
@@ -153,6 +153,7 @@ impl FanotifyWatcher {
             events.push(ObservationEvent::MapSeen {
                 exe_path,
                 map: segment,
+                source: ObservationSource::FileOpen,
             });
         }
 

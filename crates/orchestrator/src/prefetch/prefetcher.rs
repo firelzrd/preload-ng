@@ -15,6 +15,13 @@ use tracing::debug;
 pub trait Prefetcher: Send + Sync {
     /// Execute the prefetch plan (side effects only).
     async fn execute(&self, plan: &PrefetchPlan, stores: &Stores) -> PrefetchReport;
+
+    /// Backend name for status reporting.
+    ///
+    /// `PrefetchBackend::Auto` picks an implementation at startup, so the
+    /// configured value does not tell an operator what is actually running.
+    /// Reporting it from the implementation keeps the two from drifting apart.
+    fn name(&self) -> &'static str;
 }
 
 #[derive(Debug, Default)]
@@ -24,6 +31,10 @@ pub struct NoopPrefetcher;
 impl Prefetcher for NoopPrefetcher {
     async fn execute(&self, _plan: &PrefetchPlan, _stores: &Stores) -> PrefetchReport {
         PrefetchReport::default()
+    }
+
+    fn name(&self) -> &'static str {
+        "noop"
     }
 }
 
@@ -79,6 +90,10 @@ impl Prefetcher for ReadPrefetcher {
             Self::readahead(path, offset, length)
         })
         .await
+    }
+
+    fn name(&self) -> &'static str {
+        "read"
     }
 }
 
@@ -155,6 +170,10 @@ impl Prefetcher for ReadaheadPrefetcher {
             Self::do_readahead(path, offset, length)
         })
         .await
+    }
+
+    fn name(&self) -> &'static str {
+        "readahead"
     }
 }
 
@@ -297,6 +316,10 @@ impl Prefetcher for MadvisePrefetcher {
             Self::do_madvise_fused(path, offset, length)
         })
         .await
+    }
+
+    fn name(&self) -> &'static str {
+        "madvise"
     }
 }
 

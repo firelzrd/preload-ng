@@ -10,7 +10,7 @@ pub use admission::{
     AdmissionDecision, AdmissionPolicy, AdmissionPolicyStats, Completeness, DefaultAdmissionPolicy,
     RejectReason,
 };
-pub use event::{Observation, ObservationEvent, ScanWarning};
+pub use event::{Observation, ObservationEvent, ObservationSource, ScanWarning};
 pub use fanotify::{FanotifyStats, FanotifyWatcher};
 pub use model_updater::{DefaultModelUpdater, ModelDelta, ModelUpdater};
 pub use procfs_scanner::ProcfsScanner;
@@ -20,6 +20,14 @@ use crate::error::Error;
 pub trait Scanner: Send + Sync {
     /// Scan the system and return an ordered observation event stream.
     fn scan(&mut self, time: u64, scan_id: u64) -> Result<Observation, Error>;
+
+    /// fanotify の統計。fanotify を使わない実装は `None` を返す。
+    ///
+    /// 監視の穴（キュー溢れ）は精度メトリクスの分母を欠けさせるので、精度の数値と
+    /// 並べて見えるところに出す必要がある。
+    fn fanotify_stats(&self) -> Option<FanotifyStats> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]

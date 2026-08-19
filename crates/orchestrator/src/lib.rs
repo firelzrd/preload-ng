@@ -5,17 +5,20 @@ pub mod domain;
 pub mod engine;
 pub mod error;
 pub(crate) mod math;
+pub mod metrics;
 pub mod observation;
 pub mod persistence;
 pub mod prediction;
 pub mod prefetch;
+pub mod status;
 pub mod stores;
 
 pub use engine::{ControlEvent, PreloadEngine, ReloadBundle, Services, TickReport};
 pub use observation::{
     AdmissionDecision, AdmissionPolicy, AdmissionPolicyStats, CandidateExe, Completeness,
     DefaultAdmissionPolicy, DefaultModelUpdater, FanotifyStats, FanotifyWatcher, ModelDelta,
-    ModelUpdater, Observation, ObservationEvent, ProcfsScanner, RejectReason, ScanWarning, Scanner,
+    ModelUpdater, Observation, ObservationEvent, ObservationSource, ProcfsScanner, RejectReason,
+    ScanWarning, Scanner,
 };
 pub use persistence::{NoopRepository, SqliteRepository, StateRepository, StoresSnapshot};
 pub use prediction::{MarkovPredictor, Prediction, PredictionSummary, Predictor};
@@ -26,4 +29,8 @@ pub use prefetch::{
 
 pub use clock::{Clock, SystemClock};
 pub use domain::{Exe, ExeId, ExeKey, MapId, MapKey, MapSegment, MarkovState, MemStat};
+pub use metrics::{AccuracyConfig, AccuracyTracker, AccuracyView};
+pub use status::{
+    Counts, MemoryView, PrefetchView, STATUS_SCHEMA_VERSION, ScoredExe, StatusSnapshot, TickTimings,
+};
 pub use stores::Stores;

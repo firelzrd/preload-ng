@@ -17,6 +17,7 @@ pub enum ObservationEvent {
     MapSeen {
         exe_path: Arc<Path>,
         map: MapSegment,
+        source: ObservationSource,
     },
     MemStat {
         mem: MemStat,
@@ -26,6 +27,20 @@ pub enum ObservationEvent {
         scan_id: u64,
         warnings: Vec<ScanWarning>,
     },
+}
+
+/// `MapSeen` がどこから来たか。
+///
+/// モデル更新は両者を同じに扱う（どちらも「この exe はこのファイルを使う」の証拠）
+/// が、精度計測は区別しなければならない。`ProcMaps` は「今マップされている」で
+/// あって「今開かれた」ではないため、既に走っているプロセスのマップを的中と
+/// 数えると precision が実態より高く出る。的中判定に使えるのは `FileOpen` だけ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservationSource {
+    /// `/proc/[pid]/maps` 由来。観測時点でマップされている。
+    ProcMaps,
+    /// fanotify `FAN_OPEN` 由来。観測窓の中で実際に open された。
+    FileOpen,
 }
 
 pub type Observation = Vec<ObservationEvent>;

@@ -22,7 +22,9 @@ serde.workspace = true
 moka.workspace = true
 rustc-hash.workspace = true
 half.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+async-trait.workspace = true

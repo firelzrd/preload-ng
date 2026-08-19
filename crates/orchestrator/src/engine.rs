@@ -3,17 +3,21 @@
 use crate::clock::Clock;
 use crate::domain::{ExeKey, MapSegment, MarkovState, MemStat};
 use crate::error::Error;
+use crate::metrics::{AccuracyConfig, AccuracyTracker};
 use crate::observation::{AdmissionPolicy, ModelDelta, ModelUpdater, ObservationEvent, Scanner};
 use crate::persistence::{
     ExeMapRecord, ExeRecord, MapRecord, MarkovRecord, SNAPSHOT_SCHEMA_VERSION, SnapshotMeta,
     StateRepository, StateSnapshot, StoresSnapshot,
 };
 use crate::prediction::{Prediction, Predictor};
-use crate::prefetch::{PrefetchPlanner, PrefetchReport, Prefetcher};
+use crate::prefetch::{PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher};
+use crate::status::{
+    DEFAULT_TOP_N, SnapshotInput, StatusSnapshot, TickTimings, build_snapshot, planned_path_sizes,
+};
 use crate::stores::Stores;
 use config::Config;
 use std::time::{Instant, SystemTime};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -58,17 +62,26 @@ pub struct PreloadEngine {
     stores: Stores,
     scan_id: u64,
     last_save: Instant,
+    started_at: Instant,
+    /// 最新のスナップショットを配る。`watch` を選ぶのは、消費者が最新値だけを
+    /// 必要とし、遅い消費者がエンジンを詰まらせてはいけないため。購読者が
+    /// 0 人でも送信は成功するので、TUI を使わない通常運転に費用がかからない。
+    status_tx: watch::Sender<StatusSnapshot>,
+    accuracy: AccuracyTracker,
 }
 
 impl PreloadEngine {
     /// Create a new engine with empty state. No persistence is read.
     pub async fn new(config: Config, services: Services) -> Result<Self, Error> {
         Ok(Self {
+            status_tx: watch::Sender::new(StatusSnapshot::default()),
+            accuracy: AccuracyTracker::new(AccuracyConfig::default()),
             config,
             services,
             stores: Stores::default(),
             scan_id: 0,
             last_save: Instant::now(),
+            started_at: Instant::now(),
         })
     }
 
@@ -96,11 +109,14 @@ impl PreloadEngine {
         }
 
         Ok(Self {
+            status_tx: watch::Sender::new(StatusSnapshot::default()),
+            accuracy: AccuracyTracker::new(AccuracyConfig::default()),
             config,
             services,
             stores,
             scan_id: 0,
             last_save: Instant::now(),
+            started_at: Instant::now(),
         })
     }
 
@@ -108,7 +124,10 @@ impl PreloadEngine {
     pub async fn tick(&mut self) -> Result<TickReport, Error> {
         self.scan_id = self.scan_id.saturating_add(1);
         let now = self.stores.model_time;
+        let tick_started = Instant::now();
+        let mut timings = TickTimings::default();
 
+        let stage = Instant::now();
         let observation = if self.config.system.doscan {
             self.services.scanner.scan(now, self.scan_id)?
         } else {
@@ -124,12 +143,19 @@ impl PreloadEngine {
                 },
             ]
         };
+        timings.scan = stage.elapsed();
 
         let memstat = observation.iter().find_map(|event| match event {
             ObservationEvent::MemStat { mem } => Some(*mem),
             _ => None,
         });
 
+        // 実際に open されたファイルだけを精度計測に渡す。procfs 由来の MapSeen は
+        // 「今マップされている」であって「今開かれた」ではないので、これを的中に
+        // 数えると既に走っているプロセスのマップで precision が水増しされる。
+        self.record_observed_opens(&observation);
+
+        let stage = Instant::now();
         let model_delta = if self.config.system.doscan {
             self.services.updater.apply(
                 &mut self.stores,
@@ -139,32 +165,37 @@ impl PreloadEngine {
         } else {
             ModelDelta::default()
         };
+        timings.update = stage.elapsed();
 
+        let stage = Instant::now();
         let prediction = if self.config.system.dopredict {
             self.services.predictor.predict(&self.stores)
         } else {
             Prediction::default()
         };
+        timings.predict = stage.elapsed();
 
+        let stage = Instant::now();
         let plan = if self.config.system.dopredict {
             if let Some(mem) = memstat {
                 self.services.planner.plan(&prediction, &self.stores, &mem)
             } else {
-                crate::prefetch::PrefetchPlan {
-                    maps: Vec::new(),
-                    total_bytes: 0,
-                    budget_bytes: 0,
-                }
+                PrefetchPlan::empty()
             }
         } else {
-            crate::prefetch::PrefetchPlan {
-                maps: Vec::new(),
-                total_bytes: 0,
-                budget_bytes: 0,
-            }
+            PrefetchPlan::empty()
         };
+        timings.plan = stage.elapsed();
 
+        // 計画は prefetch 実行前に記録する。実行後だと、失敗したマップが計画から
+        // 消えるわけではないのに記録漏れの余地が生まれる。「温めると決めた」判断
+        // そのものを評価したいので、記録するのは計画のほう。
+        self.accuracy
+            .record_prefetch(self.scan_id, planned_path_sizes(&plan, &self.stores));
+
+        let stage = Instant::now();
         let prefetch = self.services.prefetcher.execute(&plan, &self.stores).await;
+        timings.prefetch = stage.elapsed();
 
         // Remove maps whose files no longer exist on disk.
         if !prefetch.failures.is_empty() {
@@ -186,6 +217,16 @@ impl PreloadEngine {
             .model_time
             .saturating_add(self.config.model.cycle.as_secs());
 
+        timings.total = tick_started.elapsed();
+        self.publish_status(
+            &prediction,
+            &plan,
+            &prefetch,
+            memstat,
+            timings,
+            &model_delta,
+        );
+
         Ok(TickReport {
             scan_id: self.scan_id,
             model_delta,
@@ -193,6 +234,77 @@ impl PreloadEngine {
             prefetch,
             memstat,
         })
+    }
+
+    /// 観測イベントから「実際に open されたファイル」を取り出し、精度計測へ渡す。
+    fn record_observed_opens(&mut self, observation: &[ObservationEvent]) {
+        let mut opens = Vec::new();
+        let mut saw_file_open = false;
+
+        for event in observation {
+            let ObservationEvent::MapSeen { map, source, .. } = event else {
+                continue;
+            };
+            if *source != crate::observation::ObservationSource::FileOpen {
+                continue;
+            }
+            saw_file_open = true;
+            // 適格性の判定は AdmissionPolicy に委ねる。recall の分母から
+            // そもそも prefetch 対象外のパスを除くのが目的（ADR-0001 のとおり、
+            // フィルタの権威はここではなく AdmissionPolicy にある）。
+            let eligible = self.services.admission.allow_map(&map.path);
+            opens.push((map.path.clone(), eligible));
+        }
+
+        // fanotify が動いていれば、通常はどこかの tick で必ず何らかの open を拾う。
+        // 一度でも拾えたら計測可能とみなす。拾えない環境（CAP_SYS_ADMIN なし）では
+        // available が false のままになり、消費側は「精度 0%」ではなく
+        // 「測定不能」と表示できる。
+        if saw_file_open {
+            self.accuracy.set_available(true);
+        }
+
+        self.accuracy.record_opens(opens);
+    }
+
+    fn publish_status(
+        &self,
+        prediction: &Prediction,
+        plan: &PrefetchPlan,
+        report: &PrefetchReport,
+        memstat: Option<crate::domain::MemStat>,
+        timings: TickTimings,
+        model_delta: &ModelDelta,
+    ) {
+        let snapshot = build_snapshot(SnapshotInput {
+            scan_id: self.scan_id,
+            uptime: self.started_at.elapsed(),
+            cycle: self.config.model.cycle,
+            backend: self.services.prefetcher.name(),
+            stores: &self.stores,
+            prediction,
+            plan,
+            report,
+            memstat,
+            timings,
+            accuracy: self.accuracy.view(),
+            admission: self.services.admission.stats(),
+            fanotify: self.services.scanner.fanotify_stats(),
+            new_exes: model_delta.new_exes.len(),
+            new_maps: model_delta.new_maps.len(),
+            top_n: DEFAULT_TOP_N,
+        });
+
+        // 購読者がいなくてもエラーにはしない。TUI を使わない運転が通常。
+        let _ = self.status_tx.send(snapshot);
+    }
+
+    /// 最新の [`StatusSnapshot`] を購読する。
+    ///
+    /// TUI と status ソケットの両方がこれを使う。どちらも「最新の状態」だけを
+    /// 必要とするので、途中の値を取りこぼしても支障はない。
+    pub fn status_rx(&self) -> watch::Receiver<StatusSnapshot> {
+        self.status_tx.subscribe()
     }
 
     /// Run ticks until the cancellation token is triggered. Handles autosave.
@@ -580,6 +692,10 @@ mod tests {
         async fn execute(&self, _plan: &PrefetchPlan, _stores: &Stores) -> PrefetchReport {
             self.record();
             PrefetchReport::default()
+        }
+
+        fn name(&self) -> &'static str {
+            "recording"
         }
     }
 
