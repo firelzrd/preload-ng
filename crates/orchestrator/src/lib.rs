@@ -24,8 +24,9 @@ pub use observation::{CompositeScanner, FanotifySource};
 pub use persistence::{NoopRepository, SqliteRepository, StateRepository, StoresSnapshot};
 pub use prediction::{MarkovPredictor, Prediction, PredictionSummary, Predictor};
 pub use prefetch::{
-    GreedyPrefetchPlanner, MadvisePrefetcher, NoopPrefetcher, PrefetchPlan, PrefetchPlanner,
-    PrefetchReport, Prefetcher, ReadPrefetcher, ReadaheadPrefetcher, ResidencyCache,
+    ConcurrentPrefetcher, FetchStrategy, GreedyPrefetchPlanner, MadviseStrategy, NoopPrefetcher,
+    PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher, ReadStrategy, ReadaheadStrategy,
+    ResidencyCache,
 };
 
 pub use clock::{Clock, SystemClock};

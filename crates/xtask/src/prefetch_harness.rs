@@ -8,8 +8,8 @@ use anyhow::{Result, bail};
 use config::PrefetchBackend;
 use orchestrator::domain::MapSegment;
 use orchestrator::prefetch::{
-    MadvisePrefetcher, PrefetchPlan, PrefetchReport, Prefetcher, ReadPrefetcher,
-    ReadaheadPrefetcher,
+    ConcurrentPrefetcher, MadviseStrategy, PrefetchPlan, PrefetchReport, Prefetcher, ReadStrategy,
+    ReadaheadStrategy,
 };
 use orchestrator::stores::Stores;
 use std::path::{Path, PathBuf};
@@ -32,11 +32,17 @@ pub fn backend_name(backend: &PrefetchBackend) -> &'static str {
 
 pub fn build_prefetcher(backend: &PrefetchBackend, concurrency: usize) -> Box<dyn Prefetcher> {
     match backend {
-        PrefetchBackend::Readahead => Box::new(ReadaheadPrefetcher::new(concurrency)),
-        PrefetchBackend::Madvise => Box::new(MadvisePrefetcher::new(concurrency)),
+        PrefetchBackend::Readahead => {
+            Box::new(ConcurrentPrefetcher::new(ReadaheadStrategy, concurrency))
+        }
+        PrefetchBackend::Madvise => {
+            Box::new(ConcurrentPrefetcher::new(MadviseStrategy, concurrency))
+        }
         // `Auto` は起動時にどれかを選ぶだけで、それ自体の実装はない。ベンチで
         // 名指しされたら read に落とすのではなく、選択の対象外だと明示する。
-        PrefetchBackend::Read | PrefetchBackend::Auto => Box::new(ReadPrefetcher::new(concurrency)),
+        PrefetchBackend::Read | PrefetchBackend::Auto => {
+            Box::new(ConcurrentPrefetcher::new(ReadStrategy, concurrency))
+        }
     }
 }
 
