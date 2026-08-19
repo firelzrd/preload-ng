@@ -13,6 +13,23 @@
 //! 起動の完了は「プロセスが終了するまで」で測る。対象は `--version` のように
 //! すぐ終わるモードで起動するが、それでも本体と全共有ライブラリはページフォルト
 //! で読み込まれるので、コールドスタートの I/O コストの代理として妥当。
+//!
+//! # 冷やしきれない部分がある
+//!
+//! `drop_caches` の直後でも、libc・ld-linux のようにシステム全体で共有される
+//! ライブラリは数マイクロ秒で戻ってくる。計測機構自身（`sync`・`sysctl`・`sudo`・
+//! この xtask）がそれらをリンクしているため、drop した瞬間に再フォルトされる。
+//! 実測では `/usr/bin/ls` の依存のうち本体だけが 0%、libc は 92%、ld-linux は
+//! 100% 常駐のままだった。
+//!
+//! これは計測の不備ではなく、**現実の記述**である。稼働中のシステムで `ls` を
+//! 起動するとき libc は常に載っているので、prefetch は `ls` の起動を速くできない。
+//! したがって冷却できないことを失敗にせず、**各試行で実際にどこまで冷えたかを
+//! 測って結果に併記する**。冷えなかった対象は「prefetch の効果がない」ではなく
+//! 「prefetch に出番がない」対象として読むべきで、その区別がつくよう cold 列を出す。
+//!
+//! 意味のある差が出るのは、大きく専有的な依存を持つアプリ（ブラウザ、IDE、
+//! 画像処理系）である。
 
 use crate::cache;
 use crate::prefetch_harness::{Corpus, build_prefetcher, shared_object_closure};
@@ -76,11 +93,20 @@ fn accepts_version_flag(binary: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// これ以上常駐していると「冷えた計測」とは呼べない、という目安。
+///
+/// 超えていても計測は続ける（超えること自体が知見なので）。表示で区別できれば
+/// よく、止める理由にはならない。
+const MEANINGFULLY_COLD: f64 = 0.50;
+
 #[derive(Debug, Clone)]
 pub struct TargetResult {
     pub name: String,
     pub files: usize,
     pub bytes: u64,
+    /// `drop_caches` 直後に実際どこまで冷えたか。共有ライブラリは戻ってくるので
+    /// 0 にはならない。
+    pub achieved_cold: Summary,
     pub cold_wall: Summary,
     pub cold_majflt: Summary,
     pub preheated_wall: Summary,
@@ -96,6 +122,36 @@ impl TargetResult {
     /// 差がノイズを超えているか。
     pub fn significant(&self) -> bool {
         self.cold_wall.differs_from(&self.preheated_wall)
+    }
+
+    /// 「冷えた状態からの起動」を実際に測れたか。
+    pub fn was_cold(&self) -> bool {
+        self.achieved_cold.median < MEANINGFULLY_COLD
+    }
+
+    /// 結果をどう読むべきか。
+    ///
+    /// 「冷えきらなかった」は効果の有無とは別の軸である。冷えなかった分だけ
+    /// cold 側が実際より速く出るので、速度向上は**過小評価**になる。実測でも
+    /// `ls` は 85% が常駐したままでなお 5.28 倍速くなった。「出番がない」とは
+    /// 言えないので、効果の判定とは分けて表示する。
+    pub fn verdict(&self) -> &'static str {
+        let effect = if !self.significant() {
+            "within noise"
+        } else if self.preheated_wall.median < self.cold_wall.median {
+            "faster"
+        } else {
+            "slower"
+        };
+
+        match (self.was_cold(), effect) {
+            (true, effect) => effect,
+            // 冷えきらなかった場合、真のコールドスタートはもっと遅いはずなので、
+            // ここに出ている速度向上は下限。
+            (false, "faster") => "faster (lower bound)",
+            (false, "within noise") => "within noise (partly warm)",
+            (false, _) => "slower (partly warm)",
+        }
     }
 }
 
@@ -123,18 +179,21 @@ pub async fn run(
         let mut cold_majflt = Vec::with_capacity(trials);
         let mut preheated_wall = Vec::with_capacity(trials);
         let mut preheated_majflt = Vec::with_capacity(trials);
+        let mut achieved_cold = Vec::with_capacity(trials);
 
         for _ in 0..trials {
             // --- cold ---
             cache::drop_caches()?;
-            cache::assert_cold(&corpus.paths, cache::COLD_THRESHOLD)?;
+            // 冷えきらないことを失敗にしない。libc のような共有ライブラリは計測
+            // 機構自身が即座に再フォルトするので 0 にはならない。どこまで冷えたかを
+            // 測って結果に併記し、読み手が判断できるようにする。
+            achieved_cold.push(cache::weighted_residency(&corpus.paths)?);
             let (wall, majflt) = time_run(target)?;
             cold_wall.push(wall);
             cold_majflt.push(majflt as f64);
 
             // --- preheated ---
             cache::drop_caches()?;
-            cache::assert_cold(&corpus.paths, cache::COLD_THRESHOLD)?;
             let prefetcher = build_prefetcher(&PrefetchBackend::Readahead, concurrency);
             let _ = corpus.prefetch_with(prefetcher.as_ref()).await;
             // 非同期バックエンドの読み込み完了を待ってから起動する。待たずに
@@ -153,6 +212,7 @@ pub async fn run(
                 .unwrap_or_else(|| target.binary.display().to_string()),
             files: corpus.paths.len(),
             bytes: corpus.total_bytes,
+            achieved_cold: Summary::from_samples(&achieved_cold).expect("trials >= 1"),
             cold_wall: Summary::from_samples(&cold_wall).expect("trials >= 1"),
             cold_majflt: Summary::from_samples(&cold_majflt).expect("trials >= 1"),
             preheated_wall: Summary::from_samples(&preheated_wall).expect("trials >= 1"),
@@ -205,10 +265,11 @@ fn children_majflt() -> i64 {
 pub fn render(results: &[TargetResult]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<16} {:>6} {:>10} {:>11} {:>11} {:>9} {:>11} {:>11}  {}\n",
+        "{:<14} {:>5} {:>11} {:>9} {:>10} {:>10} {:>8} {:>9} {:>9}  {}\n",
         "target",
         "files",
         "bytes",
+        "resident",
         "cold (ms)",
         "warm (ms)",
         "speedup",
@@ -216,7 +277,7 @@ pub fn render(results: &[TargetResult]) -> String {
         "warm flt",
         "verdict",
     ));
-    out.push_str(&"-".repeat(112));
+    out.push_str(&"-".repeat(118));
     out.push('\n');
 
     for r in results {
@@ -225,23 +286,31 @@ pub fn render(results: &[TargetResult]) -> String {
             None => "n/a".to_string(),
         };
         out.push_str(&format!(
-            "{:<16} {:>6} {:>10} {:>11.1} {:>11.1} {:>9} {:>11.0} {:>11.0}  {}\n",
+            "{:<14} {:>5} {:>11} {:>8.0}% {:>10.1} {:>10.1} {:>8} {:>9.0} {:>9.0}  {}\n",
             r.name,
             r.files,
             r.bytes,
+            // 実際にどこまで冷やせたか。100% に近いものは prefetch の出番がない。
+            r.achieved_cold.median * 100.0,
             r.cold_wall.median * 1000.0,
             r.preheated_wall.median * 1000.0,
             speedup,
             r.cold_majflt.median,
             r.preheated_majflt.median,
-            // ノイズを超えない差を「改善」と書かない。
-            if r.significant() {
-                "significant"
-            } else {
-                "within noise"
-            },
+            r.verdict(),
         ));
     }
+
+    if results.iter().any(|r| !r.was_cold()) {
+        out.push_str(
+            "\nThe `resident` column is how much of the closure was still cached when the \"cold\" \n\
+             side was measured. libc and ld-linux cannot be evicted here: the measurement \n\
+             machinery itself (sudo, sysctl, this harness) re-faults them within microseconds \n\
+             of the drop. Where that fraction is high the cold timing is optimistic, so the \n\
+             speedup shown is a lower bound on a genuinely cold start — hence \"lower bound\".\n",
+        );
+    }
+
     out
 }
 
@@ -260,10 +329,15 @@ mod tests {
     }
 
     fn result(cold: f64, warm: f64, mad: f64) -> TargetResult {
+        result_with_residency(cold, warm, mad, 0.02)
+    }
+
+    fn result_with_residency(cold: f64, warm: f64, mad: f64, resident: f64) -> TargetResult {
         TargetResult {
             name: "test".into(),
             files: 10,
             bytes: 1024,
+            achieved_cold: summary(resident, 0.0),
             cold_wall: summary(cold, mad),
             cold_majflt: summary(500.0, 10.0),
             preheated_wall: summary(warm, mad),
@@ -291,6 +365,51 @@ mod tests {
         let r = result(0.100, 0.0, 0.001);
         assert_eq!(r.speedup(), None);
         assert!(render(std::slice::from_ref(&r)).contains("n/a"));
+    }
+
+    #[test]
+    fn a_partly_warm_run_reports_its_speedup_as_a_lower_bound() {
+        // 実測で `ls` は 85% が常駐したままでも 5.28 倍速くなった。冷えなかった
+        // ことを「効果なし」と読ませてはいけない。冷えなかった分 cold 側が
+        // 速く出るので、真の値はこれ以上になる。
+        let r = result_with_residency(0.010, 0.002, 0.0005, 0.85);
+        assert!(!r.was_cold());
+        assert_eq!(r.verdict(), "faster (lower bound)");
+
+        let table = render(std::slice::from_ref(&r));
+        assert!(table.contains("lower bound"), "{table}");
+        assert!(
+            table.contains("re-faults them within microseconds"),
+            "理由が読める形で書かれていること\n{table}"
+        );
+    }
+
+    #[test]
+    fn a_partly_warm_run_with_no_effect_is_still_marked_partly_warm() {
+        let r = result_with_residency(0.010, 0.010, 0.002, 0.85);
+        assert_eq!(r.verdict(), "within noise (partly warm)");
+    }
+
+    #[test]
+    fn a_genuinely_cold_target_is_judged_on_its_timings() {
+        let faster = result_with_residency(0.100, 0.025, 0.001, 0.03);
+        assert!(faster.was_cold());
+        assert_eq!(faster.verdict(), "faster");
+
+        let noisy = result_with_residency(0.100, 0.098, 0.010, 0.03);
+        assert_eq!(noisy.verdict(), "within noise");
+
+        let regressed = result_with_residency(0.025, 0.100, 0.001, 0.03);
+        assert_eq!(regressed.verdict(), "slower");
+    }
+
+    #[test]
+    fn the_residency_note_is_omitted_when_every_target_was_cold() {
+        let table = render(&[result_with_residency(0.1, 0.05, 0.001, 0.02)]);
+        assert!(
+            !table.contains("lower bound"),
+            "不要な注記で表を埋めない\n{table}"
+        );
     }
 
     #[test]

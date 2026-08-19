@@ -67,6 +67,22 @@ enum Commands {
         concurrency: usize,
     },
 
+    /// Report page-cache residency for the given files.
+    ///
+    /// A diagnostic, not a benchmark. Useful for answering "why did the cold
+    /// assertion fail?" without guessing. Needs no root.
+    Residency {
+        /// Files to inspect. With `--closure`, each is treated as a binary and
+        /// its shared-library closure is inspected instead.
+        paths: Vec<PathBuf>,
+        /// Expand each path into its ldd closure.
+        #[arg(long)]
+        closure: bool,
+        /// Drop the page cache first (needs root).
+        #[arg(long)]
+        drop_caches: bool,
+    },
+
     #[command(subcommand)]
     Bench(BenchCommands),
 }
@@ -130,8 +146,58 @@ async fn main() -> Result<()> {
             concurrency,
             target,
         }) => bench_startup(trials, concurrency, &target, &cli.results_dir).await,
+        Commands::Residency {
+            paths,
+            closure,
+            drop_caches,
+        } => residency(&paths, closure, drop_caches),
         Commands::Bench(BenchCommands::Compare { before, after }) => compare(&before, &after),
     }
+}
+
+fn residency(paths: &[PathBuf], expand_closure: bool, drop_first: bool) -> Result<()> {
+    if paths.is_empty() {
+        bail!("give at least one path");
+    }
+
+    let mut targets = Vec::new();
+    for path in paths {
+        if expand_closure {
+            targets.extend(prefetch_harness::shared_object_closure(path)?);
+        } else {
+            targets.push(path.clone());
+        }
+    }
+    targets.sort();
+    targets.dedup();
+
+    if drop_first {
+        cache::drop_caches()?;
+    }
+
+    println!("{:>8} {:>12}  path", "resident", "size");
+    println!("{}", "-".repeat(78));
+    for target in &targets {
+        match cache::residency_pages(target) {
+            Ok((resident, total)) => {
+                let pct = if total == 0 {
+                    100.0
+                } else {
+                    resident as f64 / total as f64 * 100.0
+                };
+                println!(
+                    "{pct:7.1}% {:>11} KiB  {}",
+                    total * cache::page_size() / 1024,
+                    target.display()
+                );
+            }
+            Err(err) => println!("{:>8} {:>12}  {}: {err}", "err", "", target.display()),
+        }
+    }
+
+    let overall = cache::weighted_residency(&targets)?;
+    println!("\nweighted overall: {:.1}%", overall * 100.0);
+    Ok(())
 }
 
 fn gate() -> Result<()> {
