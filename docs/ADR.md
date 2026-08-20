@@ -291,3 +291,51 @@ usage-frequency floor, and the residency check does the real filtering. That
 configuration was always degraded — fanotify genuinely cannot report what is
 running — but this makes the degradation total rather than partial, and it is
 better to be honestly blind than confidently wrong.
+
+
+## Addendum: Why a Running Executable Still Scores Zero (Measured, Rejected)
+
+After `ExeSeen` learned to carry an origin, settled recall reached 63-67% with
+precision at 100%. The files still not being warmed were checked by name via
+`AccuracyView::top_uncovered`, and they had a clear shape: `libdl.so.2` and
+`libpthread.so.0` (14 KB and 21 KB glibc stubs, shared by 13 executables), and
+the `pyenv` shim scripts — all opened by `/usr/bin/bash`, which is always
+running. A running executable scores zero, so its maps are never candidates.
+
+The obvious move is to drop that rule and let the `mincore` residency check do
+the filtering, since it answers the question precisely rather than by proxy.
+That was tried and measured:
+
+|                  | rule kept        | rule dropped |
+|------------------|------------------|--------------|
+| settled recall   | 63.8% / 67.2%    | 88.7%        |
+| precision        | 100%             | **5.8%**     |
+| candidates/round | 42-45            | 6041         |
+| tick time        | ~20 ms           | 33-125 ms    |
+| maps prefetched  | 171              | 11681        |
+
+Rejected. 11681 maps warmed to serve 673 opens is 94% waste, and the candidate
+set has to be scored and sorted every tick — the cost `ResidencyCache` was
+introduced to remove comes straight back.
+
+The rule stands, and the residual gap is understood rather than fixed:
+
+- **A file opened for the first time cannot be predicted.** Over a 12-round
+  benchmark this alone caps recall near 11/12.
+- **Files opened by an always-running program are unreachable.** This is where
+  the remaining named misses live.
+
+A targeted version of the rejected change would help the second case without
+the first case's cost: for a *running* executable, maps observed via
+`proc_maps` really are resident (the process has them mapped), but maps
+observed via `file_open` are not — the process read them at some point and they
+may have been evicted since. Scoring only the `file_open` edges of running
+executables would reach the pyenv shims without dragging in every mapped page
+of every running process.
+
+Not built. It requires a per-edge origin in `ExeMapIndex` and breaks the clean
+`exe score -> map score` factorisation, because one executable would then need
+two scores depending on the edge. The named misses account for roughly a fifth
+of the remaining gap, so the estimated payoff is single-digit recall for a
+structural change to the model's core. Recorded here so the trade-off does not
+have to be rediscovered.
