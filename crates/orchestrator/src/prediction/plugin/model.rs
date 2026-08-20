@@ -54,6 +54,16 @@ pub struct PluginModelConfig {
     /// これは tick 全体の予算を予測モデルが食い潰さないための上限であって、
     /// プラグインの応答時間の目安ではない。
     pub timeout: Duration,
+    /// 起動して `ready` が返るまで待つ上限。
+    ///
+    /// [`timeout`](Self::timeout) と**別の量**。応答待ちは毎サイクル発生する
+    /// 予算だが、起動待ちはプラグインが落ちたときだけの一度きり。同じ値を
+    /// 共有させると、応答の予算を絞るほど起動しにくくなる — インタプリタ系の
+    /// プラグインは import だけで応答予算を超えうる。
+    ///
+    /// 既定は `timeout` と同じにしてある。ここを長くすると、その分だけ tick が
+    /// 止まる（起動待ちは tick の中で同期的に行われる）。
+    pub ready_timeout: Duration,
 }
 
 /// どの予測モデルが実際に動いているか。
@@ -411,7 +421,7 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
 
     // ready を待つ。ここで待つのは、版の不一致を最初の tick より前に検出する
     // ため。来なければ起動失敗として扱う。
-    let name = match rx.recv_timeout(config.timeout) {
+    let name = match rx.recv_timeout(config.ready_timeout) {
         Ok(PluginMessage::Ready { name, protocol }) if protocol == PROTOCOL_VERSION => name,
         Ok(PluginMessage::Ready { protocol, .. }) => {
             reap(child);
@@ -570,17 +580,24 @@ mod tests {
             args: Vec::new(),
             drop_to: None,
             timeout: Duration::from_millis(timeout_ms),
+            // 起動待ちは応答待ちと別にたっぷり取る。テストは並列に走るので、
+            // シェルの起動が数百 ms かかることがある。ここを応答待ちと共有すると
+            // 「応答が来ない」を検証したいテストが「起動が間に合わない」で
+            // 落ちる（実際に落ちた）。
+            ready_timeout: Duration::from_secs(10),
         }
     }
 
-    /// 与えた本体でシェルスクリプトのプラグインを作る。
-    fn script(dir: &std::path::Path, body: &str) -> PluginModelConfig {
-        let path = dir.join("predictor.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
-        let mut config = config(path.to_str().unwrap(), 3000);
+    /// 与えた本体をシェルに渡すプラグインを作る。
+    ///
+    /// スクリプトを**ファイルに書かない**。書いた直後に exec すると、他スレッドの
+    /// `fork` がその書き込み用 fd を継承している窓で `ETXTBSY` になる。テストが
+    /// 並列に走るとこれを踏み、「応答が来ない」を検証したいテストが
+    /// 「起動できなかった」で落ちる（実際に 10 回に 1 回ほど落ちた）。
+    /// `sh -c` に渡せばファイルが介在せず、競合そのものが消える。
+    fn script(_dir: &std::path::Path, body: &str) -> PluginModelConfig {
+        let mut config = config("/bin/sh", 3000);
+        config.args = vec!["-c".to_string(), body.to_string()];
         config.timeout = Duration::from_secs(3);
         config
     }
@@ -652,8 +669,9 @@ sleep 300"#,
         let scores = tick(&mut predictor, ctx(&stores, &ModelDelta::default())).exe_scores;
         let id = stores.exes.id_by_key(&ExeKey::new("/usr/bin/a")).unwrap();
         assert_eq!(scores.get(&id).copied().map(f16::to_f32), Some(0.25));
-        assert_eq!(predictor.status().timeouts, 1);
-        assert_eq!(predictor.status().fallbacks, 1);
+        let status = predictor.status();
+        assert_eq!(status.timeouts, 1, "status={status:?} model={predictor:?}");
+        assert_eq!(status.fallbacks, 1, "status={status:?}");
     }
 
     #[test]

@@ -8,6 +8,13 @@ pub struct PrefetchPlan {
     pub maps: Vec<MapId>,
     pub total_bytes: u64,
     pub budget_bytes: u64,
+    /// 既に常駐していると分かっていて、計画から外したマップ。
+    ///
+    /// 精度計測が「温め損ねた」と「温める必要が無かった」を取り違えないために
+    /// 要る。この区別が無いと、常駐判定という**正しい最適化が自分の recall を
+    /// 下げる**。実測では取りこぼし上位が `libc.so.6` や `/etc/ld.so.cache` に
+    /// なり、それらは温め損ねたのではなく常駐を確認済みのものだった。
+    pub skipped_resident: Vec<MapId>,
 }
 
 impl PrefetchPlan {

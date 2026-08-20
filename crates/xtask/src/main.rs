@@ -398,8 +398,17 @@ fn bench_accuracy(
         socket,
         rounds,
         apps: targets.iter().map(|t| t.binary.clone()).collect(),
-        // cycle より長く待たないと、周回のあいだに tick が挟まらない。
-        settle: std::time::Duration::from_secs(cycle + 1),
+        // **2 サイクル分待つ。** 1 サイクル + 1 秒では足りない。
+        //
+        // アプリが終了した直後の tick では、fanotify が観測した open のせいで
+        // その exe は「実行中」として記帳される。実行中の exe はスコア 0 なので
+        // （既にメモリに載っているという前提）、その map は候補にならない。
+        // 次の tick で初めて「停止した」と分かり、そこで温める対象になる。
+        //
+        // 1 サイクルしか待たないと、その 2 つ目の tick が周回のあいだに入らない。
+        // モデルに予測する隙を与えないまま次の周回を始めることになり、
+        // 「予測が当たらない」ではなく「予測する機会が無い」を測ってしまう。
+        settle: std::time::Duration::from_secs(cycle * 2 + 1),
     })?;
 
     print!("{}", bench::accuracy::render(&outcome));

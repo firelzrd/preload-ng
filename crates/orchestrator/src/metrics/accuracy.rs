@@ -92,6 +92,13 @@ pub struct AccuracyView {
     pub wasted_bytes: u64,
     /// tick ごとの precision。TUI のスパークライン用に古い順で並ぶ。
     pub precision_history: Vec<f32>,
+    /// 温められなかった open のうち、回数の多いものから数件。
+    ///
+    /// recall が低いとき、**分母の中身を見ずに改善はできない**。開かれているのが
+    /// ログやキャッシュの一時ファイルなら、それは prefetch が取り逃しているので
+    /// はなく、そもそも prefetch の対象になりようがない。追いかける価値のある
+    /// 取りこぼしと、metric の雑音とを見分けるための欄。
+    pub top_uncovered: Vec<(std::path::PathBuf, u64)>,
 }
 
 impl Default for AccuracyView {
@@ -107,6 +114,7 @@ impl Default for AccuracyView {
             io_performed: false,
             wasted_bytes: 0,
             precision_history: Vec::new(),
+            top_uncovered: Vec::new(),
         }
     }
 }
@@ -125,6 +133,13 @@ struct Entry {
 struct Batch {
     scan_id: u64,
     entries: FxHashMap<Arc<Path>, Entry>,
+    /// 既に常駐していたので計画から外したパス。
+    ///
+    /// recall の照合には使うが、precision の分母には**入れない**。温めていない
+    /// ものを「温めて当たった」と数えるのは誤りだが、「温め損ねた」と数えるのも
+    /// 同じくらい誤り。開かれた時点でページキャッシュに載っていたのだから、
+    /// 利用者から見た結果は当たりと変わらない。
+    resident: FxHashSet<Arc<Path>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -147,7 +162,20 @@ pub struct AccuracyTracker {
     available: bool,
     /// 一度でも実 I/O を行う prefetcher で記録したか。
     io_performed: bool,
+    /// 温まっていなかった適格 open の回数。パスごと。
+    ///
+    /// 見かけたパスをすべて覚えると、ブラウザのキャッシュのように毎回名前が
+    /// 変わるものでいくらでも増える。上限に達したら新しいパスは足さず、既に
+    /// 数えているものだけ数え続ける。上位を知るのが目的なので、頻出するものは
+    /// 上限に達する前に入っている。
+    uncovered: FxHashMap<Arc<Path>, u64>,
 }
+
+/// [`AccuracyTracker::uncovered`] が覚えるパスの上限。
+const MAX_UNCOVERED_PATHS: usize = 4096;
+
+/// 報告する件数。
+const TOP_UNCOVERED: usize = 12;
 
 impl AccuracyTracker {
     pub fn new(config: Config) -> Self {
@@ -159,6 +187,7 @@ impl AccuracyTracker {
             previous_paths: FxHashSet::default(),
             available: false,
             io_performed: false,
+            uncovered: FxHashMap::default(),
         }
     }
 
@@ -181,14 +210,16 @@ impl AccuracyTracker {
     /// `io_performed` は prefetcher が実際にディスクを読むかどうか
     /// （[`Prefetcher::performs_io`](crate::prefetch::Prefetcher::performs_io)）。
     /// false の場合も予測の当否は記録するが、無駄バイトは計上しない。
-    pub fn record_prefetch<I>(
+    pub fn record_prefetch<I, R>(
         &mut self,
         scan_id: u64,
         planned: I,
+        skipped_resident: R,
         failed: &FxHashSet<Arc<Path>>,
         io_performed: bool,
     ) where
         I: IntoIterator<Item = (Arc<Path>, u64)>,
+        R: IntoIterator<Item = Arc<Path>>,
     {
         self.io_performed |= io_performed;
 
@@ -216,7 +247,11 @@ impl AccuracyTracker {
         }
 
         self.previous_paths = paths;
-        self.live.push_back(Batch { scan_id, entries });
+        self.live.push_back(Batch {
+            scan_id,
+            entries,
+            resident: skipped_resident.into_iter().collect(),
+        });
         self.expire(scan_id);
     }
 
@@ -237,11 +272,20 @@ impl AccuracyTracker {
                     entry.hit = true;
                     found = true;
                 }
+                // 温めなかったが常駐は確認済み。開かれたときキャッシュに載って
+                // いたので、利用者から見た結果は当たりと同じ。
+                if batch.resident.contains(&path) {
+                    found = true;
+                }
             }
             if is_eligible {
                 eligible += 1;
                 if found {
                     covered += 1;
+                } else if let Some(count) = self.uncovered.get_mut(&path) {
+                    *count += 1;
+                } else if self.uncovered.len() < MAX_UNCOVERED_PATHS {
+                    self.uncovered.insert(path, 1);
                 }
             }
         }
@@ -297,6 +341,15 @@ impl AccuracyTracker {
             .iter()
             .fold((0u64, 0u64), |(e, c), (ee, cc)| (e + ee, c + cc));
 
+        let mut top_uncovered: Vec<(std::path::PathBuf, u64)> = self
+            .uncovered
+            .iter()
+            .map(|(path, count)| (path.to_path_buf(), *count))
+            .collect();
+        // 回数の降順。同数はパス順にして、tick ごとに並びが揺れないようにする。
+        top_uncovered.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_uncovered.truncate(TOP_UNCOVERED);
+
         AccuracyView {
             available: self.available,
             io_performed: self.io_performed,
@@ -308,6 +361,7 @@ impl AccuracyTracker {
             eligible_opens,
             wasted_bytes,
             precision_history,
+            top_uncovered,
         }
     }
 }
@@ -342,7 +396,7 @@ mod tests {
         scan_id: u64,
         planned: [(Arc<Path>, u64); N],
     ) {
-        t.record_prefetch(scan_id, planned, &FxHashSet::default(), true);
+        t.record_prefetch(scan_id, planned, [], &FxHashSet::default(), true);
     }
 
     #[test]
@@ -488,8 +542,14 @@ mod tests {
         // 計画は立つが 1 バイトも読まない。読んでいないものを「無駄に読んだ」と
         // 報告するのは誤り。予測の当否は依然として有用なので記録は続ける。
         let mut t = tracker(0, 100);
-        t.record_prefetch(1, [(p("/lib/a.so"), 4096)], &FxHashSet::default(), false);
-        t.record_prefetch(2, [], &FxHashSet::default(), false);
+        t.record_prefetch(
+            1,
+            [(p("/lib/a.so"), 4096)],
+            [],
+            &FxHashSet::default(),
+            false,
+        );
+        t.record_prefetch(2, [], [], &FxHashSet::default(), false);
 
         let v = t.view();
         assert!(!v.io_performed, "I/O をしていないことが分かる");
@@ -500,12 +560,12 @@ mod tests {
     #[test]
     fn io_flag_latches_once_a_real_backend_runs() {
         let mut t = tracker(0, 100);
-        t.record_prefetch(1, [(p("/lib/a.so"), 100)], &FxHashSet::default(), false);
+        t.record_prefetch(1, [(p("/lib/a.so"), 100)], [], &FxHashSet::default(), false);
         assert!(!t.view().io_performed);
 
         // SIGHUP で prefetch を有効に切り替えた場合。
-        t.record_prefetch(2, [(p("/lib/b.so"), 200)], &FxHashSet::default(), true);
-        t.record_prefetch(3, [], &FxHashSet::default(), true);
+        t.record_prefetch(2, [(p("/lib/b.so"), 200)], [], &FxHashSet::default(), true);
+        t.record_prefetch(3, [], [], &FxHashSet::default(), true);
 
         let v = t.view();
         assert!(v.io_performed);
@@ -524,11 +584,12 @@ mod tests {
         t.record_prefetch(
             1,
             [(p("/lib/ok.so"), 100), (p("/lib/denied.so"), 999)],
+            [],
             &failed,
             true,
         );
         t.record_opens([(p("/lib/ok.so"), true)]);
-        t.record_prefetch(2, [], &FxHashSet::default(), true);
+        t.record_prefetch(2, [], [], &FxHashSet::default(), true);
 
         let v = t.view();
         assert_eq!(v.prefetched, 1, "失敗したファイルは判断材料にしない");
@@ -550,5 +611,160 @@ mod tests {
             v.wasted_bytes, 200,
             "一度計画を外れたら次は fresh として再計上する"
         );
+    }
+}
+
+#[cfg(test)]
+mod uncovered_tests {
+    use super::*;
+
+    fn path(s: &str) -> Arc<Path> {
+        Arc::from(Path::new(s))
+    }
+
+    /// 温まらなかった open が、回数の多い順に出ること。
+    ///
+    /// recall だけ見ても、取りこぼしが追う価値のあるものか、ログや一時ファイルの
+    /// ような prefetch の対象外かが分からない。分母の中身を見せる。
+    #[test]
+    fn uncovered_opens_are_reported_most_frequent_first() {
+        let mut tracker = AccuracyTracker::new(Config::default());
+        tracker.set_available(true);
+
+        for _ in 0..5 {
+            tracker.record_opens([(path("/var/log/syslog"), true)]);
+        }
+        for _ in 0..2 {
+            tracker.record_opens([(path("/usr/lib/libfoo.so"), true)]);
+        }
+
+        let view = tracker.view();
+        assert_eq!(view.top_uncovered.len(), 2);
+        assert_eq!(
+            view.top_uncovered[0],
+            (std::path::PathBuf::from("/var/log/syslog"), 5)
+        );
+        assert_eq!(
+            view.top_uncovered[1],
+            (std::path::PathBuf::from("/usr/lib/libfoo.so"), 2)
+        );
+    }
+
+    /// 温まっていた open は取りこぼしに数えない。
+    #[test]
+    fn a_covered_open_is_not_reported_as_uncovered() {
+        let mut tracker = AccuracyTracker::new(Config::default());
+        tracker.set_available(true);
+        tracker.record_prefetch(
+            1,
+            [(path("/usr/lib/libfoo.so"), 1024)],
+            [],
+            &Default::default(),
+            true,
+        );
+        tracker.record_opens([(path("/usr/lib/libfoo.so"), true)]);
+
+        assert!(tracker.view().top_uncovered.is_empty());
+    }
+
+    /// 対象外の open は数えない。分母に入らないものは取りこぼしでもない。
+    #[test]
+    fn an_ineligible_open_is_not_reported() {
+        let mut tracker = AccuracyTracker::new(Config::default());
+        tracker.set_available(true);
+        tracker.record_opens([(path("/proc/self/stat"), false)]);
+        assert!(tracker.view().top_uncovered.is_empty());
+    }
+
+    /// 名前が毎回変わるパスで無限に増えないこと。
+    ///
+    /// ブラウザのキャッシュは開くたびに別名になる。上限を置かないと、
+    /// 診断のための表がメモリを食い続ける。
+    #[test]
+    fn the_table_stops_growing_at_the_cap() {
+        let mut tracker = AccuracyTracker::new(Config::default());
+        tracker.set_available(true);
+        for i in 0..(MAX_UNCOVERED_PATHS + 500) {
+            tracker.record_opens([(path(&format!("/tmp/cache/{i}")), true)]);
+        }
+        assert_eq!(tracker.uncovered.len(), MAX_UNCOVERED_PATHS);
+    }
+
+    /// 上限に達した後も、既に数えているパスは数え続けること。
+    ///
+    /// 上限で完全に止めると、頻出するファイルの回数が過小に出る。
+    #[test]
+    fn known_paths_keep_counting_after_the_cap() {
+        let mut tracker = AccuracyTracker::new(Config::default());
+        tracker.set_available(true);
+        let hot = path("/usr/lib/hot.so");
+        tracker.record_opens([(hot.clone(), true)]);
+        for i in 0..(MAX_UNCOVERED_PATHS + 100) {
+            tracker.record_opens([(path(&format!("/tmp/cache/{i}")), true)]);
+        }
+        tracker.record_opens([(hot.clone(), true)]);
+
+        assert_eq!(tracker.uncovered.get(&hot).copied(), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod resident_tests {
+    use super::*;
+
+    fn path(s: &str) -> Arc<Path> {
+        Arc::from(Path::new(s))
+    }
+
+    /// 常駐と分かって計画から外したファイルの open は取りこぼしではない。
+    ///
+    /// 回帰テスト。プランナは常駐済みのマップを計画から外す（正しい最適化）。
+    /// それを recall の照合対象から漏らしていたため、**最適化が効くほど自分の
+    /// recall が下がった**。実測では取りこぼし上位が `libc.so.6` や
+    /// `/etc/ld.so.cache` になり、それらは温め損ねたのではなく常駐を確認済みの
+    /// ものだった。
+    #[test]
+    fn an_open_of_a_file_known_resident_counts_as_covered() {
+        let mut tracker = AccuracyTracker::new(Config::default());
+        tracker.set_available(true);
+        tracker.record_prefetch(
+            1,
+            [],
+            [path("/usr/lib/libc.so.6")],
+            &FxHashSet::default(),
+            true,
+        );
+        tracker.record_opens([(path("/usr/lib/libc.so.6"), true)]);
+
+        let view = tracker.view();
+        assert_eq!(view.covered_opens, 1, "常駐済みは取りこぼしではない");
+        assert_eq!(view.recall, 1.0);
+        assert!(view.top_uncovered.is_empty());
+    }
+
+    /// ただし precision の分母には入れない。
+    ///
+    /// 温めていないものを「温めて当たった」と数えると、prefetch が何もして
+    /// いなくても precision が 100% になる。
+    #[test]
+    fn a_resident_skip_does_not_count_towards_precision() {
+        let mut tracker = AccuracyTracker::new(Config::default());
+        tracker.set_available(true);
+        tracker.record_prefetch(
+            1,
+            [],
+            [path("/usr/lib/libc.so.6")],
+            &FxHashSet::default(),
+            true,
+        );
+        tracker.record_opens([(path("/usr/lib/libc.so.6"), true)]);
+        // 猶予を過ぎさせて集計へ送る。
+        for scan in 2..10 {
+            tracker.record_prefetch(scan, [], [], &FxHashSet::default(), true);
+        }
+
+        let view = tracker.view();
+        assert_eq!(view.prefetched, 0, "温めていないものを分母に入れない");
+        assert_eq!(view.hits, 0);
     }
 }

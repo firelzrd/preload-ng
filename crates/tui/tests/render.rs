@@ -86,6 +86,7 @@ fn populated_snapshot() -> StatusSnapshot {
             total_bytes: 4 * 1024 * 1024 * 1024,
             fetched_bytes: 512 * 1024 * 1024,
             skipped_cached_bytes: 4 * 1024 * 1024 * 1024 - 512 * 1024 * 1024,
+            skipped_resident_maps: 0,
             failures: 0,
         },
         accuracy: AccuracyView {
@@ -98,8 +99,10 @@ fn populated_snapshot() -> StatusSnapshot {
             covered_opens: 880,
             eligible_opens: 1433,
             wasted_bytes: 412 * 1024 * 1024,
+            top_uncovered: Vec::new(),
             precision_history: vec![0.4, 0.5, 0.62, 0.7, 0.75, 0.78],
         },
+        top_maps: Vec::new(),
         top_exes: vec![
             ScoredExe {
                 path: "/usr/bin/firefox".into(),

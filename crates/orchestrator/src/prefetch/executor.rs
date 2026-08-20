@@ -400,6 +400,7 @@ mod tests {
                 maps,
                 total_bytes: total,
                 budget_bytes: total,
+                skipped_resident: Vec::new(),
             },
         )
     }

@@ -73,12 +73,24 @@ impl PrefetchPlanner for GreedyPrefetchPlanner {
             .map_scores
             .iter()
             .filter(|(_, score)| **score > f16::ZERO)
-            // 既に載っていると分かっているものは計画に入れない。予算が空くだけで
-            // なく、確認の syscall もまるごと省ける。記憶には期限があり、メモリが
-            // 減れば一括で捨てられるので、追い出されたものは戻ってくる。
-            .filter(|(id, _)| !resident.believed_resident(**id, now))
             .map(|(id, score)| (*id, *score))
             .collect();
+
+        // 既に載っていると分かっているものは計画に入れない。予算が空くだけで
+        // なく、確認の syscall もまるごと省ける。記憶には期限があり、メモリが
+        // 減れば一括で捨てられるので、追い出されたものは戻ってくる。
+        //
+        // 外したものは覚えておく。精度計測が「温め損ねた」と「温める必要が
+        // 無かった」を区別できないと、この最適化が自分の recall を下げる。
+        let mut skipped_resident = Vec::new();
+        items.retain(|(id, _)| {
+            if resident.believed_resident(*id, now) {
+                skipped_resident.push(*id);
+                false
+            } else {
+                true
+            }
+        });
         items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
 
         let mut budget_kb = self.available_kb(memstat);
@@ -168,6 +180,7 @@ impl PrefetchPlanner for GreedyPrefetchPlanner {
             maps: selected.into_iter().map(|item| item.id).collect(),
             total_bytes,
             budget_bytes: self.available_kb(memstat) * 1024,
+            skipped_resident,
         }
     }
 }

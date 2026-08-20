@@ -13,6 +13,7 @@ use crate::prediction::{ModelContext, Prediction, PredictionModel};
 use crate::prefetch::{PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher, ResidencyCache};
 use crate::status::{
     DEFAULT_TOP_N, SnapshotInput, StatusSnapshot, TickTimings, build_snapshot, planned_path_sizes,
+    resident_paths,
 };
 use crate::stores::Stores;
 use config::Config;
@@ -256,6 +257,9 @@ impl PreloadEngine {
         self.accuracy.record_prefetch(
             self.scan_id,
             planned_path_sizes(&plan, &self.stores),
+            // 常駐と分かって計画から外したものも渡す。温めなかったが、開かれた
+            // ときキャッシュに載っていたのは確かなので、取りこぼしではない。
+            resident_paths(&plan, &self.stores),
             &failed,
             self.services.prefetcher.performs_io(),
         );
@@ -512,6 +516,16 @@ impl PreloadEngine {
         if let Some(stats) = self.services.admission.stats() {
             info!(?stats, "admission policy stats");
         }
+
+        // 温め損ねているものを名前で出す。recall の数字だけでは、追う価値の
+        // ある取りこぼしなのか、ログや一時ファイルのように prefetch の対象に
+        // なりようがないものなのかが分からない。
+        let accuracy = self.accuracy.view();
+        if accuracy.available && !accuracy.top_uncovered.is_empty() {
+            for (path, count) in &accuracy.top_uncovered {
+                info!(opens = count, path = %path.display(), "not warmed when opened");
+            }
+        }
     }
 
     /// 保存する形を組み立てる。
@@ -740,6 +754,7 @@ mod tests {
                 maps: Vec::new(),
                 total_bytes: 0,
                 budget_bytes: 0,
+                skipped_resident: Vec::new(),
             }
         }
     }

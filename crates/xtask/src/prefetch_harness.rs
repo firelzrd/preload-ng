@@ -67,6 +67,7 @@ impl Corpus {
                 total_bytes,
                 // 予算は使い切る前提。プランナは通さず、与えた集合をそのまま温める。
                 budget_bytes: total_bytes,
+                skipped_resident: Vec::new(),
             },
             stores,
             paths: kept,

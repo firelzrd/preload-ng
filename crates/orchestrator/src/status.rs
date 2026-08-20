@@ -54,6 +54,13 @@ pub struct StatusSnapshot {
     pub prefetch: PrefetchView,
     pub accuracy: AccuracyView,
     pub top_exes: Vec<ScoredExe>,
+    /// スコアの高いマップ。**計画に入る順**そのもの。
+    ///
+    /// 「何を温めようとしているのか」に答える。`top_exes` だけでは、exe の
+    /// スコアが map へどう伝わったかが見えない。取りこぼしの上位
+    /// （[`AccuracyView::top_uncovered`]）と並べて読むと、温め損ねているのが
+    /// 「候補に入っていない」からなのか「予算で切られた」からなのかが分かる。
+    pub top_maps: Vec<ScoredMap>,
     pub admission: Option<AdmissionPolicyStats>,
     /// 情報源ごとの統計。procfs / fanotify / プラグインが同列に並ぶ。
     pub sources: Vec<SourceStats>,
@@ -138,6 +145,12 @@ pub struct PrefetchView {
     /// 「既に載っているもの」に割り当てている。予算は有限なので、その分だけ
     /// まだ冷たい有用なマップが計画から漏れていることになる。
     pub skipped_cached_bytes: u64,
+    /// 既に常駐と分かっていて計画から外した候補の数。
+    ///
+    /// `planned_maps` が 0 でもここが大きいなら、温めるものが無いのではなく
+    /// **もう全部温まっている**。この 2 つを区別できないと、正常な定常状態と
+    /// 予測が働いていない状態が同じに見える。
+    pub skipped_resident_maps: usize,
     pub failures: usize,
 }
 
@@ -147,6 +160,18 @@ pub struct ScoredExe {
     pub score: f32,
     pub maps: usize,
     pub bytes: u64,
+}
+
+/// スコアの付いたマップ 1 件。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScoredMap {
+    pub path: String,
+    pub score: f32,
+    pub bytes: u64,
+    /// この tick の計画に入ったか。
+    ///
+    /// スコアが高いのに入っていないなら、予算か常駐判定で外れている。
+    pub planned: bool,
 }
 
 /// スナップショット生成への入力。
@@ -245,10 +270,12 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
             total_bytes: report.total_bytes,
             fetched_bytes: report.fetched_bytes,
             skipped_cached_bytes: report.skipped_cached_bytes,
+            skipped_resident_maps: plan.skipped_resident.len(),
             failures: report.failures.len(),
         },
         accuracy,
         top_exes: top_scored_exes(stores, prediction, top_n),
+        top_maps: top_scored_maps(stores, prediction, plan, top_n),
         admission,
         sources,
         predictor,
@@ -259,6 +286,43 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
 ///
 /// スコアが同点のときはパスで決める。同点の並びが tick ごとに揺れると TUI の行が
 /// ちらついて読めなくなるため、順序は決定的でなければならない。
+/// スコアの高い map を、計画に入ったかどうかと一緒に返す。
+fn top_scored_maps(
+    stores: &Stores,
+    prediction: &Prediction,
+    plan: &PrefetchPlan,
+    top_n: usize,
+) -> Vec<ScoredMap> {
+    let planned: rustc_hash::FxHashSet<MapId> = plan.maps.iter().copied().collect();
+    let mut scored: Vec<(MapId, f32)> = prediction
+        .map_scores
+        .iter()
+        .filter(|(_, score)| **score > f16::ZERO)
+        .map(|(id, score)| (*id, score.to_f32()))
+        .collect();
+    // スコアの降順。同値はパス順にして、tick ごとに並びが揺れないようにする。
+    scored.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1).then_with(|| {
+            let ap = stores.maps.get(a.0).map(|m| m.path.clone());
+            let bp = stores.maps.get(b.0).map(|m| m.path.clone());
+            ap.cmp(&bp)
+        })
+    });
+    scored
+        .into_iter()
+        .take(top_n)
+        .filter_map(|(id, score)| {
+            let map = stores.maps.get(id)?;
+            Some(ScoredMap {
+                path: map.path.to_string_lossy().into_owned(),
+                score,
+                bytes: map.length,
+                planned: planned.contains(&id),
+            })
+        })
+        .collect()
+}
+
 fn top_scored_exes(stores: &Stores, prediction: &Prediction, top_n: usize) -> Vec<ScoredExe> {
     if top_n == 0 {
         return Vec::new();
@@ -326,6 +390,19 @@ pub fn planned_path_sizes(
     out
 }
 
+/// 常駐と分かって計画から外したマップのパス。
+///
+/// 精度計測が「温め損ねた」と「温める必要が無かった」を区別するために要る。
+pub fn resident_paths(
+    plan: &PrefetchPlan,
+    stores: &Stores,
+) -> Vec<std::sync::Arc<std::path::Path>> {
+    plan.skipped_resident
+        .iter()
+        .filter_map(|id| stores.maps.get(*id).map(|map| map.path.clone()))
+        .collect()
+}
+
 /// 計画に含まれる `MapId` をそのまま返す（テスト用の補助）。
 pub fn planned_ids(plan: &PrefetchPlan) -> &[MapId] {
     &plan.maps
@@ -389,6 +466,7 @@ mod tests {
             maps: Vec::new(),
             total_bytes: 0,
             budget_bytes: 0,
+            skipped_resident: Vec::new(),
         };
         let report = PrefetchReport::default();
 
@@ -408,6 +486,7 @@ mod tests {
             maps: Vec::new(),
             total_bytes: 4096,
             budget_bytes: 8192,
+            skipped_resident: Vec::new(),
         };
         let report = PrefetchReport::default();
 
@@ -452,6 +531,7 @@ mod tests {
             maps: Vec::new(),
             total_bytes: 0,
             budget_bytes: 0,
+            skipped_resident: Vec::new(),
         };
         let report = PrefetchReport::default();
         let snap = build_snapshot(base_input(&stores, &prediction, &plan, &report));
@@ -495,6 +575,7 @@ mod tests {
             maps: Vec::new(),
             total_bytes: 0,
             budget_bytes: 0,
+            skipped_resident: Vec::new(),
         };
         let report = PrefetchReport::default();
 
@@ -526,6 +607,7 @@ mod tests {
             maps: Vec::new(),
             total_bytes: 0,
             budget_bytes: 0,
+            skipped_resident: Vec::new(),
         };
         let report = PrefetchReport::default();
         let snap = build_snapshot(base_input(&stores, &prediction, &plan, &report));
@@ -535,5 +617,108 @@ mod tests {
         assert!(!line.contains('\n'), "NDJSON の 1 行に改行が混ざらないこと");
         let back: StatusSnapshot = serde_json::from_str(&line).expect("deserialize");
         assert_eq!(snap, back);
+    }
+}
+
+#[cfg(test)]
+mod scored_map_tests {
+    use super::*;
+    use crate::domain::{ExeKey, MapSegment};
+
+    /// スコアの高い map が、計画に入ったかどうかと一緒に出ること。
+    ///
+    /// これが無いと「温め損ねているのは候補に入っていないからか、予算で
+    /// 切られたからか」が区別できない。実際、取りこぼし上位が `libc.so.6` に
+    /// なったとき、候補に入っていないのか計画から漏れたのかを判断する手段が
+    /// 無かった。
+    #[test]
+    fn top_maps_show_whether_each_one_made_the_plan() {
+        let mut stores = Stores::default();
+        let exe = stores.ensure_exe(ExeKey::new("/usr/bin/app"));
+        let hot = stores.ensure_map(MapSegment::new("/lib/hot.so", 0, 4096, 0));
+        let cold = stores.ensure_map(MapSegment::new("/lib/cold.so", 0, 8192, 0));
+        stores.attach_map(exe, hot);
+        stores.attach_map(exe, cold);
+
+        let mut prediction = Prediction::default();
+        prediction.map_scores.insert(hot, f16::from_f32(0.9));
+        prediction.map_scores.insert(cold, f16::from_f32(0.1));
+
+        // 予算で hot だけが計画に入った状況。
+        let plan = PrefetchPlan {
+            maps: vec![hot],
+            total_bytes: 4096,
+            budget_bytes: 4096,
+            skipped_resident: Vec::new(),
+        };
+
+        let top = top_scored_maps(&stores, &prediction, &plan, 10);
+        assert_eq!(top.len(), 2, "スコアが正の map はすべて出る");
+        assert_eq!(top[0].path, "/lib/hot.so", "スコアの降順");
+        assert!(top[0].planned, "計画に入ったものは planned");
+        assert_eq!(top[1].path, "/lib/cold.so");
+        assert!(!top[1].planned, "計画から漏れたものは planned でない");
+        assert_eq!(top[1].bytes, 8192);
+    }
+
+    /// スコア 0 の map は出さない。候補ですらないものを並べても読めない。
+    #[test]
+    fn maps_scoring_zero_are_left_out() {
+        let mut stores = Stores::default();
+        let exe = stores.ensure_exe(ExeKey::new("/usr/bin/app"));
+        let map = stores.ensure_map(MapSegment::new("/lib/x.so", 0, 4096, 0));
+        stores.attach_map(exe, map);
+
+        let mut prediction = Prediction::default();
+        prediction.map_scores.insert(map, f16::ZERO);
+
+        assert!(top_scored_maps(&stores, &prediction, &PrefetchPlan::empty(), 10).is_empty());
+    }
+
+    /// 常駐と分かって外した数が出ること。
+    ///
+    /// `planned_maps` が 0 でもここが大きいなら、温めるものが無いのではなく
+    /// もう全部温まっている。区別できないと、正常な定常状態と予測が働いて
+    /// いない状態が同じに見える。
+    #[test]
+    fn the_view_reports_how_many_candidates_were_already_warm() {
+        let mut stores = Stores::default();
+        let exe = stores.ensure_exe(ExeKey::new("/usr/bin/app"));
+        let warm = stores.ensure_map(MapSegment::new("/lib/warm.so", 0, 4096, 0));
+        stores.attach_map(exe, warm);
+
+        let prediction = Prediction::default();
+        let plan = PrefetchPlan {
+            maps: Vec::new(),
+            total_bytes: 0,
+            budget_bytes: 1024,
+            skipped_resident: vec![warm],
+        };
+        let report = PrefetchReport::default();
+        let snap = build_snapshot(SnapshotInput {
+            scan_id: 1,
+            uptime: std::time::Duration::from_secs(1),
+            cycle: std::time::Duration::from_secs(20),
+            backend: "readahead",
+            stores: &stores,
+            prediction: &prediction,
+            plan: &plan,
+            report: &report,
+            memstat: None,
+            timings: TickTimings::default(),
+            accuracy: AccuracyView::default(),
+            admission: None,
+            sources: Vec::new(),
+            predictor: None,
+            model_entries: Some(0),
+            new_exes: 0,
+            new_maps: 0,
+            gone_exes: 0,
+            gone_maps: 0,
+            top_n: DEFAULT_TOP_N,
+        });
+
+        assert_eq!(snap.prefetch.planned_maps, 0);
+        assert_eq!(snap.prefetch.skipped_resident_maps, 1);
     }
 }

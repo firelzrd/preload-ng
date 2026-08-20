@@ -19,6 +19,7 @@ async fn prefetcher_reports_failures_for_missing_file() {
         maps: vec![map_id],
         total_bytes: 4096,
         budget_bytes: 4096,
+        skipped_resident: Vec::new(),
     };
 
     let prefetcher = ConcurrentPrefetcher::new(ReadStrategy, 1);

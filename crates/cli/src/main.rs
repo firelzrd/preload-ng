@@ -390,6 +390,8 @@ fn build_model(config: &Config) -> Box<dyn PredictionModel + Send> {
             args: spec.args.clone(),
             drop_to,
             timeout,
+            // 起動待ちも同じ値。長くすると、その分だけ tick が止まる。
+            ready_timeout: timeout,
         },
         markov,
     ))
