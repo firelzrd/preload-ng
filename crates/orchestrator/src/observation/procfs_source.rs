@@ -218,6 +218,8 @@ impl ObservationSource for ProcfsSource {
                 events.push(ObservationEvent::ExeSeen {
                     path: exe_path.clone(),
                     pid,
+                    // /proc に居るのだから、今このプロセスは存在する。
+                    origin: ObservationOrigin::ProcMaps,
                 });
 
                 // Rescan maps periodically.
@@ -258,6 +260,8 @@ impl ObservationSource for ProcfsSource {
                 events.push(ObservationEvent::ExeSeen {
                     path: exe_path.clone(),
                     pid,
+                    // /proc に居るのだから、今このプロセスは存在する。
+                    origin: ObservationOrigin::ProcMaps,
                 });
 
                 let maps = Self::scan_maps(&process, &exe_path, time, &mut events, &mut warnings);

@@ -256,3 +256,38 @@ Implications:
 - `counts.gone_exes` / `counts.gone_maps` report each tick's evictions, and a
   non-zero sweep logs at `info!`. A model that never reports evictions is a
   model that is still only growing.
+
+
+## Addendum: An Observation Source Says What It Can See, Not What It Means
+
+`ObservationEvent::MapSeen` has carried an `origin` since fanotify was added,
+because "this file is mapped" (`proc_maps`) and "this file was just opened"
+(`file_open`) are different claims and only the latter can confirm a prefetch
+hit. `ExeSeen` had no such field, and every one of them set
+`Exe::running = true`.
+
+That was wrong for fanotify. Its `ExeSeen` means "this executable opened a file
+during the observation window" — the process may already be gone; `git
+--version` lives about five milliseconds. A running executable scores zero, on
+the assumption that a live process implies its files are in memory, so marking
+short-lived programs as running meant they were **never prefetched** — and
+short-lived, frequently launched programs are precisely what preload exists to
+accelerate.
+
+Decision: `ExeSeen` carries an `origin` like `MapSeen`. Only `proc_maps` sets
+the running flag, because only `/proc` observes existence. Both origins feed
+the active set, whose question — "was this used recently?" — both can answer.
+Plugins keep the origin they declared in `ready`, so a plugin claiming
+`proc_maps` is claiming its observations are of live processes.
+
+Measured with `cargo xtask bench accuracy`: settled recall 38.1% → 63-67% over
+two runs, precision unchanged at 100%, candidates per round 24-25 → 42-45,
+tick time unchanged at ~20 ms.
+
+Implication worth noting: with `doscan = false` and fanotify as the only
+source, nothing is ever marked running, so the Markov chain sees every pair in
+the `Neither` state and learns no transitions. Scoring falls back to the
+usage-frequency floor, and the residency check does the real filtering. That
+configuration was always degraded — fanotify genuinely cannot report what is
+running — but this makes the degradation total rather than partial, and it is
+better to be honestly blind than confidently wrong.

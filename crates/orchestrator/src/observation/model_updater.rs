@@ -4,6 +4,7 @@ use crate::domain::{ExeKey, MapKey};
 use crate::error::Error;
 use crate::observation::{
     AdmissionDecision, AdmissionPolicy, CandidateExe, Completeness, Observation, ObservationEvent,
+    ObservationOrigin,
 };
 use crate::stores::{Forgotten, Stores};
 use config::Config;
@@ -70,6 +71,10 @@ impl ModelUpdater for DefaultModelUpdater {
             FxHashMap::with_capacity_and_hasher(hint, Default::default());
         let mut running_paths: FxHashSet<Arc<Path>> =
             FxHashSet::with_capacity_and_hasher(hint, Default::default());
+        // 出所を問わず観測された exe。活動集合はこちらを使う。「最近使われたか」
+        // には fanotify も答えられる。
+        let mut seen_paths: FxHashSet<Arc<Path>> =
+            FxHashSet::with_capacity_and_hasher(hint, Default::default());
         let mut now = stores.model_time;
 
         for event in observation {
@@ -77,8 +82,19 @@ impl ModelUpdater for DefaultModelUpdater {
                 ObservationEvent::ObsBegin { time, .. } => {
                     now = *time;
                 }
-                ObservationEvent::ExeSeen { path, pid } => {
-                    running_paths.insert(path.clone());
+                // **実行中と記帳するのは `ProcMaps` 由来だけ。** fanotify が言えるのは
+                // 「観測窓の中でこの exe がファイルを開いた」までで、もう終了して
+                // いるかもしれない。それを実行中として扱うと、走っている exe は
+                // スコア 0 なので、**短命で頻繁に走るプログラムほど温まらなく
+                // なる** — prefetch が最も効くはずの相手がそうなる。
+                //
+                // どちらの出所でも exe 自体はモデルに入れる。存在を知ることと、
+                // 今走っているかの判定は別。
+                ObservationEvent::ExeSeen { path, pid, origin } => {
+                    if *origin == ObservationOrigin::ProcMaps {
+                        running_paths.insert(path.clone());
+                    }
+                    seen_paths.insert(path.clone());
                     candidates
                         .entry(path.clone())
                         .or_insert_with(|| CandidateExe::new(path.clone(), *pid));
@@ -142,7 +158,7 @@ impl ModelUpdater for DefaultModelUpdater {
                         stores.attach_map(exe_id, map_id);
                     }
 
-                    if running_paths.contains(&candidate.path) {
+                    if seen_paths.contains(&candidate.path) {
                         active_exe_ids.insert(exe_id);
                     }
                 }

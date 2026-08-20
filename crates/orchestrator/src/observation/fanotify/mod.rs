@@ -146,7 +146,12 @@ impl FanotifyWatcher {
         let mut events = Vec::with_capacity(buf.exes.len() + buf.maps.len());
 
         for (path, pid) in buf.exes {
-            events.push(ObservationEvent::ExeSeen { path, pid });
+            // open を見ただけ。この exe がまだ走っているとは限らない。
+            events.push(ObservationEvent::ExeSeen {
+                path,
+                pid,
+                origin: ObservationOrigin::FileOpen,
+            });
         }
 
         for ((exe_path, file_path), fm) in buf.maps {

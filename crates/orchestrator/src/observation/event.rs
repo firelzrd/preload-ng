@@ -13,6 +13,18 @@ pub enum ObservationEvent {
     ExeSeen {
         path: Arc<Path>,
         pid: u32,
+        /// この観測が何を言っているか。
+        ///
+        /// **`ProcMaps` だけが「今このプロセスが存在する」を意味する。**
+        /// `FileOpen` は「観測窓の中でこの exe がファイルを開いた」であって、
+        /// もう終了しているかもしれない。5ms で終わる `git --version` も
+        /// fanotify から見れば「開いた」であり、それを実行中と記帳すると
+        /// **その tick はスコア 0 になって温められない** — 短命で頻繁に走る
+        /// プログラムこそ prefetch の対象なのに、それが最も温まらなくなる。
+        ///
+        /// 活動集合（[`crate::stores::ActiveSet`]）にはどちらも入れてよい。
+        /// そちらが問うのは「最近使われたか」で、両方が答えられる。
+        origin: ObservationOrigin,
     },
     MapSeen {
         exe_path: Arc<Path>,

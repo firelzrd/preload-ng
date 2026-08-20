@@ -110,6 +110,10 @@ pub fn to_event(
         PluginMessage::ExeSeen { path, pid } => Some(ObservationEvent::ExeSeen {
             path: sanitize(path)?,
             pid,
+            // プラグインが名乗った origin をそのまま使う。`proc_maps` と
+            // 名乗ったなら「今マップされている」なので実行中、`file_open` なら
+            // 「開いた」だけで、もう終了しているかもしれない。
+            origin,
         }),
         PluginMessage::MapSeen { exe, path, size } => {
             let exe_path = sanitize(exe)?;
@@ -192,9 +196,12 @@ mod tests {
         let msg = parse(r#"{"type":"exe_seen","path":"/usr/bin/foo","pid":42}"#);
         let event = to_event(msg, ObservationOrigin::FileOpen, 0).expect("event");
         match event {
-            ObservationEvent::ExeSeen { path, pid } => {
+            ObservationEvent::ExeSeen { path, pid, origin } => {
                 assert_eq!(&*path, Path::new("/usr/bin/foo"));
                 assert_eq!(pid, 42);
+                // プラグインが名乗った origin がそのまま載ること。`file_open` と
+                // 名乗ったなら「開いた」だけで、実行中とは記帳されない。
+                assert_eq!(origin, ObservationOrigin::FileOpen);
             }
             other => panic!("unexpected: {other:?}"),
         }

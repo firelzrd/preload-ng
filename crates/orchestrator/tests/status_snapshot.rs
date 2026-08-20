@@ -74,6 +74,7 @@ fn observation(scan_id: u64, origin: ObservationOrigin) -> Observation {
         ObservationEvent::ExeSeen {
             path: exe.clone(),
             pid: 4242,
+            origin: ObservationOrigin::ProcMaps,
         },
         ObservationEvent::MapSeen {
             exe_path: exe,

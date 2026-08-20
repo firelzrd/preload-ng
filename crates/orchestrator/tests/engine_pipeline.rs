@@ -125,6 +125,7 @@ async fn engine_tick_flows_through_pipeline() {
         ObservationEvent::ExeSeen {
             path: exe_path.clone(),
             pid: 1234,
+            origin: ObservationOrigin::ProcMaps,
         },
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
@@ -210,6 +211,7 @@ async fn engine_persists_and_loads_state() {
         ObservationEvent::ExeSeen {
             path: exe_path.clone(),
             pid: 1234,
+            origin: ObservationOrigin::ProcMaps,
         },
         ObservationEvent::MapSeen {
             exe_path: exe_path.clone(),
