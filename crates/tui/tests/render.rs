@@ -416,3 +416,35 @@ fn the_builtin_predictor_needs_no_header_entry() {
     let screen = draw(&app_with(populated_snapshot()));
     assert!(!screen.contains("predictor"), "{screen}");
 }
+
+/// 計画が全滅していることが画面に出ること。
+///
+/// 回帰テスト。`O_NOATIME` が非 root で全ファイルを弾いていたとき、計画は毎 tick
+/// 立つのに 1 バイトも温まらなかった。失敗は `debug!` にしか出ず、TUI は
+/// `failures` を一切表示していなかったので、「なぜか速くならない」以上のことが
+/// 分からなかった。
+#[test]
+fn a_plan_that_entirely_fails_is_shown() {
+    let mut snapshot = populated_snapshot();
+    snapshot.prefetch.planned_maps = 33;
+    snapshot.prefetch.issued_maps = 0;
+    snapshot.prefetch.failures = 33;
+    snapshot.prefetch.fetched_bytes = 0;
+
+    let text = draw(&app_with(snapshot));
+    assert!(
+        text.contains("FAILED 33/33"),
+        "全滅した計画が画面に出ていない:\n{text}"
+    );
+}
+
+/// 失敗が無いときは欄自体を出さない。常時 0 を並べると本当の異常が埋もれる。
+#[test]
+fn no_failures_means_no_failure_field() {
+    let snapshot = populated_snapshot();
+    let text = draw(&app_with(snapshot));
+    assert!(
+        !text.contains("FAILED"),
+        "失敗ゼロなのに欄が出ている:\n{text}"
+    );
+}

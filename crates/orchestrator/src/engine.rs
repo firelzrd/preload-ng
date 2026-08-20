@@ -70,6 +70,8 @@ pub struct PreloadEngine {
     accuracy: AccuracyTracker,
     /// 「もう載っている」と分かったマップの記憶。毎 tick の再確認を省くため。
     residency: ResidencyCache,
+    /// 直前の tick で計画が丸ごと失敗していたか。状態の変わり目だけ報告するため。
+    prefetch_all_failed: bool,
 }
 
 impl PreloadEngine {
@@ -85,6 +87,7 @@ impl PreloadEngine {
             scan_id: 0,
             last_save: Instant::now(),
             started_at: Instant::now(),
+            prefetch_all_failed: false,
         })
     }
 
@@ -128,6 +131,7 @@ impl PreloadEngine {
             scan_id: 0,
             last_save: Instant::now(),
             started_at: Instant::now(),
+            prefetch_all_failed: false,
         })
     }
 
@@ -218,6 +222,24 @@ impl PreloadEngine {
         let stage = Instant::now();
         let prefetch = self.services.prefetcher.execute(&plan, &self.stores).await;
         timings.prefetch = stage.elapsed();
+
+        // 計画が丸ごと失敗するのは設定や権限の問題で、1 件ずつの `debug!` では
+        // 気づけない。`O_NOATIME` が非 root で全ファイルを弾いていたとき、
+        // 計画は毎 tick 立つのに 1 バイトも温まらず、その事実がどこにも
+        // 出ていなかった。状態が変わったときだけ言う（毎 tick は雑音）。
+        let all_failed = !plan.maps.is_empty() && prefetch.failures.len() == plan.maps.len();
+        if all_failed != self.prefetch_all_failed {
+            self.prefetch_all_failed = all_failed;
+            if all_failed {
+                warn!(
+                    planned = plan.maps.len(),
+                    example = ?prefetch.failures.first().map(|k| k.path.clone()),
+                    "every planned map failed to prefetch; nothing is being warmed"
+                );
+            } else {
+                info!("prefetch recovered; maps are being warmed again");
+            }
+        }
 
         // 精度の記録は prefetch の後。失敗したパスを除くには結果が要る。温められ
         // なかったファイルを分母に残すと、権限のないファイルが計画に居座るだけで

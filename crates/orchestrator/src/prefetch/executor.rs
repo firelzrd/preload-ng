@@ -17,7 +17,8 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::debug;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tracing::{debug, info};
 
 pub struct ConcurrentPrefetcher<S: FetchStrategy> {
     strategy: Arc<S>,
@@ -110,6 +111,50 @@ impl<S: FetchStrategy> Prefetcher for ConcurrentPrefetcher<S> {
     }
 }
 
+/// `O_NOATIME` を諦めたか。
+///
+/// `open(2)` は、実 UID がファイル所有者と一致せず `CAP_FOWNER` も持たない場合、
+/// `O_NOATIME` を **EPERM** で拒む。これは**プロセスの性質**であってファイルごとの
+/// 性質ではないので、1 度拒まれたら以降は要求しない。毎回 1 回目の open を
+/// 捨てるのは無駄でしかない。
+static NOATIME_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// prefetch のためにファイルを開く。
+///
+/// `O_NOATIME` は atime の更新を避けるためのもので、何千ものファイルを温める
+/// デーモンにとっては意味がある。ただし**所有していないファイルには使えない**。
+///
+/// 無条件に付けていたため、root 以外で走らせるとシステムのライブラリを 1 つも
+/// 開けなかった（`/usr/lib/.../libc.so.6` も `/etc/ld.so.cache` も root 所有）。
+/// 計画は立つが実行が全滅し、失敗は `debug!` にしか出ないので、
+/// 「なぜか何も速くならない」以上のことが分からなかった。
+fn open_for_prefetch(path: &Path) -> std::io::Result<File> {
+    if !NOATIME_REFUSED.load(Ordering::Relaxed) {
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NOATIME)
+            .open(path)
+        {
+            Ok(file) => return Ok(file),
+            Err(err) if err.raw_os_error() == Some(libc::EPERM) => {
+                // 1 度だけ報告する。毎ファイル出すと数千行になる。
+                if !NOATIME_REFUSED.swap(true, Ordering::Relaxed) {
+                    info!(
+                        "O_NOATIME refused: not the file owner and no CAP_FOWNER. \
+                         Prefetching without it; reads will update atime."
+                    );
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)
+}
+
 /// 1 つのマップを処理する。
 ///
 /// ファイルはここで **1 回だけ** 開く。以前は `uncached_ranges` が 1 回開き、
@@ -129,10 +174,7 @@ fn fetch_one<S: FetchStrategy + ?Sized>(
         });
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOCTTY | libc::O_NOATIME)
-        .open(path)?;
+    let file = open_for_prefetch(path)?;
 
     if !strategy.wants_uncached_ranges() {
         // 戦略が自前で常駐判定する（madvise）。範囲全体を渡し、戻り値の
@@ -273,6 +315,63 @@ fn push_clamped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 所有していないファイルでも prefetch のために開けること。
+    ///
+    /// 回帰テスト。`O_NOATIME` を無条件に付けていたため、非 root では
+    /// `open(2)` が EPERM を返し、システムのライブラリを 1 つも開けなかった。
+    /// `/usr/lib/.../libc.so.6` も `/etc/ld.so.cache` も root 所有なので、
+    /// 実質すべての prefetch が失敗していた。
+    ///
+    /// root で走らせた場合は `CAP_FOWNER` があるので最初の試行が成功し、
+    /// 迂回路は通らない。どちらの場合も「開ける」ことが要件なので、
+    /// アサーションはそのまま成り立つ。
+    #[test]
+    fn a_file_we_do_not_own_can_still_be_opened() {
+        use std::os::unix::fs::MetadataExt;
+
+        let candidates = [
+            "/etc/passwd",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "/etc/hosts",
+        ];
+        let me = nix_uid();
+        let Some(path) = candidates
+            .iter()
+            .map(Path::new)
+            .find(|p| p.metadata().map(|m| m.uid() != me).unwrap_or(false))
+        else {
+            eprintln!("skipping: no readable file owned by another user was found");
+            return;
+        };
+
+        let file = open_for_prefetch(path);
+        assert!(
+            file.is_ok(),
+            "{} を開けない: {:?}。所有していないファイルを温められないなら \
+             prefetch は成立しない",
+            path.display(),
+            file.err()
+        );
+    }
+
+    /// 自分が所有するファイルは当然開ける。迂回路が全体を壊していないことの確認。
+    #[test]
+    fn a_file_we_own_can_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mine");
+        std::fs::write(&path, b"hello").unwrap();
+        assert!(open_for_prefetch(&path).is_ok());
+    }
+
+    fn nix_uid() -> u32 {
+        // `std` に getuid が無いので、自分のファイルの所有者から引く。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe");
+        std::fs::write(&path, b"").unwrap();
+        use std::os::unix::fs::MetadataExt;
+        path.metadata().unwrap().uid()
+    }
     use crate::domain::MapSegment;
     use crate::prefetch::strategy::{MadviseStrategy, ReadStrategy, ReadaheadStrategy};
     use std::io::Write;

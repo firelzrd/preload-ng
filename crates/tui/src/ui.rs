@@ -180,11 +180,19 @@ fn render_memory(frame: &mut Frame, area: Rect, app: &App) {
             // 計画のうち実際にディスクから引いた分を併記する。差が大きいほど、
             // 予算が既に常駐しているものに費やされていることになる。
             .label(format!(
-                "plan {} / budget {}   fetched {}   already cached {}",
+                "plan {} / budget {}   fetched {}   already cached {}{}",
                 format::bytes(mem.planned_bytes),
                 format::bytes(mem.budget_bytes),
                 format::bytes(p.fetched_bytes),
                 format::bytes(p.skipped_cached_bytes),
+                // 失敗を出さないと「計画は立つが 1 つも温まらない」が見えない。
+                // `O_NOATIME` が非 root で全ファイルを弾いていたとき、まさに
+                // それが起きていて `debug!` にしか痕跡が無かった。
+                if p.failures > 0 {
+                    format!("   FAILED {}/{}", p.failures, p.planned_maps)
+                } else {
+                    String::new()
+                },
             )),
         inner[1],
     );
