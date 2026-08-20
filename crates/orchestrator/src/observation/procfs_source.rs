@@ -17,10 +17,21 @@ use procfs::process::MMapPath;
 use rustc_hash::FxHashMap;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::debug;
+use tracing::{debug, info};
 
 /// How often (in scan cycles) to re-scan maps of already-known processes.
 const DEFAULT_MAP_RESCAN_INTERVAL: u64 = 5;
+
+/// `PF_KTHREAD`。`/proc/[pid]/stat` のフラグ欄に立つ。
+///
+/// カーネルスレッドは exe も file-backed なマップも持たないので、prefetch の
+/// 対象になりようがない。読めないことを穴として数えると、本当の穴が埋もれる —
+/// 開発機では 473 プロセス中 251 がカーネルスレッドだった。
+///
+/// errno では区別できない。非 root では `/proc/[pid]/exe` の readlink が
+/// カーネルスレッドでも権限拒否でも同じ `EACCES` を返す（実測: kthread 251 件、
+/// ユーザ空間 70 件、どちらも EACCES）。
+const PF_KTHREAD: u32 = 0x0020_0000;
 
 #[derive(Debug, Clone)]
 struct CachedProcess {
@@ -46,6 +57,13 @@ pub struct ProcfsSource {
     map_rescan_interval: u64,
     /// 出したイベントの累計。統計用。
     emitted: u64,
+    /// 直近の走査で見えたユーザ空間プロセスの数。
+    userspace_pids: u64,
+    /// 直近の走査で **exe を読めなかった** ユーザ空間プロセスの数。
+    ///
+    /// 累計ではなく現在値。「今どれだけ見えていないか」に答える値で、足し上げても
+    /// 意味がない（毎 tick 同じプロセスを数え直すため）。
+    unreadable_pids: u64,
 }
 
 impl ProcfsSource {
@@ -61,6 +79,8 @@ impl Default for ProcfsSource {
             scan_count: 0,
             map_rescan_interval: DEFAULT_MAP_RESCAN_INTERVAL,
             emitted: 0,
+            userspace_pids: 0,
+            unreadable_pids: 0,
         }
     }
 }
@@ -161,6 +181,11 @@ impl ObservationSource for ProcfsSource {
         let mut seen_pids =
             FxHashMap::with_capacity_and_hasher(self.cache.len(), Default::default());
 
+        // 見えなかったものを数える。黙って飛ばすと、非 root で走らせている人は
+        // 「モデルにこのアプリが入らない」理由に辿り着けない。
+        let mut userspace = 0u64;
+        let mut unreadable = 0u64;
+
         for process in procfs::process::all_processes()? {
             let process = match process {
                 Ok(p) => p,
@@ -172,10 +197,16 @@ impl ObservationSource for ProcfsSource {
             let pid = process.pid as u32;
 
             // Get starttime for PID reuse detection.
-            let starttime = match process.stat() {
-                Ok(stat) => stat.starttime,
+            let stat = match process.stat() {
+                // 走査の途中で終了したプロセス。競合であって観測の穴ではない。
                 Err(_) => continue,
+                Ok(stat) => stat,
             };
+            if stat.flags & PF_KTHREAD != 0 {
+                continue;
+            }
+            userspace += 1;
+            let starttime = stat.starttime;
 
             // Check cache for this PID.
             let cached = self.cache.get(&pid);
@@ -212,6 +243,10 @@ impl ObservationSource for ProcfsSource {
                 let exe_path = match process.exe() {
                     Ok(path) => path,
                     Err(err) => {
+                        // 他ユーザのプロセスは `PTRACE_MODE_READ_FSCREDS` で
+                        // 守られているので、非 root では読めない。そのプログラムは
+                        // 二度とモデルに入らない。
+                        unreadable += 1;
                         debug!(pid, ?err, "failed to read exe path");
                         continue;
                     }
@@ -241,6 +276,20 @@ impl ObservationSource for ProcfsSource {
         // Replace cache with current PIDs only (prunes dead PIDs).
         self.cache = seen_pids;
         self.emitted = self.emitted.saturating_add(events.len() as u64);
+        self.userspace_pids = userspace;
+        self.unreadable_pids = unreadable;
+
+        // 最初の走査で 1 度だけ報告する。以降は統計に出続けるので、毎 tick
+        // 同じ行を積むのは雑音にしかならない。
+        if self.scan_count == 1 && unreadable > 0 {
+            info!(
+                unreadable,
+                visible = userspace.saturating_sub(unreadable),
+                total = userspace,
+                "some processes could not be read; their programs will never enter the model \
+                 (reading another user's /proc/[pid]/exe needs CAP_SYS_PTRACE)"
+            );
+        }
 
         Ok(SourceOutput { events, warnings })
     }
@@ -259,7 +308,9 @@ impl ObservationSource for ProcfsSource {
                 events_dropped: 0,
                 detail: Default::default(),
             }
-            .with_detail("tracked_pids", self.cache.len() as u64),
+            .with_detail("tracked_pids", self.cache.len() as u64)
+            .with_detail("userspace_pids", self.userspace_pids)
+            .with_detail("unreadable_pids", self.unreadable_pids),
         )
     }
 }

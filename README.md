@@ -87,6 +87,7 @@ counters.
 ### Operational improvements
 
 - **Graceful shutdown on Ctrl+C during sleep**: The inter-tick sleep is now wrapped in `tokio::select!` with a cancellation token, so SIGINT is handled immediately instead of waiting for the cycle to complete.
+- **Report the processes it cannot read**: `/proc/[pid]/exe` and `/proc/[pid]/maps` for another user's process are governed by a `PTRACE_MODE_READ_FSCREDS` check, so a non-root daemon never sees them and their programs never enter the model. Those processes were skipped with a `debug!` line and no counter anywhere, leaving no way to find out why an application was never warmed. `procfs` now reports `userspace_pids` and `unreadable_pids`, logs a one-line summary on the first scan, and `preload-ng top` shows `unreadable 71/229`. Kernel threads are excluded — they have no executable and no file-backed maps, and counting them would bury the real gap under a much larger number (473 processes on the development machine, 251 of them kernel threads).
 - **Shutdown on `SIGTERM`, not just `SIGINT`**: only Ctrl+C was handled, so `systemctl stop`, a reboot, or any service-manager stop killed the daemon outright and skipped the save — losing up to `system.autosave` (default one hour) of learning every time. Stopping it by hand from a terminal never showed the bug.
 
 ## Usage

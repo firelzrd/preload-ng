@@ -267,6 +267,21 @@ fn source_line(snap: &StatusSnapshot) -> Line<'static> {
                 Style::default().fg(Color::DarkGray),
             ));
         }
+        // 読めなかったプロセス。落ちているわけではないので赤ではなく黄。
+        // 「動いているが全部は見えていない」を伝えるための欄で、0 なら出さない。
+        if let Some(hidden) = source.detail.get("unreadable_pids").filter(|n| **n > 0) {
+            let of = source
+                .detail
+                .get("userspace_pids")
+                .map(|n| format!("/{n}"))
+                .unwrap_or_default();
+            spans.push(Span::styled(
+                format!(" unreadable {hidden}{of}"),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         spans.push(Span::raw("   "));
     }
 
