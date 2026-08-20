@@ -98,6 +98,9 @@ async fn main() -> anyhow::Result<()> {
 
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     install_signal_handlers(cli.clone(), control_tx.clone());
+    // TUI 付きでも入れる。画面を出していても `systemctl stop` は届くし、
+    // そのとき保存されないのは同じ問題。
+    signals::install_shutdown(cancel.clone());
 
     let result = if cli.tui {
         run_with_tui(
@@ -111,7 +114,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .await
     } else {
-        signals::install_ctrl_c(cancel.clone());
         engine.run_until(cancel.clone(), control_rx).await?;
         Ok(())
     };

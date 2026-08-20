@@ -218,9 +218,16 @@ observed once kept their 5 exes and 85 exe-map edges after their processes
 exited and the active window passed, while their 490 Markov edges were pruned.
 
 The consequence is not just memory. `MarkovModel::score_exes` floors every
-non-running exe at `1e-6`, so every map that any exe ever mapped scores above
-zero and enters the planner's candidate set every tick — measured at
-5521 of 5521 maps.
+non-running exe at `1e-6`, so a map stays a prefetch candidate for as long as
+any exe that ever mapped it stays in the model — including exes that have not
+run in months.
+
+(An earlier draft of this paragraph cited "5521 of 5521 maps" as the candidate
+count. That figure was `map_scores.len()`, which has an entry for every map
+including the zero-scored ones, not the number scoring above zero. Maps used
+only by *currently running* exes score exactly 0, because a running exe scores
+0 — it is already in memory. Measured on a young model: 632 of 4613 maps scored
+above zero, and all 632 were planned.)
 
 Decision: `model.retention` (default 30 days of model time, `0` disables).
 Exes not seen within the window are dropped with their edges; maps not seen

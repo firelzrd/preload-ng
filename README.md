@@ -87,6 +87,7 @@ counters.
 ### Operational improvements
 
 - **Graceful shutdown on Ctrl+C during sleep**: The inter-tick sleep is now wrapped in `tokio::select!` with a cancellation token, so SIGINT is handled immediately instead of waiting for the cycle to complete.
+- **Shutdown on `SIGTERM`, not just `SIGINT`**: only Ctrl+C was handled, so `systemctl stop`, a reboot, or any service-manager stop killed the daemon outright and skipped the save — losing up to `system.autosave` (default one hour) of learning every time. Stopping it by hand from a terminal never showed the bug.
 
 ## Usage
 
