@@ -17,7 +17,8 @@ use crate::error::Error;
 use crate::observation::{
     ObservationOrigin, ObservationSource, ScanWarning, SourceOutput, SourceStats,
 };
-use std::io::{BufRead, BufReader, Write};
+use crate::plugin_io::{BoundedLines, Line};
+use std::io::{BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,19 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// 取りこぼしとして数える。
 const MAX_BUFFERED: usize = 100_000;
 
+/// 1 行の長さの上限（stdout と stderr）。
+///
+/// 1 メッセージに載るパスは高々 2 本で、`PATH_MAX` は 4096。改行を送らずに
+/// 書き続けるプラグインでメモリが伸びないための上限で、超えた行は捨てて
+/// 取りこぼしとして数える。
+const MAX_LINE: usize = 64 * 1024;
+
+/// 1 回の `collect` で引き取る警告の上限。
+///
+/// 警告はイベントと別のバッファに溜まるので、[`MAX_BUFFERED`] は効かない。
+/// 超えた分は `warnings_dropped` として数える。
+const MAX_WARNINGS: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct PluginConfig {
     /// 起動するコマンド。
@@ -53,6 +67,8 @@ struct Counters {
     events_emitted: AtomicU64,
     events_dropped: AtomicU64,
     restarts: AtomicU64,
+    /// [`MAX_WARNINGS`] を超えて捨てた警告。
+    warnings_dropped: AtomicU64,
     /// プラグインが名乗った出所。`Ready` を受け取るまでは未確定。
     origin_is_file_open: AtomicBool,
     ready: AtomicBool,
@@ -191,6 +207,10 @@ impl ObservationSource for PluginSource {
             }
             .with_detail("restarts", self.counters.restarts.load(Ordering::Relaxed))
             .with_detail("buffered", buffered as u64)
+            .with_detail(
+                "warnings_dropped",
+                self.counters.warnings_dropped.load(Ordering::Relaxed),
+            )
             .with_detail(
                 "ready",
                 u64::from(self.counters.ready.load(Ordering::Relaxed)),
@@ -337,8 +357,17 @@ fn run_once(
         let _ = std::thread::Builder::new()
             .name(format!("plugin-{name}-err"))
             .spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    warn!(plugin = %name, "{line}");
+                for line in BoundedLines::new(BufReader::new(stderr), MAX_LINE) {
+                    match line {
+                        Ok(Line::Text(line)) => warn!(plugin = %name, "{line}"),
+                        Ok(Line::TooLong) => {
+                            warn!(plugin = %name, "(stderr line too long, dropped)")
+                        }
+                        Ok(Line::NotUtf8) => {
+                            warn!(plugin = %name, "(stderr line not UTF-8, dropped)")
+                        }
+                        Err(_) => break,
+                    }
                 }
             });
     }
@@ -379,11 +408,19 @@ fn read_messages(
     counters: &Arc<Counters>,
     stop: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    for line in BufReader::new(stdout).lines() {
+    for line in BoundedLines::new(BufReader::new(stdout), MAX_LINE) {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let line = line?;
+        let line = match line? {
+            Line::Text(line) => line,
+            // 1 行使えなくても接続ごと畳まない。壊れた JSON と同じく数えて次へ。
+            bad @ (Line::TooLong | Line::NotUtf8) => {
+                counters.events_dropped.fetch_add(1, Ordering::Relaxed);
+                debug!(plugin = %name, ?bad, "unusable line from plugin");
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -422,6 +459,10 @@ fn read_messages(
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
+                if guard.warnings.len() >= MAX_WARNINGS {
+                    counters.warnings_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 guard.warnings.push(message);
             }
             event => {
@@ -448,15 +489,15 @@ mod tests {
     use crate::observation::ObservationEvent;
 
     /// 与えた行を出力して終わるプラグインを作る。
-    fn script_plugin(dir: &std::path::Path, body: &str) -> PluginConfig {
-        let path = dir.join("plugin.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
+    ///
+    /// スクリプトを**ファイルに書かない**。書いた直後に exec すると、他スレッドの
+    /// `fork` がその書き込み用 fd を継承している窓で `ETXTBSY` になり、初回の起動が
+    /// 失敗して再起動が 1 回数えられる（`restarts == 0` を見るテストが落ちた）。
+    /// 予測器のテストと同じく `sh -c` に渡してファイルを介在させない。
+    fn script_plugin(_dir: &std::path::Path, body: &str) -> PluginConfig {
         PluginConfig {
-            command: path,
-            args: Vec::new(),
+            command: std::path::PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_string(), body.to_string()],
             drop_to: None,
         }
     }
@@ -596,6 +637,101 @@ sleep 30"#,
 
         let stats = source.stats().expect("stats");
         assert!(stats.events_dropped >= 1, "壊れた行を数える: {stats:?}");
+    }
+
+    #[test]
+    fn an_overlong_line_is_counted_and_reading_continues() {
+        // 改行を送らずに書き続けるプラグインでメモリを伸ばさない。超えた行は
+        // 捨てて数え、後続の行は普通に読む。
+        let dir = tempfile::tempdir().unwrap();
+        let config = script_plugin(
+            dir.path(),
+            &format!(
+                r#"echo '{{"type":"ready","name":"demo","protocol":1,"origin":"file_open"}}'
+head -c {} /dev/zero | tr '\0' a
+echo
+echo '{{"type":"exe_seen","path":"/usr/bin/demo","pid":1}}'
+sleep 30"#,
+                MAX_LINE + 1
+            ),
+        );
+
+        let mut source = PluginSource::spawn("demo", config);
+        assert!(
+            wait_buffered(&source, 1, Duration::from_secs(5)),
+            "長すぎる行の後の行が届かない"
+        );
+
+        let stats = source.stats().expect("stats");
+        assert_eq!(
+            stats.events_dropped, 1,
+            "長すぎる行を 1 行と数える: {stats:?}"
+        );
+        assert_eq!(source.collect(0, 1).expect("collect").events.len(), 1);
+        assert_eq!(
+            source.counters.restarts.load(Ordering::Relaxed),
+            0,
+            "接続は畳まない"
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_run() {
+        // `lines()` はここで Err を返し、接続ごと畳んで再起動していた。
+        let dir = tempfile::tempdir().unwrap();
+        let config = script_plugin(
+            dir.path(),
+            r#"echo '{"type":"ready","name":"demo","protocol":1,"origin":"file_open"}'
+printf '\377\376\n'
+echo '{"type":"exe_seen","path":"/usr/bin/demo","pid":1}'
+sleep 30"#,
+        );
+
+        let source = PluginSource::spawn("demo", config);
+        assert!(
+            wait_buffered(&source, 1, Duration::from_secs(5)),
+            "UTF-8 でない行の後の行が届かない"
+        );
+        assert_eq!(source.counters.restarts.load(Ordering::Relaxed), 0);
+        assert_eq!(source.stats().expect("stats").events_dropped, 1);
+    }
+
+    #[test]
+    fn a_flood_of_warnings_is_capped_and_counted() {
+        // 警告はイベントと別に溜まるので、イベントの上限は効かない。
+        let dir = tempfile::tempdir().unwrap();
+        let config = script_plugin(
+            dir.path(),
+            &format!(
+                r#"echo '{{"type":"ready","name":"demo","protocol":1,"origin":"file_open"}}'
+i=0
+while [ $i -lt {} ]; do
+  echo '{{"type":"warning","message":"w"}}'
+  i=$((i + 1))
+done
+echo '{{"type":"exe_seen","path":"/usr/bin/demo","pid":1}}'
+sleep 30"#,
+                MAX_WARNINGS + 10
+            ),
+        );
+
+        let mut source = PluginSource::spawn("demo", config);
+        assert!(
+            wait_buffered(&source, 1, Duration::from_secs(5)),
+            "警告の後のイベントが届かない"
+        );
+
+        let output = source.collect(0, 1).expect("collect");
+        assert_eq!(output.warnings.len(), MAX_WARNINGS);
+        assert_eq!(
+            source
+                .stats()
+                .expect("stats")
+                .detail
+                .get("warnings_dropped")
+                .copied(),
+            Some(10)
+        );
     }
 
     #[test]

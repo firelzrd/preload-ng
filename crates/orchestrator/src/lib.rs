@@ -8,6 +8,7 @@ pub(crate) mod math;
 pub mod metrics;
 pub mod observation;
 pub mod persistence;
+pub(crate) mod plugin_io;
 pub mod prediction;
 pub mod prefetch;
 pub mod status;

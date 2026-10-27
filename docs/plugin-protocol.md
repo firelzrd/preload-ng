@@ -58,20 +58,27 @@ outliving the daemon.
 One JSON object per line. A `type` the daemon does not know fails to parse, and
 a failed parse is **counted, not fatal**: the source's `events_dropped` counter
 goes up by one and the daemon keeps reading
-(`crates/orchestrator/src/observation/plugin/source.rs:391-398`). Predictor
+(`crates/orchestrator/src/observation/plugin/source.rs:424-431`). Predictor
 lines are handled the same way
-(`crates/orchestrator/src/prediction/plugin/model.rs:483-491`). Drop counts are
+(`crates/orchestrator/src/prediction/plugin/model.rs:589-597`). Drop counts are
 reported per source in `preload-ng top` and in the status snapshot, so a plugin
 that sends a future message type shows up as a number while the events it does
 speak keep flowing.
 
+A line is at most **64 KiB** for an observation plugin and **4 MiB** for a
+predictor (whose `scores` carry one element per program). A longer line, or one
+that is not valid UTF-8, is discarded and counted like an unparseable one;
+reading continues with the next line. The limit exists so that a plugin writing
+without newlines cannot grow the daemon's memory. stderr lines over 64 KiB
+(4 MiB for a predictor) are replaced in the log by a note that one was dropped.
+
 The handshake version is the part that really is a protocol error. A `ready`
 naming a protocol the daemon does not speak closes the connection, and the
 plugin is restarted with backoff
-(`crates/orchestrator/src/observation/plugin/source.rs:407-413`); a predictor
+(`crates/orchestrator/src/observation/plugin/source.rs:440-446`); a predictor
 that speaks the wrong version, sends anything before `ready`, or never becomes
 ready fails to start
-(`crates/orchestrator/src/prediction/plugin/model.rs:497-516`). A version
+(`crates/orchestrator/src/prediction/plugin/model.rs:603-623`). A version
 mismatch is therefore reported, and an unrecognised message type is not
 half-understood — it is drops you can count.
 
@@ -145,6 +152,8 @@ The plugin is not a trusted input. Before an event reaches the model:
 - Zero-length files are dropped; there is nothing to warm.
 - Unparseable lines are counted and skipped. One bad line does not end the
   stream.
+- At most 64 warnings are taken per cycle. The rest are counted as
+  `warnings_dropped` in the source's details.
 
 Rejected messages are counted in the plugin's `events_dropped`, visible in
 `preload-ng top`, so a plugin sending relative paths shows up as a number
@@ -230,6 +239,13 @@ the tick is learning material, and withholding it would leave a gap in the
 plugin's model. The daemon does not collect an answer for those cycles, and
 does not count the uncollected answer as stale.
 
+**Keep reading stdin.** The daemon never waits on a write: a tick that does not
+fit in the pipe is carried over and pushed in while the daemon waits for the
+answer. But a plugin that reads **nothing** for a whole cycle while a tick is
+waiting for it is taken to have stopped listening; it is killed and restarted,
+and `stalls` goes up by one. A plugin that is merely behind — still reading the
+previous tick — has the next tick skipped rather than queued.
+
 ## Messages
 
 ### tick (daemon to plugin)
@@ -298,7 +314,8 @@ backend readahead  predictor recency.py->markov (12 fallbacks)   <- substituted
 ```
 
 The status snapshot carries the same under `predictor`, along with counts of
-timeouts, stale responses, rejected scores, and unknown paths. Check these
+timeouts, stale responses, rejected scores, unknown paths, and stalls (plugins
+killed for not reading their input). Check these
 before drawing conclusions from `cargo xtask bench accuracy`: numbers gathered
 while the daemon was falling back describe the built-in predictor, not yours.
 

@@ -24,23 +24,49 @@
 //! プラグインが走っている間も内蔵モデルに `learn` を通す。冷えた退避先に
 //! 落ちるのでは退避の意味がない。永続化されるのも退避先の状態で、プラグインは
 //! 自分の状態を自分で持つ。
+//!
+//! # 書き込みでも待たない
+//!
+//! tick は `learn` の中で同期的に送る。パイプへのブロッキング書き込みは、相手が
+//! 読まなければバッファ（Linux で 64 KiB）が埋まったところで止まるので、入力を
+//! 読まなくなったプラグイン 1 つで tick が返らなくなる（実測: running 2000 件の
+//! tick で 1 回目の `learn` が戻らなかった）。stdin は非ブロッキングにして書き残しを
+//! 持ち越し、1 サイクルかけて少しも読まれなかったらプラグインを畳む（`stalls`）。
 
 use super::protocol::{
     DaemonMessage, PROTOCOL_VERSION, PluginMessage, ScoreVerdict, verify_scores,
 };
 use crate::domain::ExeKey;
+use crate::plugin_io::{BoundedLines, Line};
 use crate::prediction::model::{ModelContext, ModelState, PredictionModel, derive_map_scores};
 use crate::prediction::types::Prediction;
 use crate::stores::Stores;
 use half::f16;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+
+/// プラグインの stdout の 1 行の上限。
+///
+/// `scores` は exe の数だけ要素を持つので、観測プラグインの行よりずっと長い。
+/// 実測のモデル（exe 数千）で 1 MiB に届かない。改行を送らずに書き続ける
+/// プラグインでメモリを伸ばさないための上限で、超えた行は捨てる。
+const MAX_LINE: usize = 4 * 1024 * 1024;
+
+/// リーダースレッドからの受信を溜めておく上限（メッセージ数）。
+///
+/// 埋まるとリーダーが読むのを止め、プラグインの書き込みが詰まる。溢れた分を
+/// デーモンのメモリで受け止めない。tick ごとに `drain` するので、正常な
+/// プラグインがここに届くことはない。
+const MAX_QUEUED: usize = 8;
+
+/// 書き残しがあるとき、応答を待つ合間に押し込む間隔。
+const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
 /// 予測モデルプラグインの起動設定。
 #[derive(Debug, Clone)]
@@ -86,6 +112,8 @@ pub struct PredictorStatus {
     pub rejected_scores: u64,
     /// プラグインが返した、モデルに存在しないパスの累計。
     pub unknown_paths: u64,
+    /// 入力を 1 サイクル読まなかったプラグインを畳んだ回数の累計。
+    pub stalls: u64,
 }
 
 pub struct PluginModel {
@@ -104,7 +132,7 @@ pub struct PluginModel {
 
 struct RunningPlugin {
     child: Child,
-    stdin: ChildStdin,
+    outbox: Outbox,
     /// リーダースレッドからのメッセージ。
     rx: Receiver<PluginMessage>,
     name: String,
@@ -194,20 +222,56 @@ impl PluginModel {
     }
 
     /// tick を送る。送れたら `true`。
+    ///
+    /// 「送れた」は書き切れたことを意味しない。書き残しは `await_scores` の待ちの
+    /// 合間と次の `send_tick` で押し込む。
     fn send_tick(&mut self, ctx: &ModelContext<'_>) -> bool {
-        let tick = build_tick(ctx);
-        let result = match self.running.as_mut() {
-            Some(plugin) => send(&mut plugin.stdin, &tick),
-            None => return false,
-        };
-        if let Err(err) = result {
-            warn!(?err, "failed to send tick to the predictor plugin");
-            // `running = None` にするだけでは子プロセスを回収しない。生きたまま
-            // 捨てられた子は later にゾンビとして積み上がり、孫は孤児になる。
-            self.stop_plugin();
-            return false;
+        enum Outcome {
+            Sent,
+            /// 前の tick を読み進めてはいるが、まだ書き切れていない。
+            Behind,
+            Stalled,
+            Failed(io::Error),
         }
-        true
+
+        let outcome = {
+            let Some(plugin) = self.running.as_mut() else {
+                return false;
+            };
+            let outbox = &mut plugin.outbox;
+            match outbox.flush() {
+                Err(err) => Outcome::Failed(err),
+                // 1 サイクルかけて 1 バイトも読まれなかった。入力を読んでいない。
+                Ok(0) if !outbox.is_empty() => Outcome::Stalled,
+                // 書き残しの後ろに積むと際限なく伸びる。この tick は送らない。
+                Ok(_) if !outbox.is_empty() => Outcome::Behind,
+                Ok(_) => match outbox.push(&build_tick(ctx)).and_then(|()| outbox.flush()) {
+                    Ok(_) => Outcome::Sent,
+                    Err(err) => Outcome::Failed(err),
+                },
+            }
+        };
+
+        match outcome {
+            Outcome::Sent => true,
+            Outcome::Behind => {
+                debug!("predictor plugin has not read the previous tick yet; skipping this one");
+                false
+            }
+            Outcome::Stalled => {
+                self.status.stalls += 1;
+                warn!("predictor plugin stopped reading its input; restarting it");
+                self.stop_plugin();
+                false
+            }
+            Outcome::Failed(err) => {
+                warn!(?err, "failed to send tick to the predictor plugin");
+                // `running = None` にするだけでは子プロセスを回収しない。生きたまま
+                // 捨てられた子は later にゾンビとして積み上がり、孫は孤児になる。
+                self.stop_plugin();
+                false
+            }
+        }
     }
 
     /// プラグインを止めて回収し、`running` を空にする。
@@ -228,11 +292,22 @@ impl PluginModel {
         self.pending = None;
 
         let timeout = self.config.timeout;
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         let died = 'wait: {
             loop {
                 let plugin = self.running.as_mut()?;
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let mut remaining = deadline.saturating_duration_since(Instant::now());
+                // 書き残しがあれば待つ合間に押し込む。tick がパイプのバッファより
+                // 大きくても、読んでいるプラグインには期限内に全部届く。
+                if !plugin.outbox.is_empty() {
+                    if let Err(err) = plugin.outbox.flush() {
+                        warn!(?err, "failed to send tick to the predictor plugin");
+                        break 'wait true;
+                    }
+                    if !plugin.outbox.is_empty() {
+                        remaining = remaining.min(FLUSH_INTERVAL);
+                    }
+                }
                 match plugin.rx.recv_timeout(remaining) {
                     Ok(PluginMessage::Scores { scan_id: got, exes }) => {
                         match verify_scores(scan_id, got, exes) {
@@ -251,6 +326,7 @@ impl PluginModel {
                         continue;
                     }
                     Ok(PluginMessage::Ready { .. }) => continue,
+                    Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
                     Err(RecvTimeoutError::Timeout) => {
                         self.status.timeouts += 1;
                         // プラグインは畳まない。遅いだけなら次の tick で間に合う
@@ -265,8 +341,8 @@ impl PluginModel {
             }
         };
         if died {
-            // 受信端が切れた = 子プロセスは終わっている。それでも回収しないと
-            // ゾンビが残る。
+            // 受信端が切れた・パイプが切れた = 子プロセスは終わっているか、もう
+            // 話を聞かない。それでも回収しないとゾンビが残る。
             self.stop_plugin();
         }
         None
@@ -449,7 +525,7 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
     let mut child = command.spawn()?;
     // 起動した直後に開始時刻を控えておく。後で killpg を撃つときの照合に使う。
     let start_time = process_start_time(child.id());
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| std::io::Error::other("predictor plugin stdin was not captured"))?;
@@ -458,7 +534,10 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
         .take()
         .ok_or_else(|| std::io::Error::other("predictor plugin stdout was not captured"))?;
 
-    send(&mut stdin, &DaemonMessage::hello())?;
+    let mut outbox = Outbox::new(stdin)?;
+    // 空のパイプに数十バイト。書き残しが出ることはない。
+    outbox.push(&DaemonMessage::hello())?;
+    outbox.flush()?;
 
     // stderr はデーモンのログへ。プラグインの診断が消えると「動かない」以上の
     // ことが分からなくなる。
@@ -466,17 +545,30 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
         let _ = std::thread::Builder::new()
             .name("predictor-plugin-err".into())
             .spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    warn!(target: "predictor_plugin", "{line}");
+                for line in BoundedLines::new(BufReader::new(stderr), MAX_LINE) {
+                    match line {
+                        Ok(Line::Text(line)) => warn!(target: "predictor_plugin", "{line}"),
+                        Ok(bad) => warn!(target: "predictor_plugin", ?bad, "(stderr line dropped)"),
+                        Err(_) => break,
+                    }
                 }
             });
     }
 
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(MAX_QUEUED);
     std::thread::Builder::new()
         .name("predictor-plugin".into())
         .spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in BoundedLines::new(BufReader::new(stdout), MAX_LINE) {
+                let line = match line {
+                    Ok(Line::Text(line)) => line,
+                    // 1 行使えなくても読み続ける。壊れた JSON と同じ扱い。
+                    Ok(bad) => {
+                        debug!(?bad, "unusable line from the predictor plugin");
+                        continue;
+                    }
+                    Err(_) => return,
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -518,17 +610,59 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
 
     Ok(RunningPlugin {
         child,
-        stdin,
+        outbox,
         rx,
         name,
         start_time,
     })
 }
 
-fn send(stdin: &mut ChildStdin, message: &DaemonMessage) -> std::io::Result<()> {
-    let line = serde_json::to_string(message).map_err(std::io::Error::other)?;
-    writeln!(stdin, "{line}")?;
-    stdin.flush()
+/// プラグインの stdin。書き込みでブロックしない（モジュール冒頭を参照）。
+struct Outbox {
+    stdin: ChildStdin,
+    /// まだパイプに入っていないバイト列。
+    pending: Vec<u8>,
+}
+
+impl Outbox {
+    fn new(stdin: ChildStdin) -> io::Result<Self> {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        let flags = OFlag::from_bits_truncate(fcntl(&stdin, FcntlArg::F_GETFL)?);
+        fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        Ok(Self {
+            stdin,
+            pending: Vec::new(),
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// 1 行積む。書くのは [`flush`](Self::flush)。
+    fn push(&mut self, message: &DaemonMessage) -> io::Result<()> {
+        serde_json::to_writer(&mut self.pending, message).map_err(io::Error::other)?;
+        self.pending.push(b'\n');
+        Ok(())
+    }
+
+    /// パイプが受け取るだけ書き、書いたバイト数を返す。
+    ///
+    /// パイプが埋まっていれば途中で戻る。相手が読み端を閉じていれば `EPIPE`。
+    fn flush(&mut self) -> io::Result<usize> {
+        let mut written = 0;
+        while written < self.pending.len() {
+            match self.stdin.write(&self.pending[written..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => written += n,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        self.pending.drain(..written);
+        Ok(written)
+    }
 }
 
 /// 送る差分を組み立てる。
@@ -746,6 +880,126 @@ sleep 300"#,
         let status = predictor.status();
         assert_eq!(status.timeouts, 1, "status={status:?} model={predictor:?}");
         assert_eq!(status.fallbacks, 1, "status={status:?}");
+    }
+
+    /// running が `n` 件の差分。tick 1 回分の行がパイプのバッファ（64 KiB）を超える。
+    fn big_delta(n: usize) -> ModelDelta {
+        ModelDelta {
+            running_now: (0..n)
+                .map(|i| ExeKey::new(format!("/usr/lib/some/long/directory/name/binary-{i:06}")))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_plugin_that_stops_reading_does_not_block_the_tick() {
+        // 回帰テスト: stdin へのブロッキング書き込みで、入力を読まないプラグインに
+        // パイプのバッファが埋まると `learn` が戻らなかった。止まったときに
+        // テストごと固まらないよう、別スレッドで回して時間で判定する。
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = script(
+                dir.path(),
+                r#"read _hello
+echo '{"type":"ready","name":"deaf","protocol":1}'
+exec sleep 300"#,
+            );
+            cfg.timeout = Duration::from_millis(200);
+            let stores = stores_with(&["/usr/bin/a"]);
+            let delta = big_delta(2000);
+            let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.5)));
+
+            let at = |scan_id| ModelContext {
+                stores: &stores,
+                delta: &delta,
+                scan_id,
+                cycle: Duration::from_secs(20),
+            };
+            tick(&mut predictor, at(1));
+            let pid = predictor
+                .running
+                .as_ref()
+                .expect("plugin is running")
+                .child
+                .id();
+            tick(&mut predictor, at(2));
+            let _ = done_tx.send((predictor.status(), pid, predictor.running.is_none()));
+        });
+
+        let (status, pid, stopped) = done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("tick が返らない（stdin への書き込みでブロックしている）");
+        assert_eq!(status.stalls, 1, "読まないプラグインは畳む: {status:?}");
+        assert_eq!(
+            status.fallbacks, 2,
+            "どちらの tick も退避先で埋める: {status:?}"
+        );
+        assert!(stopped, "畳んだプラグインを持ち続けない");
+        assert!(!alive(pid), "pid {pid} が生き残っている");
+    }
+
+    #[test]
+    fn a_tick_larger_than_the_pipe_buffer_still_reaches_a_reading_plugin() {
+        // 書き残しは応答を待つ合間に押し込む。読んでいるプラグインを畳まない。
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script(
+            dir.path(),
+            r#"read _hello
+echo '{"type":"ready","name":"demo","protocol":1}'
+while read -r line; do
+  id=$(echo "$line" | sed -n 's/^{"type":"tick","scan_id":\([0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  echo "{\"type\":\"scores\",\"scan_id\":$id,\"exes\":[[\"/usr/bin/a\",0.75]]}"
+done"#,
+        );
+        let stores = stores_with(&["/usr/bin/a"]);
+        let delta = big_delta(2000);
+        let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.5)));
+
+        let scores = tick(&mut predictor, ctx(&stores, &delta)).exe_scores;
+        let id = stores.exes.id_by_key(&ExeKey::new("/usr/bin/a")).unwrap();
+        let status = predictor.status();
+        assert_eq!(
+            scores.get(&id).copied().map(f16::to_f32),
+            Some(0.75),
+            "プラグインのスコアが使われる: {status:?}"
+        );
+        assert_eq!(status.stalls, 0);
+        assert_eq!(status.fallbacks, 0);
+    }
+
+    #[test]
+    fn an_overlong_line_from_the_plugin_is_skipped() {
+        // 上限を超えた行は捨て、続く応答は普通に受け取る。
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script(
+            dir.path(),
+            &format!(
+                r#"read _hello
+echo '{{"type":"ready","name":"demo","protocol":1}}'
+head -c {} /dev/zero | tr '\0' a
+echo
+while read -r line; do
+  id=$(echo "$line" | sed -n 's/.*"scan_id":\([0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  echo "{{\"type\":\"scores\",\"scan_id\":$id,\"exes\":[[\"/usr/bin/a\",0.75]]}}"
+done"#,
+                MAX_LINE + 1
+            ),
+        );
+        let stores = stores_with(&["/usr/bin/a"]);
+        let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.5)));
+
+        let scores = tick(&mut predictor, ctx(&stores, &ModelDelta::default())).exe_scores;
+        let id = stores.exes.id_by_key(&ExeKey::new("/usr/bin/a")).unwrap();
+        assert_eq!(
+            scores.get(&id).copied().map(f16::to_f32),
+            Some(0.75),
+            "status={:?}",
+            predictor.status()
+        );
     }
 
     #[test]
