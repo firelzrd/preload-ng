@@ -339,3 +339,47 @@ two scores depending on the edge. The named misses account for roughly a fifth
 of the remaining gap, so the estimated payoff is single-digit recall for a
 structural change to the model's core. Recorded here so the trade-off does not
 have to be rediscovered.
+
+## Addendum: Learn Code From Opens, Not Input
+
+Every file fanotify saw opened used to become a map of the opening executable.
+On the development machine a recursive `grep` over `$HOME` put 5,973,925 files
+into the model as maps of `/usr/bin/grep` in about an hour (up to 249,497 in a
+single cycle). With 6.04M maps a tick took 2.08 s (predict 1.39 s, update
+0.48 s), the daemon held 2.1 GB resident, the database reached 3.4 GB plus a
+2.3 GB WAL, and each autosave spent 30 s on one `DELETE`. Retention would have
+kept all of it for 30 days.
+
+The tempting fixes were thresholds: treat an executable that opens more than N
+files in a cycle as a scanner, or cap the maps per executable. Both need a
+number that is not derived from anything, and the per-cycle maxima of ordinary
+programs (dpkg 3,305, python 2,424, rustc 2,003, brave 1,688) leave no
+principled place to put it. Requiring a file to be seen in two consecutive runs
+removes the number but not the problem.
+
+The scanner was not the cause; the rule was. A program reads two kinds of
+files: its own code and resources, which are the same every run, and input,
+which depends on its arguments. Only the first is predictable from the
+executable. Excluding grep, opened-file maps were 8,193 ELF files (15.6 GiB)
+against 52,568 others (111 GiB, more than three times RAM): logs, source files,
+dpkg lists, Python modules, JSON.
+
+Decision:
+
+- **Mapped files are learned whatever their type.** A mapping is a resource the
+  program chose (fonts, icon caches, `locale-archive`), and the address space
+  bounds how many there can be.
+- **Opened files are learned only if they are ELF**: executables, shared and
+  `dlopen`ed libraries. fanotify is still needed for these, because a
+  short-lived program's libraries are invisible to a 20-second `/proc` scan.
+  The check reads four bytes from the descriptor fanotify hands over, so it
+  inspects the opened object itself, costs no extra open, and hits the page
+  cache.
+- fanotify still reports every open for the accuracy metric. `recall` keeps its
+  definition; `recall_elf` restricts the denominator to ELF opens so the
+  model's own range can be compared across versions.
+
+Cost: resources a program reads with `read()` rather than mapping (individual
+PNG/SVG icons, theme CSS, config files) are no longer prefetched, and
+interpreted programs' modules (`.py`, `.js`) were never predictable from the
+interpreter's executable to begin with.

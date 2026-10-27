@@ -89,6 +89,12 @@ Keys: `q` quit, `p` pause the display, `s` save state now, `r` reload config.
 - **precision** — of the files preload-ng warmed, how many were then opened.
 - **recall** — of the eligible files that were opened, how many had been warmed.
   This is the one that says whether preload-ng is earning its keep.
+- **elf** — the same recall over ELF files only. Of the files a program merely
+  opens, preload-ng learns only executables and libraries; a document or a log
+  is input, not part of the program, so it is never learned and plain recall
+  counts it as a miss. **unlearned** in the model pane counts those opens. A
+  large number there means something is reading a lot of files as input — a
+  recursive grep, a backup, an indexer — and none of it enters the model.
 - **unavailable** in the accuracy pane means file-open events are not being
   observed at all — fanotify needs `CAP_SYS_ADMIN`. It is not the same as 0%,
   so it is shown differently.
