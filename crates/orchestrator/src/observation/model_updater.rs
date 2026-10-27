@@ -33,6 +33,8 @@ pub struct ModelDelta {
     pub period: u64,
     /// 保持期間を過ぎて外れた exe と map の数。
     pub forgotten: Forgotten,
+    /// open されたが ELF でないので学習しなかったファイルの数（`observation::elf`）。
+    pub unlearned_opens: usize,
 }
 
 pub trait ModelUpdater: Send + Sync {
@@ -76,6 +78,7 @@ impl ModelUpdater for DefaultModelUpdater {
         let mut seen_paths: FxHashSet<Arc<Path>> =
             FxHashSet::with_capacity_and_hasher(hint, Default::default());
         let mut now = stores.model_time;
+        let mut unlearned_opens = 0usize;
 
         for event in observation {
             match event {
@@ -99,9 +102,18 @@ impl ModelUpdater for DefaultModelUpdater {
                         .entry(path.clone())
                         .or_insert_with(|| CandidateExe::new(path.clone(), *pid));
                 }
-                // 出所は問わない。procfs の「マップされている」も fanotify の「開かれた」も、
-                // 「この exe はこのファイルを使う」という同じ証拠として扱う。区別が
-                // 要るのは精度計測（metrics::accuracy）だけ。
+                // **open されただけのファイルは ELF だけを学習する。** マップされている
+                // ファイルは種類を問わずプログラムが使う資源だが、open されただけの
+                // ELF でないファイルの大半は入力で、exe からは予測できない
+                // （再帰 grep 1 回で 597 万件入った）。理由は `observation::elf`。
+                //
+                // それ以外は出所を問わない。procfs の「マップされている」も fanotify の
+                // 「開かれた ELF」も、「この exe はこのファイルを使う」という同じ証拠。
+                ObservationEvent::MapSeen { origin, map, .. }
+                    if *origin == ObservationOrigin::FileOpen && !map.elf =>
+                {
+                    unlearned_opens += 1;
+                }
                 ObservationEvent::MapSeen {
                     exe_path,
                     map,
@@ -122,7 +134,10 @@ impl ModelUpdater for DefaultModelUpdater {
             }
         }
 
-        let mut delta = ModelDelta::default();
+        let mut delta = ModelDelta {
+            unlearned_opens,
+            ..Default::default()
+        };
         let mut active_exe_ids = FxHashSet::default();
 
         for (_, candidate) in candidates.into_iter() {

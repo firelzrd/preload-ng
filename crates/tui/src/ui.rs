@@ -227,6 +227,9 @@ fn render_counters(frame: &mut Frame, area: Rect, app: &App) {
             // 入ってくる数だけでなく出ていく数も出す。ここが常に 0 なら記帳は
             // 伸びる一方で、保持期間が効いていない。
             labelled("gone", format!("{}e/{}m", c.gone_exes, c.gone_maps)),
+            // open されたが学習しなかったデータファイル。ここが大きいのは、何かが
+            // 大量のファイルを入力として読んでいるとき（再帰 grep など）。
+            labelled("unlearned", c.unlearned_opens.to_string()),
         ]
         .concat(),
     );
@@ -472,6 +475,14 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(
                 format!("{:>6}", format::percent(acc.recall_plan_attributed)),
                 Style::default().fg(quality_color(acc.recall_plan_attributed)),
+            ),
+            // open されただけのファイルは ELF しか学習しない。全 open の recall には
+            // 当てに行かないデータファイルが外れとして入るので、学習の範囲に限った
+            // 値を並べる。
+            Span::raw("   elf "),
+            Span::styled(
+                format!("{:>6}", format::percent(acc.recall_elf)),
+                Style::default().fg(quality_color(acc.recall_elf)),
             ),
         ])),
         rows[2],

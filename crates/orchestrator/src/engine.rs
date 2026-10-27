@@ -467,7 +467,11 @@ impl PreloadEngine {
             // そもそも prefetch 対象外のパスを除くのが目的（ADR-0001 のとおり、
             // フィルタの権威はここではなく AdmissionPolicy にある）。
             let eligible = self.services.admission.allow_map(&map.path);
-            opens.push((map.path.clone(), eligible));
+            opens.push(crate::metrics::ObservedOpen {
+                path: map.path.clone(),
+                eligible,
+                elf: map.elf,
+            });
         }
 
         // fanotify が動いていれば、通常はどこかの tick で必ず何らかの open を拾う。
@@ -510,6 +514,7 @@ impl PreloadEngine {
             new_maps: model_delta.new_maps.len(),
             gone_exes: model_delta.forgotten.exes,
             gone_maps: model_delta.forgotten.maps,
+            unlearned_opens: model_delta.unlearned_opens,
             top_n: DEFAULT_TOP_N,
         });
 

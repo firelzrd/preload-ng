@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::stats::FanotifyCounters;
+use crate::observation::elf::starts_with_elf_magic;
 use nix::sys::fanotify::Fanotify;
 use rustc_hash::FxHashMap;
 use std::os::fd::AsRawFd;
@@ -15,6 +16,8 @@ pub(super) struct FileMeta {
     pub(super) size: u64,
     pub(super) device: u64,
     pub(super) inode: u64,
+    /// 先頭が ELF マジックか（`observation::elf`）。
+    pub(super) elf: bool,
 }
 
 #[derive(Default)]
@@ -119,10 +122,18 @@ pub(super) fn reader_loop(
             if !meta.is_file() || meta.len() == 0 {
                 continue;
             }
+            // イベントに付いてきた fd から読む。開き直さないので、パスが差し替わって
+            // いても開かれた実体を調べられる。fanotify の fd を読んでも新たな
+            // イベントは起きず、中身は open された直後なのでページキャッシュにある。
+            let elf = fd
+                .try_clone_to_owned()
+                .map(|owned| starts_with_elf_magic(&std::fs::File::from(owned)))
+                .unwrap_or(false);
             let file_meta = FileMeta {
                 size: meta.len(),
                 device: meta.st_dev(),
                 inode: meta.st_ino(),
+                elf,
             };
 
             // Resolve exe path of the opening process (reuse buffer).

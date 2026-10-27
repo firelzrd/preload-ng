@@ -62,6 +62,7 @@ fn populated_snapshot() -> StatusSnapshot {
             new_maps: 19,
             gone_exes: 1,
             gone_maps: 6,
+            unlearned_opens: 3,
         },
         memory: Some(MemoryView {
             total_bytes: 32 * 1024 * 1024 * 1024,
@@ -105,6 +106,10 @@ fn populated_snapshot() -> StatusSnapshot {
             prefetched: 4094,
             covered_opens: 880,
             eligible_opens: 1433,
+            // 他のどこにも出ない値にして、表示されたことを確かめられるようにする。
+            recall_elf: 0.871,
+            elf_opens: 412,
+            elf_covered_opens: 359,
             // 計画長ベースの名目値と、実読みちベースの実測値をわざと離す。
             // （777 MiB はこのフィクスチャの他のどこにも出ない値にする）
             wasted_bytes: 777 * 1024 * 1024,
@@ -357,6 +362,18 @@ fn recall_shows_the_plan_attributed_share_separately() {
         screen.contains("9.3%"),
         "計画由来の recall も並べる\n{screen}"
     );
+}
+
+#[test]
+fn recall_shows_the_elf_share_and_unlearned_opens() {
+    // open されただけのファイルは ELF しか学習しない。全 open の recall には当てに
+    // 行かないデータファイルが外れとして入るので、学習の範囲に限った値を並べ、
+    // 学習しなかった open の数も出す。
+    let screen = draw(&app_with(populated_snapshot()));
+
+    assert!(screen.contains("elf"), "{screen}");
+    assert!(screen.contains("87.1%"), "ELF に限った recall\n{screen}");
+    assert!(screen.contains("unlearned"), "{screen}");
 }
 
 #[test]

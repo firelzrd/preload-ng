@@ -2,4 +2,6 @@
 
 mod accuracy;
 
-pub use accuracy::{AccuracyTracker, AccuracyView, Config as AccuracyConfig, PrefetchRecord};
+pub use accuracy::{
+    AccuracyTracker, AccuracyView, Config as AccuracyConfig, ObservedOpen, PrefetchRecord,
+};

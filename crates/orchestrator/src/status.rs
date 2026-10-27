@@ -96,6 +96,11 @@ pub struct Counts {
     /// 保持期間を過ぎて外れた数。増えないなら記帳は伸びる一方になる。
     pub gone_exes: usize,
     pub gone_maps: usize,
+    /// 直近の tick で、open されたが ELF でないので学習しなかったファイルの数。
+    ///
+    /// 入力として読まれたデータファイル（検索対象、文書、ログ）がここに出る。
+    /// 学習の規則は `observation::elf` を参照。
+    pub unlearned_opens: usize,
 }
 
 /// メモリ関連の値。単位はすべて **バイト**。
@@ -220,6 +225,7 @@ pub struct SnapshotInput<'a> {
     pub new_maps: usize,
     pub gone_exes: usize,
     pub gone_maps: usize,
+    pub unlearned_opens: usize,
     pub top_n: usize,
 }
 
@@ -245,6 +251,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
         new_maps,
         gone_exes,
         gone_maps,
+        unlearned_opens,
         top_n,
     } = input;
 
@@ -262,6 +269,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
         new_maps,
         gone_exes,
         gone_maps,
+        unlearned_opens,
     };
 
     let memory = memstat.map(|mem| MemoryView {
@@ -508,6 +516,7 @@ mod tests {
             new_maps: 0,
             gone_exes: 0,
             gone_maps: 0,
+            unlearned_opens: 0,
             top_n: DEFAULT_TOP_N,
         }
     }
@@ -772,6 +781,7 @@ mod scored_map_tests {
             new_maps: 0,
             gone_exes: 0,
             gone_maps: 0,
+            unlearned_opens: 0,
             top_n: DEFAULT_TOP_N,
         });
 
@@ -929,6 +939,7 @@ mod metric_compat_tests {
             new_maps: 0,
             gone_exes: 0,
             gone_maps: 0,
+            unlearned_opens: 0,
             top_n: DEFAULT_TOP_N,
         });
 
@@ -1002,6 +1013,7 @@ mod metric_compat_tests {
             new_maps: 0,
             gone_exes: 0,
             gone_maps: 0,
+            unlearned_opens: 0,
             top_n: DEFAULT_TOP_N,
         });
         assert_eq!(snapshot.prefetch.planned_bytes, 9000);

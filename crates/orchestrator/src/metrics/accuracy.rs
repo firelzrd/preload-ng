@@ -127,6 +127,17 @@ pub struct AccuracyView {
     pub prefetched: u64,
     pub covered_opens: u64,
     pub eligible_opens: u64,
+    /// 適格 open のうち、**ELF の open に限った** recall。
+    ///
+    /// open されただけのファイルは ELF しか学習しない（`observation::elf`）ので、
+    /// [`recall`](Self::recall) の分母には、学習の対象にならないデータファイルの
+    /// open が「外れ」として入っている。こちらはモデルが当てに行く範囲での的中率。
+    /// マップされて学習された ELF 以外の資源（フォントなど）は入らない。
+    pub recall_elf: f32,
+    /// [`recall_elf`](Self::recall_elf) の分母（適格な ELF の open）。
+    pub elf_opens: u64,
+    /// [`recall_elf`](Self::recall_elf) の分子。
+    pub elf_covered_opens: u64,
     /// prefetch が実際に I/O を行っているか。
     ///
     /// `--no-prefetch` や `prefetch_concurrency = 0` では [`NoopPrefetcher`] が
@@ -205,6 +216,9 @@ impl Default for AccuracyView {
             prefetched: 0,
             covered_opens: 0,
             eligible_opens: 0,
+            recall_elf: 0.0,
+            elf_opens: 0,
+            elf_covered_opens: 0,
             io_performed: false,
             wasted_bytes: 0,
             fetched_bytes: 0,
@@ -213,6 +227,27 @@ impl Default for AccuracyView {
             window_ticks: 0,
             precision_history: Vec::new(),
             top_uncovered: Vec::new(),
+        }
+    }
+}
+
+/// tick で観測された 1 件の open。
+#[derive(Debug, Clone)]
+pub struct ObservedOpen {
+    pub path: Arc<Path>,
+    /// prefetch 対象になりうるか（`AdmissionPolicy::allow_map`）。
+    pub eligible: bool,
+    /// 開かれたファイルが ELF か。[`AccuracyView::recall_elf`] の分母を決める。
+    pub elf: bool,
+}
+
+/// (パス, 適格か) から。ELF かどうかは分からないので `false`。
+impl From<(Arc<Path>, bool)> for ObservedOpen {
+    fn from((path, eligible): (Arc<Path>, bool)) -> Self {
+        Self {
+            path,
+            eligible,
+            elf: false,
         }
     }
 }
@@ -253,6 +288,9 @@ struct Coverage {
     eligible: u64,
     covered: u64,
     plan_attributed: u64,
+    /// `eligible` のうち ELF の open と、そのうち温かかったもの。
+    elf: u64,
+    elf_covered: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -384,16 +422,25 @@ impl AccuracyTracker {
 
     /// tick で観測された open を記録する。
     ///
-    /// `opens` の各要素は (パス, そのパスが prefetch 対象になりうるか)。
+    /// `opens` の各要素は [`ObservedOpen`]。(パス, そのパスが prefetch 対象になりうるか)
+    /// も渡せる（ELF かどうかは不明として扱う）。
     pub fn record_opens<I>(&mut self, opens: I)
     where
-        I: IntoIterator<Item = (Arc<Path>, bool)>,
+        I: IntoIterator,
+        I::Item: Into<ObservedOpen>,
     {
         let mut eligible = 0u64;
         let mut covered = 0u64;
         let mut plan_attributed = 0u64;
+        let mut elf = 0u64;
+        let mut elf_covered = 0u64;
 
-        for (path, is_eligible) in opens {
+        for open in opens {
+            let ObservedOpen {
+                path,
+                eligible: is_eligible,
+                elf: is_elf,
+            } = open.into();
             // 「温めて当たった」と「温めていないが載っていた」を分ける。従来は
             // この 2 つを `found` 1 つに潰していたため、recall の分子の 82% が
             // プリフェッチの功績なのかページキャッシュの功績なのかを区別できなかった
@@ -414,6 +461,12 @@ impl AccuracyTracker {
             let found = planned_hit || resident_hit;
             if is_eligible {
                 eligible += 1;
+                if is_elf {
+                    elf += 1;
+                    if found {
+                        elf_covered += 1;
+                    }
+                }
                 if found {
                     covered += 1;
                     if planned_hit {
@@ -431,6 +484,8 @@ impl AccuracyTracker {
             eligible,
             covered,
             plan_attributed,
+            elf,
+            elf_covered,
         });
         while self.coverage.len() > self.config.history {
             self.coverage.pop_front();
@@ -505,6 +560,10 @@ impl AccuracyTracker {
                 (e + row.eligible, c + row.covered, a + row.plan_attributed)
             });
         let recall = ratio(covered_opens, eligible_opens);
+        let (elf_opens, elf_covered_opens) =
+            self.coverage.iter().fold((0u64, 0u64), |(e, c), row| {
+                (e + row.elf, c + row.elf_covered)
+            });
 
         let mut top_uncovered: Vec<(std::path::PathBuf, u64)> = self
             .uncovered
@@ -528,6 +587,9 @@ impl AccuracyTracker {
             prefetched,
             covered_opens,
             eligible_opens,
+            recall_elf: ratio(elf_covered_opens, elf_opens),
+            elf_opens,
+            elf_covered_opens,
             wasted_bytes,
             fetched_bytes,
             wasted_fetched_bytes,
@@ -684,6 +746,31 @@ mod tests {
         assert_eq!(v.eligible_opens, 2);
         assert_eq!(v.covered_opens, 1);
         assert_eq!(v.recall, 0.5);
+    }
+
+    #[test]
+    fn recall_elf_counts_only_eligible_elf_opens() {
+        // open されただけのデータファイルは学習しないので、全 open の recall では
+        // 外れとして分母に入る。ELF に限った recall はそれを除いて並べる。
+        let open = |path: &str, eligible, elf| ObservedOpen {
+            path: p(path),
+            eligible,
+            elf,
+        };
+        let mut t = tracker(3, 100);
+        record(&mut t, 1, [(p("/lib/a.so"), 100)]);
+        t.record_opens([
+            open("/lib/a.so", true, true),          // ELF・温まっていた
+            open("/lib/b.so", true, true),          // ELF・温まっていない
+            open("/home/u/notes.txt", true, false), // データ → recall_elf の分母に入れない
+            open("/proc/x.so", false, true),        // 不適格な ELF → どちらの分母にも入れない
+        ]);
+
+        let v = t.view();
+        assert_eq!((v.elf_covered_opens, v.elf_opens), (1, 2));
+        assert_eq!(v.recall_elf, 0.5);
+        assert_eq!(v.eligible_opens, 3, "全 open の recall の定義は変えない");
+        assert!((v.recall - 1.0 / 3.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1248,7 +1335,7 @@ mod attribution_tests {
         for scan in 2..=6 {
             t.record_prefetch(scan, [], [], &Default::default(), true);
             // エンジンは open が無くても毎 tick 呼ぶ。これで窓が回る。
-            t.record_opens([]);
+            t.record_opens(std::iter::empty::<ObservedOpen>());
         }
         let v = t.view();
         assert_eq!(v.plan_attributed_opens, 0, "窓を抜けたら消える");

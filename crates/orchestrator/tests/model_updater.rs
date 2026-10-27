@@ -72,6 +72,9 @@ fn a_file_open_observation_does_not_mark_the_exe_running() {
     let mut stores = Stores::default();
 
     let exe: Arc<Path> = Arc::from(Path::new("/usr/bin/git"));
+    // fanotify は libc を開いたのを見た。ELF なので学習の対象になる。
+    let mut libc = MapSegment::new("/usr/lib/libc.so.6", 0, 2_220_400, 10);
+    libc.elf = true;
     let observation = vec![
         ObservationEvent::ObsBegin {
             time: 10,
@@ -84,7 +87,7 @@ fn a_file_open_observation_does_not_mark_the_exe_running() {
         },
         ObservationEvent::MapSeen {
             exe_path: exe.clone(),
-            map: MapSegment::new("/usr/lib/libc.so.6", 0, 2_220_400, 10),
+            map: libc,
             origin: ObservationOrigin::FileOpen,
         },
         ObservationEvent::ObsEnd {
@@ -150,4 +153,76 @@ fn a_procfs_observation_does_mark_the_exe_running() {
         .id_by_key(&ExeKey::from_arc(exe.clone()))
         .expect("exe");
     assert!(stores.exes.get(id).unwrap().running);
+}
+
+/// open されただけのファイルは ELF だけを学習する。マップされているファイルは
+/// 種類を問わず学習する。
+///
+/// 再帰 grep 1 回で、検索対象 597 万件が grep の map として入ったことへの対処。
+/// 入力として読まれたファイルは exe から予測できない。
+#[test]
+fn only_elf_is_learned_from_opens_while_mapped_files_are_learned_regardless() {
+    let config = Config::default();
+    let policy = DefaultAdmissionPolicy::new(&config);
+    let mut updater = DefaultModelUpdater::new(&config);
+    let mut stores = Stores::default();
+
+    let exe_path: Arc<Path> = Arc::from(Path::new("/usr/bin/app"));
+    let segment = |path: &str, elf: bool| {
+        let mut map = MapSegment::from_arc(Arc::from(Path::new(path)), 0, config.model.minsize, 0);
+        map.elf = elf;
+        map
+    };
+    let seen = |map: MapSegment, origin| ObservationEvent::MapSeen {
+        exe_path: exe_path.clone(),
+        map,
+        origin,
+    };
+
+    let observation = vec![
+        ObservationEvent::ObsBegin {
+            time: 0,
+            scan_id: 1,
+        },
+        ObservationEvent::ExeSeen {
+            path: exe_path.clone(),
+            pid: 1,
+            origin: ObservationOrigin::FileOpen,
+        },
+        // open された ELF: 学習する（短命なプログラムのライブラリはこれでしか見えない）。
+        seen(
+            segment("/usr/lib/libplugin.so", true),
+            ObservationOrigin::FileOpen,
+        ),
+        // open されただけのデータ: 学習しない。
+        seen(
+            segment("/home/user/notes.txt", false),
+            ObservationOrigin::FileOpen,
+        ),
+        // マップされているデータ: 学習する（フォントやアイコンキャッシュ）。
+        seen(
+            segment("/usr/share/fonts/font.ttf", false),
+            ObservationOrigin::ProcMaps,
+        ),
+        ObservationEvent::ObsEnd {
+            time: 0,
+            scan_id: 1,
+            warnings: Vec::new(),
+        },
+    ];
+
+    let delta = updater.apply(&mut stores, &observation, &policy).unwrap();
+
+    let mut learned: Vec<String> = stores
+        .maps
+        .iter()
+        .map(|(_, map)| map.path.display().to_string())
+        .collect();
+    learned.sort();
+    assert_eq!(
+        learned,
+        vec!["/usr/lib/libplugin.so", "/usr/share/fonts/font.ttf"],
+        "delta: {delta:?}"
+    );
+    assert_eq!(delta.unlearned_opens, 1);
 }

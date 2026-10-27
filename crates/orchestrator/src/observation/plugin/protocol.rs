@@ -127,9 +127,15 @@ pub fn to_event(
             if size == 0 {
                 return None;
             }
+            let mut map = MapSegment::from_arc(map_path, 0, size, time);
+            // open 由来は ELF かどうかで学習が決まる（`observation::elf`）。
+            // fanotify と同じ規則をプラグインにも当てる。マップ由来は調べない。
+            if origin == ObservationOrigin::FileOpen {
+                map.elf = crate::observation::elf::is_elf(&map.path);
+            }
             Some(ObservationEvent::MapSeen {
                 exe_path,
-                map: MapSegment::from_arc(map_path, 0, size, time),
+                map,
                 origin,
             })
         }
@@ -241,6 +247,31 @@ mod tests {
             ObservationEvent::MapSeen { map, .. } => assert_eq!(map.length, 1234),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_file_open_map_is_checked_for_elf() {
+        // open 由来は ELF だけが学習される。プラグインにも fanotify と同じ規則を
+        // 当てるため、デーモン側で先頭を調べる。
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&text, "not code").unwrap();
+
+        let elf_of = |path: &Path, origin| {
+            let msg = PluginMessage::MapSeen {
+                exe: PathBuf::from("/usr/bin/foo"),
+                path: path.to_path_buf(),
+                size: Some(8),
+            };
+            match to_event(msg, origin, 0).expect("event") {
+                ObservationEvent::MapSeen { map, .. } => map.elf,
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+        assert!(elf_of(Path::new("/bin/sh"), ObservationOrigin::FileOpen));
+        assert!(!elf_of(&text, ObservationOrigin::FileOpen));
+        // マップ由来は種類を問わず学習するので、調べない。
+        assert!(!elf_of(Path::new("/bin/sh"), ObservationOrigin::ProcMaps));
     }
 
     #[test]
