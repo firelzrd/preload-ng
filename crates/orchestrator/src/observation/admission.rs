@@ -212,7 +212,8 @@ impl DefaultAdmissionPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct AdmissionPolicyStats {
     pub cache_enabled: bool,
     pub cache_hits: u64,

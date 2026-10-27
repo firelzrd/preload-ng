@@ -56,6 +56,7 @@ impl Default for Config {
 
 /// 外へ出す集計結果。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AccuracyView {
     /// 計測が成立しているか。
     ///

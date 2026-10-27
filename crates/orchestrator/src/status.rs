@@ -36,6 +36,7 @@ pub const STATUS_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_TOP_N: usize = 32;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatusSnapshot {
     pub schema_version: u32,
     /// デーモンのバージョン（`CARGO_PKG_VERSION`）。
@@ -72,6 +73,7 @@ pub struct StatusSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Counts {
     pub exes: usize,
     pub maps: usize,
@@ -101,6 +103,7 @@ pub struct Counts {
 /// [`MemStat`] は KB 単位（`ProcfsScanner::read_memstat` が `/1024` している）だが、
 /// 消費側で単位を取り違える事故を避けるため、ここでバイトに正規化して外へ出す。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemoryView {
     pub total_bytes: u64,
     pub available_bytes: u64,
@@ -118,6 +121,7 @@ pub struct MemoryView {
 /// 特に prefetch 段は I/O 待ちを含むので、他の段と混ぜると CPU コストの評価が
 /// できなくなる。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TickTimings {
     pub scan: Duration,
     pub update: Duration,
@@ -130,6 +134,7 @@ pub struct TickTimings {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PrefetchView {
     /// 計画に入ったマップ数。
     pub planned_maps: usize,
@@ -154,7 +159,8 @@ pub struct PrefetchView {
     pub failures: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScoredExe {
     pub path: String,
     pub score: f32,
@@ -164,6 +170,7 @@ pub struct ScoredExe {
 
 /// スコアの付いたマップ 1 件。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScoredMap {
     pub path: String,
     pub score: f32,

@@ -68,6 +68,7 @@ pub struct PluginModelConfig {
 
 /// どの予測モデルが実際に動いているか。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PredictorStatus {
     /// 設定で指定されたモデルの名前。
     pub configured: String,

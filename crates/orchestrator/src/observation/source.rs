@@ -60,6 +60,7 @@ pub trait ObservationSource: Send + Sync {
 /// あっても変わらない。一方 fanotify の `marked_mounts` のような固有の値は
 /// [`detail`](Self::detail) に置き、汎用の型に特定実装の語彙を持ち込まない。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SourceStats {
     pub name: String,
     /// 起動以降に出したイベントの**累計**。

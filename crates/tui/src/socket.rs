@@ -38,6 +38,23 @@ impl SocketSource {
         })
     }
 
+    /// 版違いを 1 回だけ警告する。
+    ///
+    /// 不一致は握り潰さない。一部フィールドが既定値で埋まったまま表示されると、
+    /// 古い値を現状と誤読する。毎行やるとログが埋まるので 1 回だけ（画面には
+    /// 常時表示される）。
+    fn warn_on_schema_mismatch(&mut self, daemon: u32) {
+        if daemon == orchestrator::STATUS_SCHEMA_VERSION || self.warned_schema {
+            return;
+        }
+        self.warned_schema = true;
+        warn!(
+            daemon,
+            client = orchestrator::STATUS_SCHEMA_VERSION,
+            "status schema version mismatch; some fields may be missing"
+        );
+    }
+
     /// 接続できなかったときに利用者へ出す説明。
     pub fn explain_failure(path: &Path, err: &io::Error) -> String {
         match err.kind() {
@@ -78,24 +95,34 @@ impl StatusSource for SocketSource {
                 continue;
             }
 
+            // 版を先に見る。
+            //
+            // `StatusSnapshot` 側には `#[serde(default)]` を付けてあるので、フィールドが
+            // 減ったくらいではパースは壊れない。それでも型そのものを変えられた行は
+            // 落ちる。それを「1 行壊れていた」として捨てると、TUI は最初の 1 行を
+            // 待ったまま固まる（画面には "waiting for the first snapshot" が出るだけ）。
+            // 版が違っているなら、版違いだと分かる形で見せる。
+            let reported_version = serde_json::from_str::<serde_json::Value>(&line)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("schema_version")
+                        .and_then(|version| version.as_u64())
+                        .map(|version| version as u32)
+                });
+
             match serde_json::from_str::<StatusSnapshot>(&line) {
                 Ok(snapshot) => {
-                    // 不一致は握り潰さない。一部フィールドが既定値で埋まったまま
-                    // 表示されると、古い値を現状と誤読する。警告は 1 回だけ出し、
-                    // 毎行ログを埋めないようにする（画面には常時表示される）。
-                    if !self.warned_schema
-                        && snapshot.schema_version != orchestrator::STATUS_SCHEMA_VERSION
-                    {
-                        self.warned_schema = true;
-                        warn!(
-                            daemon = snapshot.schema_version,
-                            client = orchestrator::STATUS_SCHEMA_VERSION,
-                            "status schema version mismatch; some fields may be missing"
-                        );
-                    }
+                    self.warn_on_schema_mismatch(snapshot.schema_version);
                     return Some(snapshot);
                 }
                 Err(err) => {
+                    if let Some(daemon) = reported_version {
+                        if daemon != orchestrator::STATUS_SCHEMA_VERSION {
+                            self.warn_on_schema_mismatch(daemon);
+                            continue;
+                        }
+                    }
                     // 1 行壊れていても接続ごと畳む必要はない。次の行を待つ。
                     warn!(?err, "failed to parse status snapshot; skipping line");
                     continue;
@@ -190,6 +217,59 @@ mod tests {
             "操作を送る経路がないので、送れるように見せてはいけない"
         );
         assert_eq!(source.describe(), path.display().to_string());
+
+        let _ = server.await;
+    }
+
+    /// 相手が知らないフィールドを欠いた行を送ってきても読めること。
+    ///
+    /// `StatusSnapshot` に `#[serde(default)]` が無いと、フィールドを 1 つ消しただけで
+    /// 全行がパース失敗になり、TUI は "waiting for the first snapshot" のまま固まる。
+    #[tokio::test]
+    async fn a_snapshot_missing_fields_still_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.sock");
+        let sparse = format!(
+            "{{\"schema_version\":{},\"scan_id\":7,\"app_version\":\"0.0.1\"}}\n",
+            orchestrator::STATUS_SCHEMA_VERSION
+        );
+        let foreign = "{\"schema_version\":999,\"scan_id\":9}\n".to_string();
+        let server = serve_lines(path.clone(), vec![sparse, foreign]).await;
+
+        let mut source = SocketSource::connect(&path).await.expect("connect");
+        let snapshot = source.next().await.expect("欠けた行でも読める");
+        assert_eq!(snapshot.scan_id, 7);
+        assert_eq!(snapshot.app_version, "0.0.1");
+        assert_eq!(snapshot.counts, orchestrator::Counts::default());
+        assert!(snapshot.top_exes.is_empty());
+        assert!(!source.warned_schema, "版が合っているなら警告しない");
+
+        // 版が違っていても捨てずに返す。表示はして、警告を 1 回出す。
+        let other = source.next().await.expect("版違いも返す");
+        assert_eq!(other.scan_id, 9);
+        assert!(source.warned_schema, "版違いを警告すること");
+
+        let _ = server.await;
+    }
+
+    /// 型まで違う行が版違いで送られてきたとき、版違いとして扱う。
+    ///
+    /// パース失敗を「壊れた 1 行」として黙って捨てると、原因が版違いでも
+    /// 分からない。ここでは警告を出したうえで次の行へ進む。
+    #[tokio::test]
+    async fn an_unparsable_line_from_another_version_is_reported_as_a_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.sock");
+        let wrong_shape = "{\"schema_version\":999,\"counts\":\"not-an-object\"}\n".to_string();
+        let server = serve_lines(path.clone(), vec![wrong_shape, line(2)]).await;
+
+        let mut source = SocketSource::connect(&path).await.expect("connect");
+        assert_eq!(
+            source.next().await.expect("次の行は読める").scan_id,
+            2,
+            "読み取れない行は飛ばして次へ進む"
+        );
+        assert!(source.warned_schema, "版違いを「壊れた行」に混ぜない");
 
         let _ = server.await;
     }
