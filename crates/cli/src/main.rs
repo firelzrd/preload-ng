@@ -26,6 +26,17 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 use tui::{ControlHandle, EmbeddedSource, LogBuffer, SocketSource, TuiCommand};
 
+/// 状態パスが決まらなかったときに出す警告。
+///
+/// in-memory は「学習した内容を保存しない」を意味する。沈黙して学習を失わせる
+/// 構成にしないため、`StateDirectory=`（systemd）を第一の対処として明示的に勧める。
+/// 文言は `main.rs` 下のテストで照合する。
+const NO_STATE_PATH_WARNING: &str = "no persistence path resolved (HOME not set?); \
+    using in-memory state only — learned model state will NOT be saved. \
+    Set StateDirectory=preload-ng in the systemd unit (the daemon then uses \
+    /var/lib/preload-ng/state.db), or export HOME / XDG_CACHE_HOME, \
+    or set [persistence] state_path";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -68,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
         let repo = SqliteRepository::new(path.clone()).await?;
         Box::new(repo) as Box<dyn orchestrator::persistence::StateRepository>
     } else {
-        warn!("no persistence path resolved (HOME not set?); using in-memory state only");
+        warn!("{}", NO_STATE_PATH_WARNING);
         Box::new(NoopRepository) as Box<dyn orchestrator::persistence::StateRepository>
     };
 
@@ -263,24 +274,79 @@ fn load_config_from_cli(cli: &Cli) -> anyhow::Result<Config> {
         Config::load_multiple(config_paths)?
     };
 
-    if let Some(path) = cli.state.clone().or(config.persistence.state_path.clone()) {
-        config.persistence.state_path = Some(path);
-    }
-
-    if config.persistence.state_path.is_none() {
-        config.persistence.state_path = default_state_path();
-    }
+    // 明示的な指定が最優先（CLI `--state` は設定より強い）。明示が無いときだけ
+    // `StateDirectory=` → `XDG_CACHE_HOME` → `HOME/.cache` の既定解決へ進む。
+    let explicit_state = cli
+        .state
+        .clone()
+        .or_else(|| config.persistence.state_path.clone());
+    config.persistence.state_path = match explicit_state {
+        Some(path) => Some(path),
+        None => default_state_path(),
+    };
 
     Ok(config)
 }
 
-/// Resolve the default state database path via XDG Base Directory.
-fn default_state_path() -> Option<std::path::PathBuf> {
-    let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+/// 状態 DB のパスを「設定 → systemd → 環境変数」の順で決める純関数。
+///
+/// 優先順位（番号が小さいほど強い）:
+///   1. 明示的な `state_path`（CLI `--state` または設定の `[persistence] state_path`）
+///   2. systemd の `StateDirectory=` が与える `$STATE_DIRECTORY`
+///   3. `$XDG_CACHE_HOME`
+///   4. `$HOME/.cache`
+///   5. どれからも決まらなければ `None`（呼び出し側が in-memory に落として警告する）
+///
+/// 環境変数を引数で受ける。`std::env` を読まないためテストがプロセス環境を
+/// 汚さず、並列実行される他テストに干渉しない。
+///
+/// `StateDirectory=` が渡すのは `/var/lib/<name>` という**ディレクトリ**なので、
+/// 現行既定のファイルパス `<dir>/preload-ng/state.db` と同じ形に組み立てるため
+/// ここでは `<STATE_DIRECTORY の先頭>/state.db` を返す（末尾の読み替えはしない）。
+fn resolve_state_path(
+    explicit: Option<std::path::PathBuf>,
+    state_directory: Option<&std::ffi::OsStr>,
+    xdg_cache_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path);
+    }
+
+    // systemd は `StateDirectory=` が設定されると `STATE_DIRECTORY` を
+    // コロン区切りリストで生やす。先頭が unit 自身の状態ディレクトリ。
+    // 空・相対パスは採用しない（現行挙動と同じく次の候補へ落ちる）。
+    if let Some(dir) = state_directory
+        .map(|raw| {
+            raw.to_string_lossy()
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .filter(|first| !first.is_empty())
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
+    {
+        return Some(dir.join("state.db"));
+    }
+
+    let cache_dir = xdg_cache_home
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| std::path::PathBuf::from(h).join(".cache")))?;
     Some(cache_dir.join("preload-ng").join("state.db"))
+}
+
+/// 設定に明示が無いときの既定パス。環境変数を読むだけの薄い皮で、
+/// 実際の順序決定は `resolve_state_path()` が行う。
+fn default_state_path() -> Option<std::path::PathBuf> {
+    resolve_state_path(
+        None,
+        std::env::var_os("STATE_DIRECTORY").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 /// 設定に従って観測の情報源を組み立てる。
@@ -530,5 +596,180 @@ fn install_signal_handlers(cli: Cli, control_tx: mpsc::UnboundedSender<ControlEv
     #[cfg(not(unix))]
     {
         let _ = (cli, control_tx);
+    }
+}
+
+#[cfg(test)]
+mod state_path_tests {
+    //! 状態パス解決のテスト。
+    //!
+    //! `resolve_state_path()` は環境変数を引数で受ける純関数なので、ここで
+    //! `std::env::set_var()` は使わない。プロセス環境を汚さないため、
+    //! 他テストと並列実行しても干渉しない。
+
+    use super::{NO_STATE_PATH_WARNING, resolve_state_path};
+    use std::ffi::{OsStr, OsString};
+    use std::path::PathBuf;
+
+    fn os(s: &str) -> OsString {
+        OsString::from(s)
+    }
+
+    /// base `038eef4` 時点の `default_state_path()` を、環境変数を注入する形に
+    /// 書き直した基準実装。`STATE_DIRECTORY` を見ない旧挙動との照合に使う。
+    fn legacy_state_path(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+        let cache_dir = xdg
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home.map(|h| PathBuf::from(h).join(".cache")))?;
+        Some(cache_dir.join("preload-ng").join("state.db"))
+    }
+
+    // (a) `StateDirectory=` は `/var/lib/<name>` という**ディレクトリ**を渡す。
+    //     現行既定と同じ「ファイルパス」に組み立てると `<dir>/state.db`。
+    #[test]
+    fn state_directory_resolves_to_dir_plus_state_db() {
+        let dir = os("/var/lib/preload-ng");
+        assert_eq!(
+            resolve_state_path(None, Some(dir.as_os_str()), None, None),
+            Some(PathBuf::from("/var/lib/preload-ng/state.db"))
+        );
+    }
+
+    // systemd は `STATE_DIRECTORY` をコロン区切りリストにすることがある。先頭を使う。
+    #[test]
+    fn state_directory_uses_the_first_entry_of_the_colon_list() {
+        let dirs = os("/var/lib/preload-ng:/var/lib/other");
+        assert_eq!(
+            resolve_state_path(None, Some(dirs.as_os_str()), None, None),
+            Some(PathBuf::from("/var/lib/preload-ng/state.db"))
+        );
+    }
+
+    // 末尾の読み替えはしない: `state.db` を足すだけ。`preload-ng` サブディレクトリは挟まない。
+    #[test]
+    fn state_directory_appends_only_state_db() {
+        let dir = os("/var/lib/preload-ng");
+        let got = resolve_state_path(None, Some(dir.as_os_str()), None, None).unwrap();
+        assert_eq!(got.file_name().unwrap(), "state.db");
+        assert_eq!(got.parent().unwrap(), PathBuf::from("/var/lib/preload-ng"));
+        assert_ne!(
+            got,
+            PathBuf::from("/var/lib/preload-ng/preload-ng/state.db")
+        );
+    }
+
+    // (b) 明示指定（CLI `--state` → 設定の `[persistence] state_path`）は
+    //     `STATE_DIRECTORY` に勝つ。本番の `config.toml` と `ExecStart=--state` は
+    //     この経路で動くので、移植後も状態パスは `/var/lib/preload-ng/state.db` のまま。
+    #[test]
+    fn explicit_state_path_beats_state_directory() {
+        let explicit = PathBuf::from("/etc/preload-ng/custom.db");
+        let dir = os("/var/lib/preload-ng");
+        let xdg = os("/tmp/xdg-cache");
+        let home = os("/root");
+        assert_eq!(
+            resolve_state_path(
+                Some(explicit.clone()),
+                Some(dir.as_os_str()),
+                Some(xdg.as_os_str()),
+                Some(home.as_os_str())
+            ),
+            Some(explicit)
+        );
+    }
+
+    // (c) `STATE_DIRECTORY` 未設定なら従来と同一（`XDG_CACHE_HOME` → `HOME/.cache`）。
+    #[test]
+    fn without_state_directory_xdg_cache_home_wins_over_home() {
+        let xdg = os("/tmp/xdg-cache");
+        let home = os("/root");
+        assert_eq!(
+            resolve_state_path(None, None, Some(xdg.as_os_str()), Some(home.as_os_str())),
+            Some(PathBuf::from("/tmp/xdg-cache/preload-ng/state.db"))
+        );
+    }
+
+    #[test]
+    fn without_state_directory_falls_back_to_home_cache() {
+        let home = os("/root");
+        assert_eq!(
+            resolve_state_path(None, None, None, Some(home.as_os_str())),
+            Some(PathBuf::from("/root/.cache/preload-ng/state.db"))
+        );
+    }
+
+    // 絶対パスでない `XDG_CACHE_HOME` は旧実装どおり無視して `HOME` へ落ちる。
+    #[test]
+    fn relative_xdg_cache_home_is_ignored_as_before() {
+        let xdg = os("relative/cache");
+        let home = os("/root");
+        assert_eq!(
+            resolve_state_path(None, None, Some(xdg.as_os_str()), Some(home.as_os_str())),
+            Some(PathBuf::from("/root/.cache/preload-ng/state.db"))
+        );
+    }
+
+    // (c 補強) `STATE_DIRECTORY` が「未設定 / 空 / 相対」のとき、旧挙動と
+    //     **完全一致**することを入力の全組み合わせで照合する。
+    #[test]
+    fn unusable_state_directory_keeps_base_behaviour_exactly() {
+        let cases: [(Option<&str>, Option<&str>); 10] = [
+            (None, None),
+            (None, Some("/root")),
+            (Some("/tmp/xdg"), Some("/root")),
+            (Some("/tmp/xdg"), None),
+            (Some("relative/xdg"), Some("/root")),
+            (Some("relative/xdg"), Some("relative/home")),
+            (Some(""), Some("/root")),
+            (Some("/tmp/xdg"), Some("")),
+            (Some(""), None),
+            (Some("/tmp/xdg"), Some("/srv/home")),
+        ];
+        let relative = os("var/lib/preload-ng");
+        let empty = os("");
+        for (xdg, home) in cases {
+            let xdg_os = xdg.map(os);
+            let home_os = home.map(os);
+            let xdg_ref = xdg_os.as_deref();
+            let home_ref = home_os.as_deref();
+            let base = legacy_state_path(xdg_ref, home_ref);
+            // 未設定: `STATE_DIRECTORY` を渡さない構成は旧実装そのもの。
+            assert_eq!(
+                resolve_state_path(None, None, xdg_ref, home_ref),
+                base,
+                "unset STATE_DIRECTORY (xdg={xdg:?} home={home:?})"
+            );
+            // 相対: 採用せず旧挙動。
+            assert_eq!(
+                resolve_state_path(None, Some(relative.as_os_str()), xdg_ref, home_ref),
+                base,
+                "relative STATE_DIRECTORY (xdg={xdg:?} home={home:?})"
+            );
+            // 空: 採用せず旧挙動。
+            assert_eq!(
+                resolve_state_path(None, Some(empty.as_os_str()), xdg_ref, home_ref),
+                base,
+                "empty STATE_DIRECTORY (xdg={xdg:?} home={home:?})"
+            );
+        }
+    }
+
+    // (d) HOME 未設定かつ `STATE_DIRECTORY` も無い → `None`（呼び出し側が in-memory 化）。
+    #[test]
+    fn no_home_and_no_state_directory_resolves_to_none() {
+        assert_eq!(resolve_state_path(None, None, None, None), None);
+    }
+
+    // 同じ状況の警告文が `StateDirectory=` を勧めていること。沈黙して学習を
+    // 失わせる構成にしないための検査。
+    #[test]
+    fn in_memory_warning_recommends_state_directory() {
+        assert!(
+            NO_STATE_PATH_WARNING.contains("StateDirectory=preload-ng"),
+            "warning must recommend StateDirectory=: {NO_STATE_PATH_WARNING}"
+        );
+        assert!(NO_STATE_PATH_WARNING.contains("in-memory state only"));
+        assert!(NO_STATE_PATH_WARNING.contains("will NOT be saved"));
     }
 }
