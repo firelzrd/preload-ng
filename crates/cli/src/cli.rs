@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 
 /// Command line interface for preload-ng.
 #[derive(Debug, Parser, Clone)]
-#[command(about, long_about, version)]
+// `name` overrides the crate name (`cli`), which is an implementation detail nobody
+// outside this workspace can read. The installed binary is `preload-ng`, so that is
+// what `--version` and the usage line must say; before this both builds of the same
+// version printed the identical `cli 0.3.4` and only a sha256 told them apart.
+#[command(name = "preload-ng", about, long_about, version)]
 pub struct Cli {
     /// Path to a configuration file.
     #[arg(short, long, value_name = "FILE")]
