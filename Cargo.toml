@@ -41,6 +41,7 @@ moka = { version = "0.12.8", features = ["sync"] }
 clap = { version = "4.5.56", features = ["derive"] }
 tempfile = "3.24.0"
 libc = "0.2.180"
+sha2 = "0.10.9"
 rustc-hash = "2.1.1"
 half = "2.6.0"
 serde_json = "1.0.151"

@@ -1,0 +1,63 @@
+# Historical fixture: the unit shipped by commit 8fc2bee4 ("systemd adaptation").
+#
+# It is kept here as a *negative* fixture. `crates/xtask/tests/unit_audit.rs`
+# asserts that the audit rejects it, so adding one of these lines to
+# packaging/preload-ng.service fails the test suite. The unit tests are the
+# reason this fixture is in the repository at all.
+[Unit]
+Description=preload-ng adaptive readahead daemon
+Documentation=https://github.com/firelzrd/preload-ng
+After=local-fs.target
+ConditionPathExists=/usr/local/bin/preload-ng
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/preload-ng
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGINT
+TimeoutStopSec=15s
+
+StateDirectory=preload-ng
+StateDirectoryMode=0750
+
+ConfigurationDirectory=preload-ng
+ConfigurationDirectoryMode=0755
+
+DynamicUser=yes
+
+AmbientCapabilities=CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_SYS_ADMIN
+
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=all
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+OOMScoreAdjust=200
+
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,315 @@
+#![allow(clippy::print_stdout)]
+
+//! Parsing and auditing of the packaged systemd units.
+//!
+//! This is the part of the packaging that must not rot. The unit files in
+//! `packaging/` are the product; a later developer adding one of the
+//! "standard hardening" lines breaks the daemon in a way that shows up as
+//! "fanotify unavailable" weeks later. So the rules are encoded as code and
+//! asserted in `crates/xtask/tests/unit_audit.rs`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Directives that must never appear in a preload-ng unit.
+///
+/// Each entry is the reason a later developer must not add it.
+pub const FORBIDDEN_DIRECTIVES: &[(&str, &str)] = &[
+    (
+        "ProtectProc",
+        "ProtectProc=invisible hides other users' /proc/<pid>/maps and /proc/<pid>/exe, \
+         which is the daemon's only source of scored maps (observation/procfs_source.rs).",
+    ),
+    (
+        "DynamicUser",
+        "DynamicUser=yes hands StateDirectory= to a transient uid that stops existing when \
+         the unit stops, so the learned database ends up owned by a uid that is not in /etc/passwd.",
+    ),
+    (
+        "IOSchedulingClass",
+        "The measured host's elevator is ADIOS 3.3.0, which never consults ioprio; the line \
+         only creates the belief that I/O priority is honoured.",
+    ),
+    (
+        "IOScheduling",
+        "Same as IOSchedulingClass=: ioprio is ignored by the ADIOS elevator, and the daemon \
+         already asks for ionice IDLE itself (crates/cli/src/priority.rs).",
+    ),
+    (
+        "CPUScheduling",
+        "A CPU scheduling policy is not what protects the interactive desktop here; Nice= is \
+         (measured: all threads inherit Nice=19 set by systemd before exec).",
+    ),
+    (
+        "ProcSubset",
+        "ProcSubset= only makes sense together with ProtectProc=, which is forbidden above.",
+    ),
+];
+
+/// Syscalls that the allow-list must contain.
+///
+/// `systemd-analyze syscall-filter` on the measured host: `fanotify_init` and
+/// `fanotify_mark` are members of `@privileged`, which `@system-service` does
+/// NOT include; `mincore` exists only in `@known`.
+pub const REQUIRED_SYSCALLS: &[&str] = &["mincore", "fanotify_init", "fanotify_mark"];
+
+/// A unit file read into sections and key/value pairs.
+#[derive(Debug, Clone, Default)]
+pub struct UnitFile {
+    pub sections: Vec<String>,
+    /// (section, key, value) in file order, comments dropped.
+    pub entries: Vec<(String, String, String)>,
+}
+
+impl UnitFile {
+    /// Parse a systemd unit file. Comments and continuation lines are handled;
+    /// this is deliberately not a full systemd parser, it is a directive audit.
+    pub fn parse(text: &str) -> Self {
+        let mut parsed = Self::default();
+        let mut section = String::new();
+        for raw in text.lines() {
+            let line = raw.trim_end();
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                section = trimmed[1..trimmed.len() - 1].to_string();
+                if !parsed.sections.contains(&section) {
+                    parsed.sections.push(section.clone());
+                }
+                continue;
+            }
+            let Some((key, value)) = trimmed.split_once('=') else {
+                continue;
+            };
+            parsed.entries.push((
+                section.clone(),
+                key.trim().to_string(),
+                value.trim().to_string(),
+            ));
+        }
+        parsed
+    }
+
+    /// All values of a key in a section, in file order.
+    pub fn values(&self, section: &str, key: &str) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(s, k, _)| s == section && k == key)
+            .map(|(_, _, v)| v.clone())
+            .collect()
+    }
+
+    /// First value of a key in a section.
+    pub fn value(&self, section: &str, key: &str) -> Option<String> {
+        self.values(section, key).into_iter().next()
+    }
+
+    /// Directives grouped as `(section, key)` for reporting.
+    pub fn directives(&self) -> BTreeMap<String, Vec<String>> {
+        let mut map = BTreeMap::new();
+        for (section, key, value) in &self.entries {
+            map.entry(format!("{section}:{key}"))
+                .or_insert_with(Vec::new)
+                .push(value.clone());
+        }
+        map
+    }
+}
+
+/// Audit the rules that apply to both unit flavours.
+///
+/// Returns problems; an empty vector means acceptable.
+pub fn audit_unit(unit: &UnitFile) -> Vec<String> {
+    let mut problems = Vec::new();
+
+    for (forbidden, reason) in FORBIDDEN_DIRECTIVES {
+        let hits: Vec<String> = unit
+            .entries
+            .iter()
+            .filter(|(_, key, _)| key.starts_with(forbidden))
+            .map(|(section, key, value)| format!("[{section}] {key}={value}"))
+            .collect();
+        for hit in hits {
+            problems.push(format!("{hit}: forbidden ({reason})"));
+        }
+    }
+
+    // A deny-list (`~`) in SystemCallFilter removes syscalls the daemon needs.
+    for value in unit.values("Service", "SystemCallFilter") {
+        if value.split_whitespace().any(|token| token.starts_with('~')) {
+            problems.push(format!(
+                "[Service] SystemCallFilter={value}: deny-list (~) is forbidden; \
+                 fanotify_init/fanotify_mark live in @privileged and \
+                 nice/ioprio_set/setpriority live in @resources"
+            ));
+        }
+    }
+
+    // The allow-list must name the syscalls @system-service does not carry.
+    let allowed: Vec<String> = unit
+        .values("Service", "SystemCallFilter")
+        .iter()
+        .filter(|value| !value.split_whitespace().any(|token| token.starts_with('@')))
+        .flat_map(|value| value.split_whitespace().map(str::to_string))
+        .collect();
+    for required in REQUIRED_SYSCALLS {
+        if !allowed.iter().any(|token| token == required) {
+            problems.push(format!(
+                "[Service] SystemCallFilter: allow-list is missing `{required}` \
+                 (@system-service does not contain it)"
+            ));
+        }
+    }
+
+    // Requirements that come from measured behaviour, not from taste.
+    for (section, key, expected) in [
+        ("Service", "Nice", "19"),
+        ("Service", "Restart", "on-failure"),
+    ] {
+        match unit.value(section, key).as_deref() {
+            Some(v) if v == expected => {}
+            Some(v) => problems.push(format!(
+                "[{section}] {key}={v}: expected {expected} (measured on the host; \
+                 see docs/packaging.md)"
+            )),
+            None => problems.push(format!(
+                "[{section}] {key} is missing (expected {expected})"
+            )),
+        }
+    }
+
+    for (section, key) in [
+        ("Service", "RestartSec"),
+        ("Unit", "StartLimitIntervalSec"),
+        ("Unit", "StartLimitBurst"),
+    ] {
+        if unit.value(section, key).is_none() {
+            problems.push(format!("[{section}] {key} is missing"));
+        }
+    }
+
+    for key in ["ExecStart", "KillSignal", "ExecReload", "RuntimeDirectory"] {
+        if unit.value("Service", key).is_none() {
+            problems.push(format!("[Service] {key} is missing"));
+        }
+    }
+
+    if unit.value("Install", "WantedBy").is_none() {
+        problems.push("[Install] WantedBy is missing".to_string());
+    }
+
+    problems
+}
+
+/// Audit the system unit: it runs as root, owns the learned database, and
+/// carries the fanotify capabilities.
+pub fn audit_system_unit(unit: &UnitFile) -> Vec<String> {
+    let mut problems = audit_unit(unit);
+
+    for (key, expected) in [
+        ("User", "root"),
+        ("Group", "preload-ng"),
+        ("StateDirectory", "preload-ng"),
+    ] {
+        match unit.value("Service", key).as_deref() {
+            Some(v) if v == expected => {}
+            Some(v) => problems.push(format!("[Service] {key}={v}: expected {expected}")),
+            None => problems.push(format!("[Service] {key} is missing (expected {expected})")),
+        }
+    }
+
+    if unit.value("Service", "CapabilityBoundingSet").is_none() {
+        problems.push("[Service] CapabilityBoundingSet is missing".to_string());
+    } else if !unit
+        .value("Service", "CapabilityBoundingSet")
+        .is_some_and(|v| v.split_whitespace().any(|c| c == "CAP_SYS_ADMIN"))
+    {
+        problems.push(
+            "[Service] CapabilityBoundingSet: CAP_SYS_ADMIN is required by fanotify_init \
+             (FAN_UNLIMITED_QUEUE) and fanotify_mark(FAN_MARK_FILESYSTEM)"
+                .to_string(),
+        );
+    }
+
+    if unit
+        .value("Service", "CapabilityBoundingSet")
+        .is_some_and(|v| {
+            v.split_whitespace()
+                .any(|c| c == "CAP_FANOTIFY_ACCESS_PERMISSIONS")
+        })
+    {
+        problems.push(
+            "[Service] CapabilityBoundingSet: CAP_FANOTIFY_ACCESS_PERMISSIONS is not needed \
+             (no FAN_CLASS_PERM, FAN_REPORT_FID or FAN_RENAME in observation/fanotify/)"
+                .to_string(),
+        );
+    }
+
+    problems
+}
+
+/// Audit the user unit: it has no capabilities and must not pretend otherwise.
+pub fn audit_user_unit(unit: &UnitFile) -> Vec<String> {
+    let mut problems = audit_unit(unit);
+
+    for key in ["User", "Group", "AmbientCapabilities", "StateDirectory"] {
+        if let Some(value) = unit.value("Service", key) {
+            problems.push(format!(
+                "[Service] {key}={value}: a user unit runs as the signed-in user; \
+                 root-only identity and directory setup belongs to the system unit"
+            ));
+        }
+    }
+
+    if unit.value("Install", "WantedBy").as_deref() != Some("default.target") {
+        problems
+            .push("[Install] WantedBy=default.target is what a user manager starts".to_string());
+    }
+
+    if unit
+        .value("Service", "Environment")
+        .is_none_or(|v| !v.contains("XDG_CACHE_HOME"))
+    {
+        problems.push(
+            "[Service] Environment=XDG_CACHE_HOME= is missing: the state database path comes \
+             from XDG_CACHE_HOME/HOME, and systemd sets neither for a service"
+                .to_string(),
+        );
+    }
+
+    problems
+}
+
+/// Audit by flavour.
+pub fn audit_for_flavour(unit: &UnitFile, user_service: bool) -> Vec<String> {
+    if user_service {
+        audit_user_unit(unit)
+    } else {
+        audit_system_unit(unit)
+    }
+}
+
+/// Where the packaged units live inside the repository.
+pub fn packaged_unit_path(user_service: bool) -> PathBuf {
+    let name = if user_service {
+        "preload-ng@user.service"
+    } else {
+        "preload-ng.service"
+    };
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("packaging")
+        .join(name)
+}
+
+/// Read and audit one packaged unit. Returns the unit and its problems.
+pub fn load_packaged_unit(user_service: bool) -> Result<(UnitFile, Vec<String>), String> {
+    let path = packaged_unit_path(user_service);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let unit = UnitFile::parse(&text);
+    let problems = audit_for_flavour(&unit, user_service);
+    Ok((unit, problems))
+}

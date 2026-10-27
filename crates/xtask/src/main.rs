@@ -22,6 +22,8 @@ mod prefetch_harness;
 mod report;
 mod stats;
 
+use xtask::install::{self, InstallOptions};
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use report::{HostInfo, Report};
@@ -58,6 +60,30 @@ struct Cli {
 enum Commands {
     /// Run fmt + clippy + tests. Needs no root and is safe to run any time.
     Gate,
+
+    /// Install the binary and the systemd unit. Writes files; enables nothing.
+    ///
+    /// The plan is printed first. `--dry-run` writes nothing, `--force` is
+    /// needed to overwrite a newer or unrecognisable installation, and
+    /// `systemctl enable` / `start` are never run (docs/packaging.md).
+    Install {
+        /// Install prefix. Default /usr/local, so the binary is /usr/local/bin/preload-ng.
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<PathBuf>,
+        /// Unit directory. Default /etc/systemd/system, $XDG_CONFIG_HOME/systemd/user with --user.
+        #[arg(long, value_name = "DIR")]
+        unit_dir: Option<PathBuf>,
+        /// Install the user service (packaging/preload-ng@user.service) instead of the system unit.
+        #[arg(long)]
+        user: bool,
+        /// Print every decision and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Allow overwriting a newer, equal-version-different-build, or unrecognisable installation.
+        #[arg(long)]
+        force: bool,
+    },
+
 
     /// Check that every prefetch backend actually makes pages resident.
     ///
@@ -159,6 +185,20 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Gate => gate(),
+        Commands::Install {
+            prefix,
+            unit_dir,
+            user,
+            dry_run,
+            force,
+        } => install::run(&InstallOptions {
+            prefix: prefix.unwrap_or_else(|| PathBuf::from(install::DEFAULT_PREFIX)),
+            unit_dir,
+            user,
+            dry_run,
+            force,
+            ..InstallOptions::default()
+        }),
         Commands::VerifyResidency { files, concurrency } => {
             verify_residency(files, concurrency).await
         }
