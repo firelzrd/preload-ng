@@ -100,6 +100,9 @@ counters.
 
 See [GUIDE.md](./GUIDE.md).
 
+Installing the daemon as a service is `cargo xtask install` (systemd units, unit
+audit, downgrade guard, uninstall): see [docs/packaging.md](./docs/packaging.md).
+
 ## Configuration
 
 An example configuration is available at [docs/config.example.toml](./docs/config.example.toml).

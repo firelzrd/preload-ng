@@ -1,0 +1,94 @@
+# preload-ng — user service (template instance `user`).
+#
+# Run it as the signed-in user: `cargo xtask install --user` puts this file
+# into $XDG_CONFIG_HOME/systemd/user/ and `systemctl --user` starts it.
+# It is NOT a copy of the system unit. The two differ on purpose:
+#
+#   * A user service has no capabilities. fanotify_init needs CAP_SYS_ADMIN,
+#     so fanotify is unavailable here; the daemon logs
+#     "fanotify init failed (need CAP_SYS_ADMIN)" and keeps running on the
+#     procfs scanner alone (crates/cli/src/main.rs build_scanner). Coverage is
+#     narrower, that is expected.
+#   * The daemon runs as the user, so the state database must be writable by
+#     that user. StateDirectory= is not available to user units on systemd 249
+#     (it appeared for user units in systemd 254), so this unit uses the
+#     daemon's own path resolution instead: XDG_CACHE_HOME, then HOME/.cache
+#     (crates/cli/src/main.rs default_state_path) -> ~/.cache/preload-ng/state.db.
+#     XDG_CACHE_HOME is set explicitly below so the path does not depend on how
+#     the user manager was started (a session started without it still resolves
+#     through HOME).
+#   * The status socket is /run/<uid>/preload-ng/status.sock for a non-root
+#     process: crates/cli/src/status_server.rs default_socket_path() uses
+#     XDG_RUNTIME_DIR. RuntimeDirectory=preload-ng makes systemd create exactly
+#     that directory (in the user manager it lands under $XDG_RUNTIME_DIR), so
+#     the socket and the directory agree without any chgrp (no group is needed:
+#     the socket is 0600 and belongs to this user).
+#   * ProtectHome= and the system-wide /etc config are not applicable.
+#
+# Same rule as the system unit, for the same reasons:
+# no ProtectProc, no DynamicUser, no SystemCallFilter deny-list,
+# no IOSchedulingClass= / IOScheduling= / CPUScheduling=
+# (the elevator on the measured host is ADIOS 3.3.0, which ignores ioprio).
+# The allow-list carries mincore, fanotify_init and fanotify_mark; fanotify is
+# refused by the kernel here for lack of capability, not by seccomp.
+
+[Unit]
+Description=preload-ng adaptive readahead daemon (user %i)
+Documentation=https://github.com/firelzrd/preload-ng
+
+# StartLimit* is honoured per unit, so the crash-loop ceiling is repeated here.
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+
+# The prefix is the same for the user service; `cargo xtask install --user`
+# installs the binary into --prefix (default /usr/local/bin) when it can write
+# there, and into $HOME/.local/bin when the prefix is not writable. Keep this
+# line equal to the installed path (docs/packaging.md).
+ExecStart=/usr/local/bin/preload-ng
+
+# Explicit XDG base for the state database: ~/.cache/preload-ng/state.db.
+# Put `state_path = "..."` in ~/.config/preload-ng/config.toml to move it.
+# Do not point a user service and the system service at the same file: the
+# daemon takes a single-instance lock per state database and refuses the second
+# instance (crates/cli/src/main.rs), and the two services cannot share a file
+# that root owns at 0600.
+Environment=XDG_CACHE_HOME=%h/.cache
+
+# The status socket goes to $XDG_RUNTIME_DIR/preload-ng/status.sock.
+RuntimeDirectory=preload-ng
+# Owner-only: this is one user's private directory under a tmpfs that is wiped
+# at logout.
+RuntimeDirectoryMode=0700
+
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# Nice=19: same reason as the system unit (the daemon's own nice(19) reaches
+# only the main thread; systemd's setpriority() before exec covers every
+# thread). Lowering priority needs no privilege.
+Nice=19
+
+# Sandboxing available to a user unit without privileges. ProtectProc= is not
+# used, same as the system unit: hiding other users' /proc entries is the
+# daemon's job, not its blindfold.
+PrivateTmp=yes
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=mincore fanotify_init fanotify_mark
+
+Restart=on-failure
+RestartSec=30
+
+[Install]
+# default.target is the user manager's multi-user.target.
+WantedBy=default.target

@@ -1,0 +1,165 @@
+# preload-ng — systemd unit for the adaptive readahead daemon.
+#
+# Verified on: Zorin OS 17.3 (Ubuntu 22.04 jammy base), systemd 249,
+# kernel 6.12.74-cachyos, block layer elevator ADIOS 3.3.0.
+# See docs/packaging.md for the measured evidence behind every line.
+#
+# DO NOT ADD the directives that the old `8fc2bee4` unit had. Each of them
+# breaks this daemon, and the unit tests in crates/xtask/src/install.rs fail
+# if they appear here:
+#
+#   SystemCallFilter=~@privileged @resources  -> deny-list kills fanotify_init,
+#                                    fanotify_mark (both are @privileged) and
+#                                    nice/setpriority/ioprio_set (@resources).
+#                                    The daemon then observes nothing.
+#   ProtectProc=invisible           -> /proc/<pid>/maps and /proc/<pid>/exe of
+#                                    other users disappear, so scored maps of a
+#                                    running executable drop to zero.
+#   DynamicUser=yes                 -> combined with StateDirectory= it hands
+#                                    the learned DB to a transient uid, so the
+#                                    state file is owned by a uid that no longer
+#                                    exists after the unit stops.
+#   IOSchedulingClass= / IOScheduling= / CPUScheduling= -> the elevator here
+#                                    (ADIOS 3.3.0) ignores ioprio entirely
+#                                    (0 references in the patch, measured under
+#                                    74% load), so these lines only create the
+#                                    false belief that I/O priority is honoured.
+#
+# Install: `cargo xtask install` (see docs/packaging.md). It never enables or
+# starts the unit by default.
+
+[Unit]
+Description=preload-ng adaptive readahead daemon
+Documentation=https://github.com/firelzrd/preload-ng
+# The daemon marks filesystems via fanotify, so the local filesystems must be
+# mounted before it starts; marking a mount that is not up yet is lost coverage.
+After=local-fs.target
+Wants=local-fs.target
+
+# A failing tick can end the process (engine.rs propagates `?`, and the release
+# profile is panic=abort). systemd restarts it, but a crash loop must not run
+# unthrottled: at most 5 starts per hour, 30 s apart.
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+
+# The binary is installed by `cargo xtask install` to /usr/local/bin/preload-ng
+# (change the prefix with `--prefix`; docs/packaging.md explains how this line
+# must follow the prefix).
+#
+# `--state` is explicit on purpose: at this revision `default_state_path()` in
+# crates/cli/src/main.rs reads only XDG_CACHE_HOME and HOME, so with User=root
+# the daemon would put the learned database into /root/.cache. `--state`
+# outranks the configured persistence.state_path, which keeps the state in the
+# StateDirectory= below on every host.
+ExecStart=/usr/local/bin/preload-ng --state /var/lib/preload-ng/state.db
+
+# SIGUSR2/SIGHUP reload path: the engine carries the learned model across a
+# config reload (crates/cli/src/signals.rs), so a reload must not restart.
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGTERM is caught and triggers save_on_shutdown (added in 4fa5c19); SIGINT
+# would skip that save and lose the last tick's learning.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+User=root
+# The group exists only for the status socket. The daemon creates the socket
+# 0600 root:root (crates/cli/src/status_server.rs), so `preload-ng top` cannot
+# reach it. RuntimeDirectoryGroup= does not exist in systemd 249 and SocketGroup=
+# only applies to Socket= units, so the group and mode are fixed up after start
+# (see ExecStartPost). 0666/0777 are deliberately not used: the snapshot carries
+# the list of running paths, process counts and memory.
+Group=preload-ng
+
+# /var/lib/preload-ng is created by systemd and owned by root with mode 0750,
+# i.e. writable by the daemon (User=root) and not world-readable. The learned
+# database is the user's data; losing it is unrecoverable.
+StateDirectory=preload-ng
+StateDirectoryMode=0750
+# /etc/preload-ng is read by the config loader (crates/cli/src/cli.rs
+# system_config_path). Created here so a fresh install starts cleanly.
+ConfigurationDirectory=preload-ng
+ConfigurationDirectoryMode=0755
+# /run/preload-ng holds the status socket. Even under ProtectSystem=strict the
+# paths declared by StateDirectory=/RuntimeDirectory= stay writable (systemd.exec:
+# these settings imply BindPaths=).
+RuntimeDirectory=preload-ng
+# The group may traverse the directory but not list it; the socket's own 0660 is
+# the real boundary.
+RuntimeDirectoryMode=0750
+
+# The socket's group and mode are set after the daemon binds it, retrying for
+# 5 s because binding happens concurrently with service start.
+ExecStartPost=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ -S /run/preload-ng/status.sock ]; then chgrp preload-ng /run/preload-ng/status.sock && chmod 0660 /run/preload-ng/status.sock && exit 0; fi; sleep 0.25; done; exit 0'
+
+# Capabilities, justified by the fanotify calls in the code:
+#   CAP_SYS_ADMIN    fanotify_init(FAN_CLOEXEC|FAN_CLASS_NOTIF|FAN_NONBLOCK|
+#                    FAN_UNLIMITED_QUEUE)  -> observation/fanotify/mod.rs:44-48
+#                    fanotify_mark(FAN_MARK_ADD|FAN_MARK_FILESYSTEM, FAN_OPEN, fd)
+#                    -> observation/fanotify/marks.rs:228-233
+#                    FAN_UNLIMITED_QUEUE needs CAP_SYS_ADMIN on top of plain
+#                    fanotify, which already requires it. No FAN_CLASS_PERM,
+#                    FAN_REPORT_FID or FAN_RENAME is used, so
+#                    CAP_FANOTIFY_ACCESS_PERMISSIONS is NOT needed.
+#   CAP_FOWNER       open(2) with O_NOATIME -> prefetch/executor.rs:149. As a
+#                    non-owner without CAP_FOWNER this is EPERM (measured:
+#                    recall 0.3% -> 28.6% once CAP_FOWNER was granted).
+#   CAP_SYS_PTRACE   readlink of other users' /proc/<pid>/exe and reading
+#                    /proc/<pid>/maps under PTRACE_MODE_READ_FSCREDS
+#                    -> observation/procfs_source.rs:31, 248
+#   CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH  warming other users' 0600 files
+#                    (browsers' ~/.config trees and the like).
+# AmbientCapabilities carries them into the process; the bounding set is the
+# ceiling, so a compromised daemon cannot grow beyond these five.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_FOWNER CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_SYS_ADMIN CAP_FOWNER CAP_SYS_PTRACE CAP_DAC_OVERRIDE
+
+# Sandboxing that was measured to keep observation, prediction and prefetch
+# working. ProtectProc=/ProcSubset= are deliberately absent (see the header).
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+
+# ALLOW-list only, never a deny-list (`~`).
+# `systemd-analyze syscall-filter` puts fanotify_init and fanotify_mark in
+# @privileged, which @system-service does NOT contain; mincore exists only in
+# @known. So a deny-list like `~@privileged @resources` deletes the daemon's
+# whole observation path and its ability to lower its own priority.
+SystemCallFilter=@system-service
+SystemCallFilter=mincore fanotify_init fanotify_mark
+
+# Nice=19 unifies every thread. crates/cli/src/priority.rs calls nice(19), but
+# that only affects the main thread: measured 2026-10-27, the 16 tokio workers
+# created at startup kept the unit's inherited value (16 threads at nice 10).
+# systemd applies setpriority() before exec, so every thread inherits 19.
+Nice=19
+# No IOSchedulingClass=, no IOScheduling=, no CPUScheduling*.
+# Measured on this host: the elevator is ADIOS 3.3.0
+# (/sys/block/nvme0n1/queue/scheduler = [adios]) and ADIOS does not consult
+# ioprio at all, so IOPRIO_CLASS_IDLE is ignored by the block layer. The daemon
+# asks for ionice IDLE itself (crates/cli/src/priority.rs); writing it here
+# would only suggest a protection that does not exist. Real protection is the
+# nice value and the small total prefetch volume.
+OOMScoreAdjust=200
+
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
