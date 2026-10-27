@@ -15,7 +15,7 @@ use orchestrator::{
         CompositeScanner, DefaultAdmissionPolicy, DefaultModelUpdater, FanotifySource,
         ObservationSource, PluginConfig, PluginSource, ProcfsSource,
     },
-    persistence::{NoopRepository, SqliteRepository},
+    persistence::{InstanceLock, NoopRepository, SqliteRepository},
     prediction::{MarkovModel, PluginModel, PluginModelConfig, PredictionModel},
     prefetch::{GreedyPrefetchPlanner, NoopPrefetcher, PrefetchRegistry, Prefetcher},
 };
@@ -43,6 +43,24 @@ async fn main() -> anyhow::Result<()> {
 
     priority::lower_process_priority();
     let config = load_config_from_cli(&cli)?;
+
+    // 二重起動ガード。状態の保存は「全部 DELETE してから書き直し」なので、同じ
+    // 状態 DB を二つのインスタンスが使うと、後から保存した側の学習結果だけが
+    // 残り、もう一方が覚えた分は黙って消える。先客がいるなら後から来たほうを
+    // 明確なエラーで止める（握りつぶして続行、はしない）。
+    //
+    // `--no-persist` は状態に触らない。`--once` は保存せずに 1 tick するだけ
+    // なので、どちらもロックしない。ベンチマークやテストが同じ DB を読むために
+    // 本体のデーモンと並走することがある。
+    let _instance_lock = if cli.no_persist || cli.once {
+        None
+    } else if let Some(path) = &config.persistence.state_path {
+        let lock = InstanceLock::acquire(path)?;
+        info!(lock = %lock.path().display(), "single-instance lock acquired");
+        Some(lock)
+    } else {
+        None
+    };
 
     let repo = if cli.no_persist {
         Box::new(NoopRepository) as Box<dyn orchestrator::persistence::StateRepository>

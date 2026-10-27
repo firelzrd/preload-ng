@@ -23,7 +23,9 @@ pub use observation::{
     ProcfsSource, RejectReason, ScanWarning, Scanner, SourceOutput, SourceStats,
 };
 pub use observation::{CompositeScanner, FanotifySource, PluginConfig, PluginSource};
-pub use persistence::{NoopRepository, SqliteRepository, StateRepository, StoresSnapshot};
+pub use persistence::{
+    InstanceLock, NoopRepository, SqliteRepository, StateRepository, StoresSnapshot,
+};
 pub use prediction::{
     MarkovModel, ModelContext, ModelRow, ModelState, PluginModel, PluginModelConfig, Prediction,
     PredictionModel, PredictionSummary, PredictorStatus, derive_map_scores,

@@ -31,4 +31,15 @@ pub enum Error {
 
     #[error("missing map: {0:?}")]
     MapMissing(PathBuf),
+
+    /// 同じ状態 DB を使おうとして起動した先客がいる。
+    ///
+    /// 保存が「全 DELETE → 全 INSERT」なので、二つ並ぶと学習結果が相互に消える。
+    /// 黙って両方動かすより、後から来たほうを明確なエラーで止める。
+    #[error(
+        "another preload-ng instance is already running ({holder}, it holds {}); \
+         refusing to start a second one because both would overwrite the same state database",
+        .lock.display()
+    )]
+    AlreadyRunning { lock: PathBuf, holder: String },
 }
