@@ -130,6 +130,7 @@ pub fn run(options: &Options) -> Result<Outcome> {
     let mut daemon = Daemon::start(options)?;
     let mut rounds = Vec::with_capacity(options.rounds);
     let mut notes = Vec::new();
+    let mut predictor = None;
 
     for round in 1..=options.rounds {
         for app in &options.apps {
@@ -142,12 +143,23 @@ pub fn run(options: &Options) -> Result<Outcome> {
         std::thread::sleep(options.settle);
 
         match daemon.sample() {
-            Ok(sample) => rounds.push(sample.into_round(round)),
+            Ok(sample) => {
+                predictor = sample.predictor.clone().or(predictor);
+                rounds.push(sample.into_round(round));
+            }
             Err(err) => notes.push(format!("round {round}: could not read status: {err}")),
         }
     }
 
     daemon.stop();
+
+    if let Some(p) = predictor.filter(|p| p.fallbacks > 0) {
+        notes.push(format!(
+            "predictor {} fell back to {} in {} cycles (last active: {}); \
+             these numbers are partly or wholly the built-in predictor's",
+            p.configured, p.active, p.fallbacks, p.active
+        ));
+    }
 
     if rounds.is_empty() {
         bail!(
@@ -245,6 +257,21 @@ struct Sample {
     prefetch: SamplePrefetch,
     accuracy: SampleAccuracy,
     timings: SampleTimings,
+    /// 予測プラグインを使ったときだけ載る。古いデーモンは送らない。
+    #[serde(default)]
+    predictor: Option<SamplePredictor>,
+}
+
+/// 実際にどの予測器が動いたか。
+///
+/// プラグインが起動できないと、デーモンは黙って組み込みの予測器へ退避する。
+/// これを見ないと、プラグインの数字のつもりで組み込みの数字を読むことになる
+/// （実際に、実行権限のないプラグインで 1 回そうなった）。
+#[derive(Debug, Clone, Deserialize)]
+struct SamplePredictor {
+    configured: String,
+    active: String,
+    fallbacks: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -312,7 +339,14 @@ impl Sample {
 ///
 /// 実運用の設定を汚さないよう、状態 DB も一時ディレクトリへ置く。`cycle` を
 /// 短くするのは、周回あたり必ず tick が挟まるようにするため。
-pub fn write_config(dir: &Path, cycle_secs: u64) -> Result<PathBuf> {
+///
+/// `predictor` を渡すと、その予測プラグイン（コマンドと引数）を使う。組み込みの
+/// Markov と同じワークロードで比べるため。
+pub fn write_config(
+    dir: &Path,
+    cycle_secs: u64,
+    predictor: Option<(&Path, &[String])>,
+) -> Result<PathBuf> {
     let state = dir.join("state.db");
     let path = dir.join("config.toml");
     let mut file = std::fs::File::create(&path)?;
@@ -323,6 +357,14 @@ pub fn write_config(dir: &Path, cycle_secs: u64) -> Result<PathBuf> {
          [persistence]\nstate_path = {:?}\n",
         state.display().to_string()
     )?;
+    if let Some((command, args)) = predictor {
+        write!(
+            file,
+            "\n[system.predictor]\ncommand = {:?}\nargs = {:?}\n",
+            command.display().to_string(),
+            args
+        )?;
+    }
     Ok(path)
 }
 
@@ -498,12 +540,27 @@ mod tests {
     fn generated_config_points_at_the_temp_state_db() {
         // 実運用の状態 DB を汚さないこと。
         let dir = tempfile::tempdir().unwrap();
-        let path = write_config(dir.path(), 5).unwrap();
+        let path = write_config(dir.path(), 5, None).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("cycle = 5"), "{text}");
         assert!(
             text.contains(dir.path().to_str().unwrap()),
             "state_path が一時ディレクトリを指していない:\n{text}"
+        );
+        assert!(!text.contains("predictor"), "{text}");
+    }
+
+    #[test]
+    fn a_predictor_plugin_goes_into_the_generated_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = vec!["--record".to_string(), "/tmp/t.ndjson".to_string()];
+        let path = write_config(dir.path(), 5, Some((Path::new("/opt/delta.py"), &args))).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[system.predictor]"), "{text}");
+        assert!(text.contains(r#"command = "/opt/delta.py""#), "{text}");
+        assert!(
+            text.contains(r#"args = ["--record", "/tmp/t.ndjson"]"#),
+            "{text}"
         );
     }
 }

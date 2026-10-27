@@ -190,6 +190,12 @@ enum BenchCommands {
         /// Path to the preload-ng binary under test.
         #[arg(long, default_value = "target/release/cli")]
         daemon: PathBuf,
+        /// A predictor plugin to use instead of the built-in Markov chain.
+        #[arg(long)]
+        predictor: Option<PathBuf>,
+        /// An argument for the predictor plugin (repeat for several).
+        #[arg(long = "predictor-arg", allow_hyphen_values = true)]
+        predictor_args: Vec<String>,
     },
 
     /// Diff two saved result files.
@@ -263,7 +269,16 @@ async fn main() -> Result<()> {
             cycle,
             app,
             daemon,
-        }) => bench_accuracy(rounds, cycle, &app, &daemon, &cli.results_dir),
+            predictor,
+            predictor_args,
+        }) => bench_accuracy(
+            rounds,
+            cycle,
+            &app,
+            &daemon,
+            predictor.as_deref().map(|p| (p, predictor_args.as_slice())),
+            &cli.results_dir,
+        ),
         Commands::Bench(BenchCommands::Compare { before, after }) => compare(&before, &after),
     }
 }
@@ -442,6 +457,7 @@ fn bench_accuracy(
     cycle: u64,
     requested: &[String],
     daemon: &std::path::Path,
+    predictor: Option<(&std::path::Path, &[String])>,
     results_dir: &std::path::Path,
 ) -> Result<()> {
     if !daemon.exists() {
@@ -465,7 +481,7 @@ fn bench_accuracy(
     }
 
     let dir = tempfile::tempdir().context("failed to create a temporary directory")?;
-    let config = bench::accuracy::write_config(dir.path(), cycle)?;
+    let config = bench::accuracy::write_config(dir.path(), cycle, predictor)?;
     let socket = dir.path().join("status.sock");
 
     println!(
