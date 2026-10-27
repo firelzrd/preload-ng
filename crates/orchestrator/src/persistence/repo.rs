@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tracing::{debug, warn};
@@ -86,6 +87,10 @@ impl SqliteRepository {
         sqlx::query!("DELETE FROM exe_maps")
             .execute(&mut *tx)
             .await?;
+        // 全部消してから書き直す。つまり **読み直せなかった行はここで消える**。
+        // 起動時に隔離した行（壊れた JSON・別モデル名の行）は `model.rows` に
+        // 入っていないので、この 1 回の保存で DB から無くなる。残るのは
+        // sidecar ファイルだけ（[`Self::quarantine`]）。
         sqlx::query!("DELETE FROM model_state")
             .execute(&mut *tx)
             .await?;
@@ -283,8 +288,10 @@ impl SqliteRepository {
         // 手で書き足された DB を黙って混ぜないため。
         let mut model = ModelState::default();
         let mut mismatched = 0usize;
-        // 解釈できなかった行。DB から消さずに、よそへ書き出して-from 起動は
-        // 続ける。読み取りの途中でプロセスを落とすのが最悪の選択だった。
+        // 捨てた行の退避先。読み取りの途中でプロセスを落とすのが最悪の選択
+        // だったので、行を落とすときは必ずここへ写す。**DB には残らない。**
+        // 次の保存が `DELETE FROM model_state`（`save_snapshot`）で書き直した
+        // とき、この行たちは DB 側から消える。sidecar が唯一の残存物になる。
         let mut quarantined: Vec<QuarantinedRow> = Vec::new();
         for row in rows {
             if model.rows.is_empty() && model.name.is_empty() {
@@ -293,6 +300,21 @@ impl SqliteRepository {
             }
             if row.model_name != model.name || row.version as u32 != model.version {
                 mismatched += 1;
+                // 件数だけ出して中身を捨てると、この行は sidecar にすら残らず
+                // 最初の保存で消える（一番サイレントな欠損だった）。別モデル名・
+                // 別版は「意図的な乗り換え」でもない限り事故なので、退避する。
+                quarantined.push(QuarantinedRow {
+                    reason: "model-mismatch",
+                    model_name: row.model_name.clone(),
+                    version: row.version,
+                    key_a: row.key_a.clone(),
+                    key_b: row.key_b.clone(),
+                    values_json: row.values_json.clone(),
+                    error: format!(
+                        "row says model {:?} version {}, loaded model is {:?} version {}",
+                        row.model_name, row.version, model.name, model.version
+                    ),
+                });
                 continue;
             }
             // 1 行の JSON が壊れているだけで起動を諦めると、状態ファイルが
@@ -301,6 +323,7 @@ impl SqliteRepository {
                 Ok(values) => values,
                 Err(err) => {
                     quarantined.push(QuarantinedRow {
+                        reason: "unparsable-values",
                         model_name: row.model_name.clone(),
                         version: row.version,
                         key_a: row.key_a.clone(),
@@ -321,7 +344,8 @@ impl SqliteRepository {
             warn!(
                 mismatched,
                 model = %model.name,
-                "ignored model_state rows written by a different model or layout"
+                "ignored model_state rows written by a different model or layout; \
+                 they were copied out with the unparsable rows"
             );
         }
         if !quarantined.is_empty() {
@@ -332,11 +356,22 @@ impl SqliteRepository {
         Ok(StoresSnapshot { meta, state })
     }
 
-    /// 解釈できなかった `model_state` の行をよそへ書き出す。
+    /// 捨てた `model_state` の行をよそへ書き出す。
     ///
-    /// **サイレントに捨てない。** 壊れた行はそのまま DB に残し、同じ内容を
-    /// `sidecar` ファイル（`<state>.corrupt-model-rows.jsonl`）に追記する。
+    /// **サイレントに捨てない。** 捨てた行と同じ内容を `sidecar` ファイル
+    /// （`<state>.corrupt-model-rows.jsonl`）に追記する。
+    ///
+    /// **DB には残らない。** 読み取りの時点では DB の行そのものには触らないが、
+    /// 次の保存が `DELETE FROM model_state`（[`Self::save_snapshot`]）で
+    /// 読み直せた行だけを書き直すので、隔離行も mismatch 行もその時点で DB から
+    /// 消える。実態として「移動」なので、sidecar が唯一の残存物になる。
     /// 後から中身を確認できるようにするためで、読み直して直せる保証はない。
+    ///
+    /// 権限は **0600**。中身は exe/map のパスと `values_json`（学習内容そのもの）
+    /// なので、既定（0666 & ~umask → systemd 配下では 0644）では他ユーザから
+    /// 読めてしまう。umask に頼らず明示的に張る（`.mode()` は新規作成時にしか
+    /// 効かないので、過去版が 0644 で作った既存ファイルは `set_permissions` で
+    /// 寄せる）。
     ///
     /// 書き出しに失敗しても起動は止めない。ログに出すだけ出す。
     fn quarantine(&self, rows: &[QuarantinedRow]) {
@@ -346,7 +381,9 @@ impl SqliteRepository {
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
+                .mode(0o600)
                 .open(&path)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             for row in rows {
                 let line = serde_json::to_string(row)
                     .map_err(|err| std::io::Error::other(err.to_string()))?;
@@ -359,25 +396,30 @@ impl SqliteRepository {
                 rows = rows.len(),
                 example = %rows[0].error,
                 quarantine = %path.display(),
-                "skipped model_state rows that do not parse; they were copied out, not deleted"
+                "skipped model_state rows; they are kept in the sidecar file and \
+                 will be dropped from the database by the next save"
             ),
             Err(err) => warn!(
                 rows = rows.len(),
                 example = %rows[0].error,
                 quarantine = %path.display(),
                 %err,
-                "skipped model_state rows that do not parse and could not be copied out"
+                "skipped model_state rows and could not be copied out; \
+                 the next save drops them from the database with no copy left"
             ),
         }
     }
 }
 
-/// 隔離した `model_state` の行。
+/// 捨てた `model_state` の行。
 ///
 /// DB の行そのもの（`values_json` を含む）をそのまま写す。直せるかもしれないし、
 /// 少なくとも「何を捨てたか」は残す。
 #[derive(Debug, Serialize)]
 struct QuarantinedRow {
+    /// なぜ捨てたか。`unparsable-values`（JSON が壊れている）か
+    /// `model-mismatch`（別モデル名・別版が書いた行）。
+    reason: &'static str,
     model_name: String,
     version: i64,
     key_a: String,
@@ -386,7 +428,8 @@ struct QuarantinedRow {
     error: String,
 }
 
-/// 隔離ファイルの場所。DB の隣に置く（同じディレクトリの権限を継ぐ）。
+/// 隔離ファイルの場所。DB の隣に置く。権限は継がず、常に 0600 で作る
+/// （[`SqliteRepository::quarantine`] を参照）。
 fn quarantine_path(db: &Path) -> PathBuf {
     let name = db
         .file_name()
