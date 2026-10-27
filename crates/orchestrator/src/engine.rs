@@ -331,8 +331,16 @@ impl PreloadEngine {
         self.services.model.learn(model_ctx);
         timings.learn = stage.elapsed();
 
+        // 予算が 0 なら、スコアがどうであれ計画は空になる。そこで推論を回すと、
+        // 全 map のスコアを出して捨てるだけになる（600 万 map で 1 tick 1.5 s）。
+        // しかも予算が 0 になるのはメモリが逼迫したときで、大きな表を作るのが
+        // いちばん迷惑な瞬間でもある。学習は上で済んでいるので、モデルは何も
+        // 失わない。memstat が取れなかった tick も計画は空なので同じく省く。
+        let room = self.config.system.dopredict
+            && memstat.is_some_and(|mem| self.services.planner.budget_bytes(&mem) > 0);
+
         let stage = Instant::now();
-        let prediction = if self.config.system.dopredict {
+        let prediction = if room {
             self.services.model.predict(model_ctx)
         } else {
             Prediction::default()
@@ -350,20 +358,15 @@ impl PreloadEngine {
         }
 
         let stage = Instant::now();
-        let plan = if self.config.system.dopredict {
-            if let Some(mem) = memstat {
-                self.services.planner.plan(
-                    &prediction,
-                    &self.stores,
-                    &mem,
-                    &self.residency,
-                    self.scan_id,
-                )
-            } else {
-                PrefetchPlan::empty()
-            }
-        } else {
-            PrefetchPlan::empty()
+        let plan = match memstat {
+            Some(mem) if room => self.services.planner.plan(
+                &prediction,
+                &self.stores,
+                &mem,
+                &self.residency,
+                self.scan_id,
+            ),
+            _ => PrefetchPlan::empty(),
         };
         timings.plan = stage.elapsed();
 
@@ -1044,6 +1047,10 @@ mod tests {
                 skipped_resident: Vec::new(),
             }
         }
+
+        fn budget_bytes(&self, _memstat: &MemStat) -> u64 {
+            1
+        }
     }
 
     #[async_trait]
@@ -1218,6 +1225,95 @@ mod tests {
             .iter()
             .map(|row| (row.keys.clone(), row.values.clone()))
             .collect()
+    }
+
+    /// 学習と推論を別々に数えるモデル。
+    #[derive(Debug, Clone, Default)]
+    struct Counting {
+        learned: Arc<AtomicU32>,
+        predicted: Arc<AtomicU32>,
+    }
+
+    impl PredictionModel for Counting {
+        fn learn(&mut self, _ctx: ModelContext<'_>) {
+            self.learned.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn predict(&mut self, _ctx: ModelContext<'_>) -> Prediction {
+            self.predicted.fetch_add(1, Ordering::SeqCst);
+            Prediction::default()
+        }
+
+        fn name(&self) -> &str {
+            "counting"
+        }
+
+        fn size(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    /// 予算が常に 0 の planner。計画を頼まれたら数える。
+    #[derive(Debug, Clone, Default)]
+    struct NoRoom {
+        planned: Arc<AtomicU32>,
+    }
+
+    impl PrefetchPlanner for NoRoom {
+        fn plan(
+            &self,
+            _prediction: &Prediction,
+            _stores: &Stores,
+            _memstat: &MemStat,
+            _resident: &ResidencyCache,
+            _now: u64,
+        ) -> PrefetchPlan {
+            self.planned.fetch_add(1, Ordering::SeqCst);
+            PrefetchPlan::empty()
+        }
+
+        fn budget_bytes(&self, _memstat: &MemStat) -> u64 {
+            0
+        }
+    }
+
+    /// 予算が 0 なら推論も計画も回さない。学習は回す。
+    #[tokio::test]
+    async fn no_budget_skips_prediction_but_keeps_learning() {
+        let mut config = Config::default();
+        config.system.dopredict = true;
+        config.model.cycle = Duration::from_secs(1);
+
+        let model = Counting::default();
+        let planner = NoRoom::default();
+        let hits = Arc::new(AtomicU32::new(0));
+        let services = Services {
+            scanner: Box::new(StaticScanner),
+            admission: Box::new(Recording {
+                id: 1,
+                hits: hits.clone(),
+            }),
+            updater: Box::new(Recording {
+                id: 1,
+                hits: hits.clone(),
+            }),
+            model: Box::new(model.clone()),
+            planner: Box::new(planner.clone()),
+            prefetcher: Box::new(Recording {
+                id: 1,
+                hits: hits.clone(),
+            }),
+            repo: Box::new(NoopRepository),
+            clock: Box::new(crate::clock::SystemClock),
+        };
+
+        let mut engine = PreloadEngine::new(config, services).await.expect("engine");
+        engine.tick().await.expect("tick");
+        engine.tick().await.expect("tick");
+
+        assert_eq!(model.learned.load(Ordering::SeqCst), 2, "学習は毎 tick");
+        assert_eq!(model.predicted.load(Ordering::SeqCst), 0);
+        assert_eq!(planner.planned.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

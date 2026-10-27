@@ -30,6 +30,12 @@ pub trait PrefetchPlanner: Send + Sync {
         resident: &ResidencyCache,
         now: u64,
     ) -> PrefetchPlan;
+
+    /// How many bytes a plan may take under `memstat`.
+    ///
+    /// The engine asks before predicting: with no room the plan is empty
+    /// whatever the scores are, so deriving them would be wasted work.
+    fn budget_bytes(&self, memstat: &MemStat) -> u64;
 }
 
 #[derive(Debug)]
@@ -179,9 +185,13 @@ impl PrefetchPlanner for GreedyPrefetchPlanner {
         PrefetchPlan {
             maps: selected.into_iter().map(|item| item.id).collect(),
             total_bytes,
-            budget_bytes: self.available_kb(memstat) * 1024,
+            budget_bytes: self.budget_bytes(memstat),
             skipped_resident,
         }
+    }
+
+    fn budget_bytes(&self, memstat: &MemStat) -> u64 {
+        self.available_kb(memstat) * 1024
     }
 }
 

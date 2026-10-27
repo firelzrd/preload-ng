@@ -192,7 +192,7 @@ Implications:
 - `derive_map_scores` is the *default* map derivation, not a model-independent
   transform. `map = 1 - Π(1 - exe)` assumes every edge has weight 1. A model
   with learned weights overrides it inside `predict`.
-- `learn` runs every tick regardless of `dopredict`; only `predict` is gated.
+- `learn` runs every tick regardless of `dopredict`; only `predict` is gated, by `dopredict` and by the prefetch budget (with no room the plan is empty whatever the scores, so `predict` and `plan` are skipped).
   Turning prefetch off should not cool the model.
 - Keys are limited to two columns. A row with three keys is refused rather than
   truncated, since truncation would collide distinct rows on the primary key.
