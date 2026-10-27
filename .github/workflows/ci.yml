@@ -93,3 +93,47 @@ jobs:
         with:
           name: preload-nightly
           path: target/release/cli
+
+  packaging:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install mold linker
+        uses: rui314/setup-mold@v1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      # The unit files are the product. A unit that systemd cannot load must
+      # fail the build, not the operator's first `systemctl start`.
+      # `Group=preload-ng` is verified as a real group, and the user unit is
+      # verified in the user-manager flavour (XDG_RUNTIME_DIR is set so the
+      # unit's RuntimeDirectory= has a place to live).
+      - name: Verify the systemd units
+        run: |
+          sudo groupadd --system preload-ng || true
+          mkdir -p /tmp/packaging-runtime
+          systemd-analyze verify packaging/preload-ng.service
+          XDG_RUNTIME_DIR=/tmp/packaging-runtime \
+            systemd-analyze verify --user packaging/preload-ng@user.service
+
+      # install --dry-run is the whole decision path (systemd detection,
+      # prebuilt binary, downgrade guard, package detection, unit audit,
+      # state-path warning, config policy) with every write suppressed.
+      - name: Build the daemon
+        run: cargo build --workspace --all-features --release
+
+      - name: Plan an install (writes nothing)
+        run: cargo run --release -p xtask -- install --dry-run
+
+      - name: Plan an uninstall (removes nothing)
+        run: cargo run --release -p xtask -- uninstall --dry-run
+
+      # The rules that keep the measured unit shape intact.
+      - name: Packaging tests
+        run: cargo test -p xtask
