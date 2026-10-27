@@ -60,9 +60,9 @@ prefetch_backend = "auto"
 # startup to minimize impact on foreground applications.
 # Prefetch sort strategy: none | path | block | inode.
 sortstrategy = "block"
-# Prefetch worker concurrency. Default: 1. 0 disables prefetch.
+# Prefetch worker concurrency. Default: 1 — and an omitted key keeps that
+# default too, it does not mean "use all CPU cores". 0 disables prefetch.
 # Higher values prefetch more files in parallel but use more I/O bandwidth.
-# Omit or comment out to use all CPU cores (auto).
 prefetch_concurrency = 1
 # Cache admission rejections (TTL in seconds). 0 disables caching.
 policy_cache_ttl = 300

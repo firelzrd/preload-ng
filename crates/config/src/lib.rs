@@ -168,6 +168,41 @@ mod tests {
         assert_eq!(config.model.cycle, Duration::from_secs(1));
     }
 
+    /// `prefetch_concurrency` を省略すると **1** になる。
+    ///
+    /// ドキュメントは以前「省略で全コア」と書いていたが、そうではない。
+    /// `System` はコンテナに `#[serde(default)]` が付いていて、欠けたフィールドは
+    /// `System::default()` から埋まる。そこでは `Some(1)`。`None`（=全コア）は
+    /// TOML からは作れず、プログラムから組み立てるときだけ reachable。
+    #[test]
+    fn omitting_prefetch_concurrency_means_one_worker() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[system]\ndoscan = true\n").unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.system.prefetch_concurrency, Some(1));
+        assert_eq!(Config::default().system.prefetch_concurrency, Some(1));
+    }
+
+    #[test]
+    fn an_explicit_prefetch_concurrency_is_kept() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[system]\nprefetch_concurrency = 4\n").unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().system.prefetch_concurrency,
+            Some(4)
+        );
+
+        std::fs::write(&path, "[system]\nprefetch_concurrency = 0\n").unwrap();
+        // 0 は「prefetch を一切しない」。
+        assert_eq!(
+            Config::load(&path).unwrap().system.prefetch_concurrency,
+            Some(0)
+        );
+    }
+
     #[test]
     fn the_default_cycle_passes_validation() {
         Config::default().validate().expect("defaults are valid");

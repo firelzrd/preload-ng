@@ -26,7 +26,13 @@ pub struct System {
     pub sortstrategy: SortStrategy,
 
     /// Max number of concurrent prefetch workers. Default: 1.
-    /// None (omitted from config) falls back to CPU core count.
+    ///
+    /// Omitting the key does **not** mean "use every core". The container is
+    /// `#[serde(default)]`, so a missing key is filled from [`System::default`],
+    /// which is `Some(1)`. `None` is only reachable when a `System` is built in
+    /// code; the daemon then falls back to `available_parallelism()`. To go
+    /// wider than one worker, write the number.
+    ///
     /// 0 disables prefetch entirely.
     pub prefetch_concurrency: Option<usize>,
 

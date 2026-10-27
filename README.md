@@ -82,7 +82,7 @@ counters.
 - **Default state_path**: Defaults to `$XDG_CACHE_HOME/preload-ng/state.db` (typically `~/.cache/preload-ng/state.db`). Learned data persists across restarts without any configuration.
 - **Lower default minsize from 2 MB to 100 KB**: The original 2 MB threshold excluded statically-linked Go/Rust binaries and smaller GUI apps. 100 KB filters out trivial utilities while covering more real applications.
 - **nice(19) & ionice IDLE class**: The daemon automatically sets CPU priority to the lowest (`nice 19`) and I/O scheduling to `IOPRIO_CLASS_IDLE` at startup, ensuring prefetch I/O only runs when no other process needs disk.
-- **prefetch_concurrency = 1**: Default to single-worker prefetch to minimize I/O contention. Comment out to use all CPU cores.
+- **prefetch_concurrency = 1**: Default to single-worker prefetch to minimize I/O contention. Commenting the line out does not switch to all CPU cores — an omitted key keeps the default of 1. Set a number to go wider.
 
 ### Operational improvements
 

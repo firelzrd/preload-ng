@@ -413,6 +413,11 @@ fn build_prefetcher(config: &Config, no_prefetch: bool) -> Box<dyn Prefetcher + 
     let concurrency = match config.system.prefetch_concurrency {
         Some(0) => return Box::new(NoopPrefetcher),
         Some(value) => value,
+        // `None` は TOML からは作れない。`System` はコンテナに `#[serde(default)]`
+        // が付いていて、キーを省略すると `System::default()` の `Some(1)` が
+        // 入る（docs/config.example.toml と GUIDE.md も同じ説明）。ここが
+        // 通るのはプログラムから `System` を組み立てたときだけで、そのときだけ
+        // 「このマシンのコア数」に退避する。
         None => std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1),

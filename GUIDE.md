@@ -173,11 +173,12 @@ Example: `memavailable = 90` means the planner can use 90% of available memory.
   do work — prefetching is then disabled rather than silently substituted, so
   what you configured is what runs or nothing does.
 - `sortstrategy`: `none | path | block | inode`.
-- `prefetch_concurrency`: Number of parallel prefetch workers. Omit the field
-  for auto (CPU cores). `0` disables prefetch entirely. Values above 1 now
-  actually work: until 2026-08-20 the executor discarded all but
-  `1/concurrency` of each plan, so anything other than the default of 1 made
-  prefetching worse.
+- `prefetch_concurrency`: Number of parallel prefetch workers. The default is
+  **1**, and omitting the field keeps that default — it does not mean "use all
+  CPU cores". Write a number to go wider. `0` disables prefetch entirely.
+  Values above 1 now actually work: until 2026-08-20 the executor discarded all
+  but `1/concurrency` of each plan, so anything other than the default of 1
+  made prefetching worse.
 - `policy_cache_ttl`: Cache admission rejections for this many seconds. `0`
   disables caching.
 - `policy_cache_capacity`: Max number of cached rejection entries. `0` disables
