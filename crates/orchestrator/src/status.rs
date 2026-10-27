@@ -12,7 +12,7 @@
 //! テストできる。
 
 use crate::domain::{MapId, MemStat};
-use crate::metrics::AccuracyView;
+use crate::metrics::{AccuracyView, PrefetchRecord};
 use crate::observation::{AdmissionPolicyStats, SourceStats};
 use crate::prediction::Prediction;
 use crate::prediction::PredictorStatus;
@@ -141,6 +141,14 @@ pub struct PrefetchView {
     /// 実際に処理できたマップ数。
     pub issued_maps: usize,
     /// 計画に入ったバイト数。
+    ///
+    /// `total_bytes` とは「何の合計か」が分かりにくい。同じ値を意図的な名前で
+    /// 持たせ、`planned_bytes >= fetched_bytes` の関係を目で追えるようにする。
+    pub planned_bytes: u64,
+    /// 計画に入ったバイト数（[`planned_bytes`](Self::planned_bytes) と同じ値）。
+    ///
+    /// 既存消費者（TUI・status ソケットの旧 client）との互換のため意味を変えずに
+    /// 残してある。新規の読み手は `planned_bytes` を使うこと。
     pub total_bytes: u64,
     /// ページキャッシュに無くて実際に取りに行ったバイト数。
     pub fetched_bytes: u64,
@@ -274,6 +282,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
         prefetch: PrefetchView {
             planned_maps: plan.maps.len(),
             issued_maps: report.num_maps,
+            planned_bytes: plan.total_bytes,
             total_bytes: report.total_bytes,
             fetched_bytes: report.fetched_bytes,
             skipped_cached_bytes: report.skipped_cached_bytes,
@@ -383,16 +392,37 @@ pub fn planned_paths(plan: &PrefetchPlan, stores: &Stores) -> Vec<std::sync::Arc
     paths
 }
 
-/// 計画に含まれるマップの (パス, バイト数)。無駄バイト計測へ渡す用。
-pub fn planned_path_sizes(
+/// 計画に含まれるマップの (パス, 計画バイト, 実読みちバイト)。無駄バイト計測へ渡す用。
+///
+/// 実読みちは [`PrefetchReport::fetched_per_path`] から取る。計画長さだけで埋めると、
+/// 「計画したが `mincore` でスキップされた」分が実 I/O として数えられ、無駄バイトが
+/// 実測の 3 桁になる（実測: 名目 wasted 31.16 GB / 実 disk read 7.2 MiB）。
+///
+/// 同じファイルの別セグメントが複数計画に入ることがある。実行器の実読みちは
+/// **パス単位**の合算なので、セグメントごとに同じ値を載せると二重計上になる。
+/// パスごとに最初の 1 件へだけ実読みちを付ける。
+pub fn planned_records(
     plan: &PrefetchPlan,
     stores: &Stores,
-) -> Vec<(std::sync::Arc<std::path::Path>, u64)> {
+    report: &PrefetchReport,
+) -> Vec<PrefetchRecord> {
     let mut out = Vec::with_capacity(plan.maps.len());
+    let mut claimed: rustc_hash::FxHashSet<std::sync::Arc<std::path::Path>> =
+        rustc_hash::FxHashSet::default();
     for map_id in &plan.maps {
-        if let Some(map) = stores.maps.get(*map_id) {
-            out.push((map.path.clone(), map.length));
-        }
+        let Some(map) = stores.maps.get(*map_id) else {
+            continue;
+        };
+        let fetched_bytes = if claimed.insert(map.path.clone()) {
+            report.fetched_per_path.get(&map.path).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        out.push(PrefetchRecord {
+            path: map.path.clone(),
+            planned_bytes: map.length,
+            fetched_bytes,
+        });
     }
     out
 }
@@ -727,5 +757,237 @@ mod scored_map_tests {
 
         assert_eq!(snap.prefetch.planned_maps, 0);
         assert_eq!(snap.prefetch.skipped_resident_maps, 1);
+    }
+}
+
+#[cfg(test)]
+mod metric_compat_tests {
+    use super::*;
+    use crate::domain::{ExeKey, MapSegment};
+    use serde_json::Value;
+
+    fn arc_path(path: &str) -> std::sync::Arc<std::path::Path> {
+        std::sync::Arc::from(std::path::Path::new(path))
+    }
+
+    fn stores_with_maps(maps: &[(&str, u64)]) -> Stores {
+        let mut stores = Stores::default();
+        let exe = stores.ensure_exe(ExeKey::new("/usr/bin/app"));
+        for (path, len) in maps {
+            let map_id = stores.ensure_map(MapSegment::new(*path, 0, *len, 0));
+            stores.attach_map(exe, map_id);
+        }
+        stores
+    }
+
+    fn ids(stores: &Stores, paths: &[&str]) -> Vec<MapId> {
+        paths
+            .iter()
+            .filter_map(|path| {
+                stores
+                    .maps
+                    .iter()
+                    .find(|(_, map)| map.path.as_ref() == std::path::Path::new(*path))
+                    .map(|(id, _)| id)
+            })
+            .collect()
+    }
+
+    /// 計画長と実読みちは別物として渡す。
+    ///
+    /// 実行器は `mincore` で載っているページを飛ばすので、計画 1 GiB に対して
+    /// 実読みちは 0 に近い。計画長だけを渡していた旧版は、読んでいない分を
+    /// 「読んだのに使わなかった」と数えた（実測: 名目 31.16 GB / 実 read 7.2 MiB）。
+    #[test]
+    fn planned_records_carry_planned_and_fetched_separately() {
+        let stores = stores_with_maps(&[("/lib/cold.so", 4096), ("/lib/warm.so", 8192)]);
+        let ids = ids(&stores, &["/lib/cold.so", "/lib/warm.so"]);
+        let plan = PrefetchPlan {
+            maps: ids.clone(),
+            total_bytes: 12288,
+            budget_bytes: 1 << 20,
+            skipped_resident: Vec::new(),
+        };
+        let report = PrefetchReport {
+            num_maps: 2,
+            total_bytes: 12288,
+            fetched_bytes: 4096,
+            skipped_cached_bytes: 8192,
+            fully_resident: Vec::new(),
+            failures: Vec::new(),
+            fetched_per_path: [(arc_path("/lib/cold.so"), 4096)].into_iter().collect(),
+        };
+
+        let records = planned_records(&plan, &stores, &report);
+        assert_eq!(records.len(), 2);
+        let cold = records
+            .iter()
+            .find(|r| r.path.to_str() == Some("/lib/cold.so"))
+            .expect("cold");
+        let warm = records
+            .iter()
+            .find(|r| r.path.to_str() == Some("/lib/warm.so"))
+            .expect("warm");
+        assert_eq!((cold.planned_bytes, cold.fetched_bytes), (4096, 4096));
+        assert_eq!(
+            (warm.planned_bytes, warm.fetched_bytes),
+            (8192, 0),
+            "常駐スキップ分は実読みちに載らない"
+        );
+    }
+
+    /// 同じファイルの別セグメントで実読みちを二重計上しない。
+    ///
+    /// 実行器の実読みちは **パス単位**の合算。セグメントごとに同じ値を載せると、
+    /// 精度計測がパス単位で合算したときに 2 倍になる。
+    #[test]
+    fn two_segments_of_one_file_do_not_double_count_reads() {
+        let mut stores = Stores::default();
+        let exe = stores.ensure_exe(ExeKey::new("/usr/bin/app"));
+        let first = stores.ensure_map(MapSegment::new("/lib/two.so", 0, 1000, 0));
+        let second = stores.ensure_map(MapSegment::new("/lib/two.so", 4096, 2000, 0));
+        stores.attach_map(exe, first);
+        stores.attach_map(exe, second);
+
+        let plan = PrefetchPlan {
+            maps: vec![first, second],
+            total_bytes: 3000,
+            budget_bytes: 1 << 20,
+            skipped_resident: Vec::new(),
+        };
+        let report = PrefetchReport {
+            num_maps: 2,
+            total_bytes: 3000,
+            fetched_bytes: 1500,
+            skipped_cached_bytes: 1500,
+            fully_resident: Vec::new(),
+            failures: Vec::new(),
+            fetched_per_path: [(arc_path("/lib/two.so"), 1500)].into_iter().collect(),
+        };
+
+        let records = planned_records(&plan, &stores, &report);
+        let total_fetched: u64 = records.iter().map(|r| r.fetched_bytes).sum();
+        let total_planned: u64 = records.iter().map(|r| r.planned_bytes).sum();
+        assert_eq!(total_planned, 3000, "計画長はセグメント分の合計");
+        assert_eq!(total_fetched, 1500, "実読みちは 1 回だけ");
+    }
+
+    /// 旧 client が新フィールド追加で壊れないこと。
+    ///
+    /// status ソケットは版違いの `preload-ng top` からも見える。フィールドを
+    /// **追加しただけ**で旧 JSON が読めなくなると、デーモンだけ先に更新した瞬間に
+    /// 古い TUI が沈む。`#[serde(default)]` が効いていることを実データで確かめる。
+    #[test]
+    fn a_snapshot_without_the_new_fields_still_parses() {
+        let stores = stores_with_maps(&[("/lib/a.so", 4096)]);
+        let prediction = Prediction::default();
+        let plan = PrefetchPlan::empty();
+        let report = PrefetchReport::default();
+        let snapshot = build_snapshot(SnapshotInput {
+            scan_id: 3,
+            uptime: Duration::from_secs(60),
+            cycle: Duration::from_secs(20),
+            backend: "readahead",
+            stores: &stores,
+            prediction: &prediction,
+            plan: &plan,
+            report: &report,
+            memstat: None,
+            timings: TickTimings::default(),
+            // 旧デーモンが実際に送っていた値（計画長ベースの無駄 31.16 GB）。
+            accuracy: AccuracyView {
+                available: true,
+                recall: 0.347,
+                wasted_bytes: 31_157_369_595,
+                ..AccuracyView::default()
+            },
+            admission: None,
+            sources: Vec::new(),
+            predictor: None,
+            model_entries: Some(0),
+            new_exes: 0,
+            new_maps: 0,
+            gone_exes: 0,
+            gone_maps: 0,
+            top_n: DEFAULT_TOP_N,
+        });
+
+        let mut wire = serde_json::to_value(&snapshot).expect("serialize");
+        // 追加したフィールドを JSON から消す = 旧デーモンの出す JSON。
+        for key in [
+            "fetched_bytes",
+            "wasted_fetched_bytes",
+            "planned_bytes",
+            "window_ticks",
+        ] {
+            wire["accuracy"]
+                .as_object_mut()
+                .expect("accuracy object")
+                .remove(key);
+        }
+        wire["prefetch"]
+            .as_object_mut()
+            .expect("prefetch object")
+            .remove("planned_bytes");
+        // 将来足される未知フィールドも無視されること。
+        wire["accuracy"]["a_field_from_the_future"] = Value::from(7);
+
+        let back: StatusSnapshot = serde_json::from_value(wire).expect("旧 JSON が読めること");
+        assert_eq!(back.accuracy.recall, 0.347, "旧フィールドはそのまま残る");
+        assert_eq!(back.accuracy.wasted_bytes, 31_157_369_595);
+        assert_eq!(back.accuracy.fetched_bytes, 0, "無いフィールドは既定値");
+        assert_eq!(back.accuracy.wasted_fetched_bytes, 0);
+        assert_eq!(back.accuracy.window_ticks, 0);
+        assert_eq!(back.prefetch.planned_bytes, 0);
+        assert_eq!(back.schema_version, STATUS_SCHEMA_VERSION);
+    }
+
+    /// `planned_bytes` は `total_bytes` と同じ値（命名のための別名）。
+    #[test]
+    fn prefetch_view_names_the_planned_bytes() {
+        let stores = Stores::default();
+        let prediction = Prediction::default();
+        let plan = PrefetchPlan {
+            maps: Vec::new(),
+            total_bytes: 9000,
+            budget_bytes: 10000,
+            skipped_resident: Vec::new(),
+        };
+        let report = PrefetchReport {
+            num_maps: 0,
+            total_bytes: 9000,
+            fetched_bytes: 1000,
+            skipped_cached_bytes: 8000,
+            fully_resident: Vec::new(),
+            failures: Vec::new(),
+            fetched_per_path: Default::default(),
+        };
+        let snapshot = build_snapshot(SnapshotInput {
+            scan_id: 1,
+            uptime: Duration::from_secs(1),
+            cycle: Duration::from_secs(20),
+            backend: "readahead",
+            stores: &stores,
+            prediction: &prediction,
+            plan: &plan,
+            report: &report,
+            memstat: None,
+            timings: TickTimings::default(),
+            accuracy: AccuracyView::default(),
+            admission: None,
+            sources: Vec::new(),
+            predictor: None,
+            model_entries: Some(0),
+            new_exes: 0,
+            new_maps: 0,
+            gone_exes: 0,
+            gone_maps: 0,
+            top_n: DEFAULT_TOP_N,
+        });
+        assert_eq!(snapshot.prefetch.planned_bytes, 9000);
+        assert_eq!(
+            snapshot.prefetch.planned_bytes, snapshot.prefetch.total_bytes,
+            "同じ値を別名で持つ"
+        );
     }
 }

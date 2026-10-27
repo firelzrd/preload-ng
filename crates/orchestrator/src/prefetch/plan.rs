@@ -2,6 +2,9 @@
 
 use crate::domain::MapId;
 use crate::domain::MapKey;
+use rustc_hash::FxHashMap;
+use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 pub struct PrefetchPlan {
@@ -47,4 +50,14 @@ pub struct PrefetchReport {
     /// 開き直すのは無視できない出費になる。
     pub fully_resident: Vec<MapId>,
     pub failures: Vec<MapKey>,
+    /// 実際にディスクから引いたバイト数（**パス別**）。
+    ///
+    /// `mincore` で飛ばされたページは入らない。1 バイトも引かなかったパスは
+    /// 載せない（不在 = 0 バイト）。
+    ///
+    /// 集計済みの [`fetched_bytes`](Self::fetched_bytes) では「どのパスが実際に
+    /// 読まれたか」が分からない。精度計測は外れたパス分の実読みちを切り出す必要が
+    /// あり、そのためにパス別の内訳が要る。計画長（`total_bytes`）から無駄を数えると、
+    /// 実測の 3 桁過大になる（実測: 名目 wasted 31.16 GB / 実 disk read 7.2 MiB）。
+    pub fetched_per_path: FxHashMap<Arc<Path>, u64>,
 }

@@ -16,6 +16,16 @@
 //! - **precision** = |P(t) ∩ O| / |P(t)| — 温めたもののうち使われた割合。
 //! - **recall** = 適格な open のうち、直前 `W` tick 以内に温められていたものの割合。
 //!
+//! # 集計はすべて「窓」であって累計ではない
+//!
+//! [`Config::history`] ぶんの tick を环形に保持し、[`AccuracyView`] の数値はすべて
+//! **その窓の合計**から作る。生涯累計ではない。デーモンを再起動すれば窓は空から
+//! 始まり、窓より長く寝かせた値は消える。窓の秒数は `window_ticks × cycle`
+//! （`cycle` は [`StatusSnapshot::cycle`] 側に出る）。既定は history = 120 tick、
+//! cycle = 20 s なら **40 分窓**。
+//!
+//! [`StatusSnapshot::cycle`]: crate::status::StatusSnapshot::cycle
+//!
 //! recall の分母を「適格な open」に絞るのは、`/proc` の読み取りや設定ファイルなど
 //! そもそも prefetch 対象にならないものを含めると分母が構造的に膨らみ、指標が
 //! 動かなくなるため。適格性の判定は呼び出し側（`AdmissionPolicy` を持つ層）が行う。
@@ -54,6 +64,22 @@ impl Default for Config {
     }
 }
 
+/// 精度計測へ渡す「この tick でこのパスをどう扱ったか」1 件。
+///
+/// **計画した量と実際に読んだ量を分ける**のが要点。実行器は `mincore` で既に
+/// ページキャッシュに載っているページを飛ばすので、計画長と実読みちは通常まったく
+/// 違う値になる。計画長だけ渡していた旧版は、何も読んでいない tick でも
+/// 「読んだのに使わなかったバイト」を計上し、実測比 1,860 倍の過大報告になっていた
+/// （名目 wasted 31.16 GB / 実 disk read 7.2 MiB）。
+#[derive(Debug, Clone)]
+pub struct PrefetchRecord {
+    pub path: Arc<Path>,
+    /// 計画に入っていたバイト数（`map.length` の合計）。
+    pub planned_bytes: u64,
+    /// 実際にディスクから引いたバイト数。0 なら 1 バイトも読んでいない。
+    pub fetched_bytes: u64,
+}
+
 /// 外へ出す集計結果。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,14 +109,48 @@ pub struct AccuracyView {
     /// [`NoopPrefetcher`]: crate::prefetch::NoopPrefetcher
     /// [`wasted_bytes`]: Self::wasted_bytes
     pub io_performed: bool,
-    /// 実際にディスクから引いたのに使われなかったバイト数の推定。
+    /// **計画長ベース**の、使われなかったバイト数の推定。
     ///
     /// 直前の tick でも計画に入っていたパスは、`mincore` により再読み込みが
     /// 起きないので加算しない。同じファイルを毎 tick 計画に入れ続けても
     /// I/O コストは 1 回分でしかないため。
     ///
     /// [`io_performed`](Self::io_performed) が false の間は常に 0。
+    ///
+    /// # この数は「読んだ量」ではない（過大に読むこと）
+    ///
+    /// 計画に入れた長さ（`map.length`）を積んでいるので、**実際に読まれたかどうかが
+    /// 反映されない**。プランナは常駐状況を見ずに予算を配るので、計画の大半は
+    /// `mincore` でスキップされる。実測（40 分窓）ではこの欄が 31.16 GB、同じ窓の
+    /// 実 disk read（[`fetched_bytes`](Self::fetched_bytes)）が 7.2 MiB で、
+    /// **約 1,860 倍**の差がついた。
+    ///
+    /// 実 I/O ベースの無駄が欲しいときは [`wasted_fetched_bytes`](Self::wasted_fetched_bytes)
+    /// を使うこと。この欄は既存消費者（TUI・status ソケット）との互換のために
+    /// 意味を変えずに残してある。
     pub wasted_bytes: u64,
+    /// 窓内で**実際にディスクから引いた**バイト数の合計。
+    ///
+    /// `mincore` でスキップされた分は入らない。`wasted_fetched_bytes` の分母に
+    /// 相当する。「温めた実体量」の唯一の正直な数。
+    pub fetched_bytes: u64,
+    /// 実際に引いたバイトのうち、猶予窓までに一度も開かれなかったもの。
+    ///
+    /// [`wasted_bytes`](Self::wasted_bytes) の実測版。計画しただけで 1 バイトも
+    /// 読んでいないパスは 0 に寄るので、「無駄に見える量」と「実際に捨てた I/O」が
+    /// 切り離される。
+    pub wasted_fetched_bytes: u64,
+    /// 窓内で計画に入れたバイト数の合計（[`wasted_bytes`](Self::wasted_bytes) の
+    /// 分母に相当するが、的中した分も含む）。
+    ///
+    /// `wasted_bytes / planned_bytes` が「計画のうち捨てられた割合」の概算になる。
+    pub planned_bytes: u64,
+    /// 数値がカバーしている tick 数（[`Config::history`] の設定値）。
+    ///
+    /// **生涯累計ではなくこの窓の合計**であることの明示。秒換算は
+    /// `window_ticks × cycle`（`cycle` は status スナップショットの側に出る）。
+    /// 起動直後など窓が埋まりきっていない期間は、実際の観測 tick 数がこれより少ない。
+    pub window_ticks: usize,
     /// tick ごとの precision。TUI のスパークライン用に古い順で並ぶ。
     pub precision_history: Vec<f32>,
     /// 温められなかった open のうち、回数の多いものから数件。
@@ -114,6 +174,10 @@ impl Default for AccuracyView {
             eligible_opens: 0,
             io_performed: false,
             wasted_bytes: 0,
+            fetched_bytes: 0,
+            wasted_fetched_bytes: 0,
+            planned_bytes: 0,
+            window_ticks: 0,
             precision_history: Vec::new(),
             top_uncovered: Vec::new(),
         }
@@ -122,7 +186,10 @@ impl Default for AccuracyView {
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
+    /// 計画に入っていたバイト数。
     bytes: u64,
+    /// 実際にディスクから引いたバイト数。全ページ常駐なら 0。
+    fetched: u64,
     /// このバッチで初めて計画に入ったか。実 I/O が発生したのはこれだけ。
     fresh: bool,
     /// 無駄バイトの計上対象か。prefetch が no-op のときは false。
@@ -147,7 +214,12 @@ struct Batch {
 struct Outcome {
     hits: u64,
     prefetched: u64,
+    /// 計画長ベースの無駄（[`AccuracyView::wasted_bytes`]）。
     wasted_bytes: u64,
+    planned_bytes: u64,
+    fetched_bytes: u64,
+    /// 実読みちベースの無駄（[`AccuracyView::wasted_fetched_bytes`]）。
+    wasted_fetched_bytes: u64,
 }
 
 pub struct AccuracyTracker {
@@ -211,6 +283,10 @@ impl AccuracyTracker {
     /// `io_performed` は prefetcher が実際にディスクを読むかどうか
     /// （[`Prefetcher::performs_io`](crate::prefetch::Prefetcher::performs_io)）。
     /// false の場合も予測の当否は記録するが、無駄バイトは計上しない。
+    ///
+    /// `planned` の 1 件は「計画したバイト数」と「実際に読んだバイト数」を別に持つ
+    /// （[`PrefetchRecord`]）。計画長だけで埋めると、`mincore` でスキップされた分が
+    /// 実 I/O として数えられてしまう。
     pub fn record_prefetch<I, R>(
         &mut self,
         scan_id: u64,
@@ -219,7 +295,7 @@ impl AccuracyTracker {
         failed: &FxHashSet<Arc<Path>>,
         io_performed: bool,
     ) where
-        I: IntoIterator<Item = (Arc<Path>, u64)>,
+        I: IntoIterator<Item = PrefetchRecord>,
         R: IntoIterator<Item = Arc<Path>>,
     {
         self.io_performed |= io_performed;
@@ -227,7 +303,8 @@ impl AccuracyTracker {
         let mut entries: FxHashMap<Arc<Path>, Entry> = FxHashMap::default();
         let mut paths: FxHashSet<Arc<Path>> = FxHashSet::default();
 
-        for (path, bytes) in planned {
+        for record in planned {
+            let path = record.path;
             if failed.contains(&path) {
                 continue;
             }
@@ -237,9 +314,13 @@ impl AccuracyTracker {
             // 的中判定はファイル単位にする（open はセグメントを区別しないため）。
             entries
                 .entry(path)
-                .and_modify(|e| e.bytes = e.bytes.saturating_add(bytes))
+                .and_modify(|e| {
+                    e.bytes = e.bytes.saturating_add(record.planned_bytes);
+                    e.fetched = e.fetched.saturating_add(record.fetched_bytes);
+                })
                 .or_insert(Entry {
-                    bytes,
+                    bytes: record.planned_bytes,
+                    fetched: record.fetched_bytes,
                     fresh,
                     // I/O をしていないなら「引いたのに使わなかった」は成立しない。
                     counts_io: io_performed,
@@ -311,11 +392,25 @@ impl AccuracyTracker {
             let mut outcome = Outcome::default();
             for entry in batch.entries.values() {
                 outcome.prefetched += 1;
+                outcome.planned_bytes = outcome.planned_bytes.saturating_add(entry.bytes);
                 if entry.hit {
                     outcome.hits += 1;
                 } else if entry.fresh && entry.counts_io {
                     outcome.wasted_bytes = outcome.wasted_bytes.saturating_add(entry.bytes);
                 }
+                if !entry.counts_io {
+                    // prefetch が no-op のあいだは「読んだ」こと自体が成立しない。
+                    continue;
+                }
+                outcome.fetched_bytes = outcome.fetched_bytes.saturating_add(entry.fetched);
+                if entry.hit {
+                    continue;
+                }
+                // 実読みちベースの無駄は `fresh` を見ない。前 tick も計画に
+                // 入っていたパスでも、ページが追い出されていれば本当に再読して
+                // いる。`fresh` は「計画長を二重計上しないための条件」でしかない。
+                outcome.wasted_fetched_bytes =
+                    outcome.wasted_fetched_bytes.saturating_add(entry.fetched);
             }
             self.outcomes.push_back(outcome);
             while self.outcomes.len() > self.config.history {
@@ -328,12 +423,19 @@ impl AccuracyTracker {
         let mut hits = 0u64;
         let mut prefetched = 0u64;
         let mut wasted_bytes = 0u64;
+        let mut planned_bytes = 0u64;
+        let mut fetched_bytes = 0u64;
+        let mut wasted_fetched_bytes = 0u64;
         let mut precision_history = Vec::with_capacity(self.outcomes.len());
 
         for outcome in &self.outcomes {
             hits += outcome.hits;
             prefetched += outcome.prefetched;
             wasted_bytes = wasted_bytes.saturating_add(outcome.wasted_bytes);
+            planned_bytes = planned_bytes.saturating_add(outcome.planned_bytes);
+            fetched_bytes = fetched_bytes.saturating_add(outcome.fetched_bytes);
+            wasted_fetched_bytes =
+                wasted_fetched_bytes.saturating_add(outcome.wasted_fetched_bytes);
             precision_history.push(ratio(outcome.hits, outcome.prefetched));
         }
 
@@ -361,9 +463,23 @@ impl AccuracyTracker {
             covered_opens,
             eligible_opens,
             wasted_bytes,
+            fetched_bytes,
+            wasted_fetched_bytes,
+            planned_bytes,
+            window_ticks: self.config.history,
             precision_history,
             top_uncovered,
         }
+    }
+}
+
+/// テスト用: [`PrefetchRecord`] を短く作る。
+#[cfg(test)]
+fn rec(path: &str, planned_bytes: u64, fetched_bytes: u64) -> PrefetchRecord {
+    PrefetchRecord {
+        path: Arc::from(Path::new(path)),
+        planned_bytes,
+        fetched_bytes,
     }
 }
 
@@ -392,12 +508,25 @@ mod tests {
     }
 
     /// 失敗なし・実 I/O ありの通常経路。
+    ///
+    /// 計画長 == 実読みちとして渡す（この helper を使うテストは常駐スキップが
+    /// 主題ではないため）。
     fn record<const N: usize>(
         t: &mut AccuracyTracker,
         scan_id: u64,
         planned: [(Arc<Path>, u64); N],
     ) {
-        t.record_prefetch(scan_id, planned, [], &FxHashSet::default(), true);
+        t.record_prefetch(
+            scan_id,
+            planned.into_iter().map(|(path, bytes)| PrefetchRecord {
+                path,
+                planned_bytes: bytes,
+                fetched_bytes: bytes,
+            }),
+            [],
+            &FxHashSet::default(),
+            true,
+        );
     }
 
     #[test]
@@ -545,7 +674,7 @@ mod tests {
         let mut t = tracker(0, 100);
         t.record_prefetch(
             1,
-            [(p("/lib/a.so"), 4096)],
+            [rec("/lib/a.so", 4096, 4096)],
             [],
             &FxHashSet::default(),
             false,
@@ -561,11 +690,23 @@ mod tests {
     #[test]
     fn io_flag_latches_once_a_real_backend_runs() {
         let mut t = tracker(0, 100);
-        t.record_prefetch(1, [(p("/lib/a.so"), 100)], [], &FxHashSet::default(), false);
+        t.record_prefetch(
+            1,
+            [rec("/lib/a.so", 100, 100)],
+            [],
+            &FxHashSet::default(),
+            false,
+        );
         assert!(!t.view().io_performed);
 
         // SIGHUP で prefetch を有効に切り替えた場合。
-        t.record_prefetch(2, [(p("/lib/b.so"), 200)], [], &FxHashSet::default(), true);
+        t.record_prefetch(
+            2,
+            [rec("/lib/b.so", 200, 200)],
+            [],
+            &FxHashSet::default(),
+            true,
+        );
         t.record_prefetch(3, [], [], &FxHashSet::default(), true);
 
         let v = t.view();
@@ -584,7 +725,7 @@ mod tests {
         let failed: FxHashSet<Arc<Path>> = [p("/lib/denied.so")].into_iter().collect();
         t.record_prefetch(
             1,
-            [(p("/lib/ok.so"), 100), (p("/lib/denied.so"), 999)],
+            [rec("/lib/ok.so", 100, 100), rec("/lib/denied.so", 999, 999)],
             [],
             &failed,
             true,
@@ -658,7 +799,7 @@ mod uncovered_tests {
         tracker.set_available(true);
         tracker.record_prefetch(
             1,
-            [(path("/usr/lib/libfoo.so"), 1024)],
+            [rec("/usr/lib/libfoo.so", 1024, 1024)],
             [],
             &Default::default(),
             true,
@@ -767,5 +908,172 @@ mod resident_tests {
         let view = tracker.view();
         assert_eq!(view.prefetched, 0, "温めていないものを分母に入れない");
         assert_eq!(view.hits, 0);
+    }
+}
+
+#[cfg(test)]
+mod fetched_waste_tests {
+    use super::*;
+
+    fn tracker(horizon: usize, history: usize) -> AccuracyTracker {
+        let mut t = AccuracyTracker::new(Config { horizon, history });
+        t.set_available(true);
+        t
+    }
+
+    /// 計画長ベースの `wasted_bytes` は実測の 3 桁になる。実測版が正しい。
+    ///
+    /// 回帰テスト。実機（40 分窓）で `wasted_bytes = 31.16 GB`、同じ窓の
+    /// 実 disk read = 7.2 MiB（**約 1,860 倍**）。プランナは常駐状況を見ずに予算を
+    /// 配るので、計画の大半は `mincore` でスキップされ、1 バイトも読んでいない。
+    /// 「読んだのに使わなかった」を名乗る欄がそれでは判断材料にならない。
+    #[test]
+    fn wasted_bytes_follows_real_reads_not_the_plan() {
+        let mut t = tracker(0, 100);
+        // 1 GiB を計画して 4 KiB しか読めず、一度も開かれなかった。
+        t.record_prefetch(
+            1,
+            [rec("/lib/big.so", 1 << 30, 4096)],
+            [],
+            &Default::default(),
+            true,
+        );
+        t.record_prefetch(2, [], [], &Default::default(), true);
+
+        let v = t.view();
+        assert_eq!(v.planned_bytes, 1 << 30, "計画した量");
+        assert_eq!(v.fetched_bytes, 4096, "実際に読んだ量");
+        assert_eq!(
+            v.wasted_fetched_bytes, 4096,
+            "無駄になったのは実際に読んだ 4 KiB だけ"
+        );
+        assert_eq!(
+            v.wasted_bytes,
+            1 << 30,
+            "既存欄は互換のため計画長ベースのまま（過大であることは docs に明記）"
+        );
+    }
+
+    /// 1 バイトも読んでいなければ無駄も 0。
+    ///
+    /// 定常状態（ページキャッシュに余裕がある機械）ではこれが普通で、計画は毎 tick
+    /// 立つのに実読みちは 0 に近い。旧欄は同じ状況で数十 GB を報告していた。
+    #[test]
+    fn nothing_read_means_nothing_wasted() {
+        let mut t = tracker(0, 100);
+        t.record_prefetch(
+            1,
+            [rec("/lib/warm.so", 1 << 30, 0)],
+            [],
+            &Default::default(),
+            true,
+        );
+        t.record_prefetch(2, [], [], &Default::default(), true);
+
+        let v = t.view();
+        assert_eq!(v.fetched_bytes, 0);
+        assert_eq!(
+            v.wasted_fetched_bytes, 0,
+            "読んでいないものを無駄に数えない"
+        );
+        assert!(v.wasted_bytes > 0, "計画長ベースの旧欄は従来どおり");
+    }
+
+    /// 的中したパスは実読みちでも無駄にしない。
+    #[test]
+    fn a_hit_path_contributes_nothing_to_wasted_fetched() {
+        let mut t = tracker(0, 100);
+        t.record_prefetch(
+            1,
+            [rec("/lib/a.so", 1000, 700)],
+            [],
+            &Default::default(),
+            true,
+        );
+        t.record_opens([(Arc::from(Path::new("/lib/a.so")), true)]);
+        t.record_prefetch(2, [], [], &Default::default(), true);
+
+        let v = t.view();
+        assert_eq!(v.hits, 1);
+        assert_eq!(v.fetched_bytes, 700, "読んだ量自体は窓に残る");
+        assert_eq!(v.wasted_fetched_bytes, 0);
+    }
+
+    /// 実読みちは `fresh` を条件にしない。
+    ///
+    /// 前 tick も計画に入っていたパスでも、ページが追い出されていれば本当に再読して
+    /// いる。計画長ベースの旧欄が `fresh` を見るのは「同じ計画を二重計上しないため」
+    /// で、実測にはその理屈が当てはまらない。
+    #[test]
+    fn real_reads_count_even_when_the_path_was_already_planned() {
+        let mut t = tracker(0, 100);
+        t.record_prefetch(
+            1,
+            [rec("/lib/a.so", 100, 60)],
+            [],
+            &Default::default(),
+            true,
+        );
+        t.record_prefetch(
+            2,
+            [rec("/lib/a.so", 100, 60)],
+            [],
+            &Default::default(),
+            true,
+        );
+        t.record_prefetch(3, [], [], &Default::default(), true);
+
+        let v = t.view();
+        assert_eq!(v.wasted_fetched_bytes, 120, "2 回とも実際に読んでいる");
+        assert_eq!(v.wasted_bytes, 100, "旧欄は fresh な分だけ（従来どおり）");
+    }
+
+    /// prefetch が no-op のあいだは実読みちも無駄も 0。
+    #[test]
+    fn a_no_io_backend_keeps_the_fetched_numbers_at_zero() {
+        let mut t = tracker(0, 100);
+        t.record_prefetch(
+            1,
+            [rec("/lib/a.so", 4096, 4096)],
+            [],
+            &Default::default(),
+            false,
+        );
+        t.record_prefetch(2, [], [], &Default::default(), false);
+
+        let v = t.view();
+        assert_eq!(v.fetched_bytes, 0);
+        assert_eq!(v.wasted_fetched_bytes, 0);
+    }
+
+    /// 数値は「窓の合計」であって生涯累計ではない。
+    ///
+    /// `wasted_bytes` を 40 分窓と分からないまま読むと累計と誤解される。窓が
+    /// 回れば古い分は落ちることを示す。
+    #[test]
+    fn the_numbers_are_a_rolling_window_not_a_lifetime_total() {
+        let mut t = tracker(0, 2);
+        t.record_prefetch(
+            1,
+            [rec("/lib/a.so", 1000, 500)],
+            [],
+            &Default::default(),
+            true,
+        );
+        for scan in 2..=3 {
+            t.record_prefetch(scan, [], [], &Default::default(), true);
+        }
+        let inside = t.view();
+        assert_eq!(inside.fetched_bytes, 500, "窓のうちに残っている");
+        assert_eq!(inside.window_ticks, 2, "窓の長さを必ず出す");
+
+        // 窓が 2 tick なので、1 回目のバッチは窓から落ちる。
+        for scan in 4..=6 {
+            t.record_prefetch(scan, [], [], &Default::default(), true);
+        }
+        let after = t.view();
+        assert_eq!(after.fetched_bytes, 0, "窓を抜けたら消える（累計ではない）");
+        assert_eq!(after.wasted_bytes, 0);
+        assert_eq!(after.wasted_fetched_bytes, 0);
     }
 }

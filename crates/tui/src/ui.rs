@@ -419,9 +419,15 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
             ),
             // prefetch が no-op のときに「wasted 0 B」とだけ書くと、無駄がないの
             // だと読めてしまう。読んでいないことを明示する。
+            //
+            // 表示するのは **実際に読んで無駄にした** バイト
+            // （`wasted_fetched_bytes`）。計画長ベースの `wasted_bytes` は
+            // `mincore` でスキップされた分まで「無駄」と数え、実測の 3 桁に
+            // なった（名目 31.16 GB / 実 disk read 7.2 MiB）。画面で同じ誤りを
+            // 繰り返さない。
             if acc.io_performed {
                 Span::styled(
-                    format!("   wasted {}", format::bytes(acc.wasted_bytes)),
+                    format!("   wasted {}", format::bytes(acc.wasted_fetched_bytes)),
                     Style::default().fg(Color::DarkGray),
                 )
             } else {

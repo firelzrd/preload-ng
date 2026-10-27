@@ -93,9 +93,18 @@ impl Prefetcher for SpyPrefetcher {
     async fn execute(
         &self,
         plan: &PrefetchPlan,
-        _stores: &orchestrator::stores::Stores,
+        stores: &orchestrator::stores::Stores,
     ) -> PrefetchReport {
         self.plans.lock().unwrap().push(plan.clone());
+        // 「全部実際に読んだ」ふりをする spy。パス別の実読みちも同じ扱いにする。
+        let mut fetched_per_path: rustc_hash::FxHashMap<Arc<Path>, u64> =
+            rustc_hash::FxHashMap::default();
+        for map_id in &plan.maps {
+            if let Some(map) = stores.maps.get(*map_id) {
+                let slot = fetched_per_path.entry(map.path.clone()).or_insert(0u64);
+                *slot = slot.saturating_add(map.length);
+            }
+        }
         PrefetchReport {
             num_maps: plan.maps.len(),
             fully_resident: Vec::new(),
@@ -103,6 +112,7 @@ impl Prefetcher for SpyPrefetcher {
             fetched_bytes: plan.total_bytes,
             skipped_cached_bytes: 0,
             failures: Vec::new(),
+            fetched_per_path,
         }
     }
 

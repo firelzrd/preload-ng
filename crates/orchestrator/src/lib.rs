@@ -38,7 +38,7 @@ pub use prefetch::{
 
 pub use clock::{Clock, SystemClock};
 pub use domain::{Exe, ExeId, ExeKey, MapId, MapKey, MapSegment, MarkovState, MemStat};
-pub use metrics::{AccuracyConfig, AccuracyTracker, AccuracyView};
+pub use metrics::{AccuracyConfig, AccuracyTracker, AccuracyView, PrefetchRecord};
 pub use status::{
     Counts, MemoryView, PrefetchView, STATUS_SCHEMA_VERSION, ScoredExe, ScoredMap, StatusSnapshot,
     TickTimings,

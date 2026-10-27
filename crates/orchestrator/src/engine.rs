@@ -12,7 +12,7 @@ use crate::persistence::{
 use crate::prediction::{ModelContext, Prediction, PredictionModel};
 use crate::prefetch::{PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher, ResidencyCache};
 use crate::status::{
-    DEFAULT_TOP_N, SnapshotInput, StatusSnapshot, TickTimings, build_snapshot, planned_path_sizes,
+    DEFAULT_TOP_N, SnapshotInput, StatusSnapshot, TickTimings, build_snapshot, planned_records,
     resident_paths,
 };
 use crate::stores::Stores;
@@ -403,7 +403,7 @@ impl PreloadEngine {
             .collect();
         self.accuracy.record_prefetch(
             self.scan_id,
-            planned_path_sizes(&plan, &self.stores),
+            planned_records(&plan, &self.stores, &prefetch),
             // 常駐と分かって計画から外したものも渡す。温めなかったが、開かれた
             // ときキャッシュに載っていたのは確かなので、取りこぼしではない。
             resident_paths(&plan, &self.stores),

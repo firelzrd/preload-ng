@@ -68,20 +68,28 @@ impl<S: FetchStrategy> Prefetcher for ConcurrentPrefetcher<S> {
         let mut stream = stream::iter(tasks)
             .map(|(map_id, map_key, path, offset, length)| {
                 let strategy = Arc::clone(&self.strategy);
+                // 実読みちをパス別に戻すには、パスを spawn_blocking の結果と一緒に
+                // 返す必要がある。`Arc` のクローンなのでコストは無視できる。
+                let reported_path = Arc::clone(&path);
                 async move {
                     let join = tokio::task::spawn_blocking(move || {
                         fetch_one(strategy.as_ref(), &path, offset, length)
                     })
                     .await;
                     match join {
-                        Ok(result) => (map_id, map_key, result),
-                        Err(err) => (map_id, map_key, Err(std::io::Error::other(err))),
+                        Ok(result) => (map_id, map_key, reported_path, result),
+                        Err(err) => (
+                            map_id,
+                            map_key,
+                            reported_path,
+                            Err(std::io::Error::other(err)),
+                        ),
                     }
                 }
             })
             .buffer_unordered(self.concurrency);
 
-        while let Some((map_id, map_key, result)) = stream.next().await {
+        while let Some((map_id, map_key, path, result)) = stream.next().await {
             match result {
                 Ok(outcome) => {
                     report.num_maps += 1;
@@ -89,6 +97,12 @@ impl<S: FetchStrategy> Prefetcher for ConcurrentPrefetcher<S> {
                     report.skipped_cached_bytes = report
                         .skipped_cached_bytes
                         .saturating_add(outcome.planned.saturating_sub(outcome.fetched));
+                    // 実読みちはパス別にも覚える。同じファイルの別セグメントが
+                    // 計画に入ることがあるので合算する。
+                    if outcome.fetched > 0 {
+                        let slot = report.fetched_per_path.entry(path).or_insert(0u64);
+                        *slot = slot.saturating_add(outcome.fetched);
+                    }
                     // 1 バイトも取りに行かなかった = 全ページ常駐。次の tick では
                     // 調べ直さない。
                     if outcome.fetched == 0 && outcome.planned > 0 {

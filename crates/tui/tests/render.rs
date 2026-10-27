@@ -83,6 +83,7 @@ fn populated_snapshot() -> StatusSnapshot {
         prefetch: PrefetchView {
             planned_maps: 214,
             issued_maps: 214,
+            planned_bytes: 4 * 1024 * 1024 * 1024,
             total_bytes: 4 * 1024 * 1024 * 1024,
             fetched_bytes: 512 * 1024 * 1024,
             skipped_cached_bytes: 4 * 1024 * 1024 * 1024 - 512 * 1024 * 1024,
@@ -98,7 +99,13 @@ fn populated_snapshot() -> StatusSnapshot {
             prefetched: 4094,
             covered_opens: 880,
             eligible_opens: 1433,
-            wasted_bytes: 412 * 1024 * 1024,
+            // 計画長ベースの名目値と、実読みちベースの実測値をわざと離す。
+            // （777 MiB はこのフィクスチャの他のどこにも出ない値にする）
+            wasted_bytes: 777 * 1024 * 1024,
+            planned_bytes: 6 * 1024 * 1024 * 1024,
+            fetched_bytes: 900 * 1024,
+            wasted_fetched_bytes: 640 * 1024,
+            window_ticks: 120,
             top_uncovered: Vec::new(),
             precision_history: vec![0.4, 0.5, 0.62, 0.7, 0.75, 0.78],
         },
@@ -330,6 +337,20 @@ fn renders_at_a_small_terminal_without_panicking() {
             .draw(|frame| tui::ui::render(frame, &app))
             .unwrap_or_else(|e| panic!("{w}x{h} で描画に失敗: {e}"));
     }
+}
+
+#[test]
+fn wasted_shows_bytes_actually_read_not_the_plan() {
+    // 計画長ベースの名目値（412 MiB）ではなく、実読みちベースの値（640 KiB）を
+    // 出すこと。名目値は `mincore` でスキップされた分まで無駄に数え、実測の 3 桁に
+    // なった（名目 31.16 GB / 実 disk read 7.2 MiB）。
+    let screen = draw(&app_with(populated_snapshot()));
+
+    assert!(screen.contains("640.0 KiB"), "実読みちを表示\n{screen}");
+    assert!(
+        !screen.contains("777.0 MiB"),
+        "計画長ベースの名目値を wasted として出さない\n{screen}"
+    );
 }
 
 #[test]
