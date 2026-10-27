@@ -49,11 +49,14 @@ Type=simple
 # (change the prefix with `--prefix`; docs/packaging.md explains how this line
 # must follow the prefix).
 #
-# `--state` is explicit on purpose: at this revision `default_state_path()` in
-# crates/cli/src/main.rs reads only XDG_CACHE_HOME and HOME, so with User=root
-# the daemon would put the learned database into /root/.cache. `--state`
-# outranks the configured persistence.state_path, which keeps the state in the
-# StateDirectory= below on every host.
+# `--state` is explicit on purpose. systemd sets no HOME for services, so a
+# daemon that resolves its state path from XDG_CACHE_HOME/HOME (the behaviour
+# at the revision this unit was written against) would fall back to
+# /root/.cache and persist nothing useful. `--state` outranks the configured
+# persistence.state_path, and an explicit path also wins over a
+# STATE_DIRECTORY-derived default, so this line is correct whether or not the
+# binary reads STATE_DIRECTORY: the state always lands in the StateDirectory=
+# below, on every host.
 ExecStart=/usr/local/bin/preload-ng --state /var/lib/preload-ng/state.db
 
 # SIGUSR2/SIGHUP reload path: the engine carries the learned model across a
