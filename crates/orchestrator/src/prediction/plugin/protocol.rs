@@ -44,6 +44,13 @@ pub enum DaemonMessage {
         stopped: Vec<PathBuf>,
         /// 初めて観測された exe。
         new_exes: Vec<PathBuf>,
+        /// この周期にどれかの情報源が観測した exe（走っているかは問わない）。
+        ///
+        /// fanotify でしか見えない短命なプログラムは `running` にも `started` にも
+        /// 入らない。「何が使われたか」はこれで分かる。後から足した欄なので、
+        /// 受け取る側は無いものとして扱えるようにしておくこと（既定は空）。
+        #[serde(default)]
+        seen: Vec<PathBuf>,
     },
 }
 
@@ -235,6 +242,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tick_without_seen_still_parses() {
+        // `seen` は後から足した欄。無い tick（古いデーモンの記録など）も読める。
+        let line = r#"{"type":"tick","scan_id":1,"model_time":0,"cycle_secs":20,"running":[],"started":[],"stopped":[],"new_exes":[]}"#;
+        match serde_json::from_str::<DaemonMessage>(line).unwrap() {
+            DaemonMessage::Tick { seen, .. } => assert!(seen.is_empty()),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
     fn messages_roundtrip() {
         let daemon = DaemonMessage::Tick {
             scan_id: 7,
@@ -244,6 +261,7 @@ mod tests {
             started: vec![],
             stopped: vec![PathBuf::from("/usr/bin/b")],
             new_exes: vec![PathBuf::from("/usr/bin/c")],
+            seen: vec![PathBuf::from("/usr/bin/a"), PathBuf::from("/usr/bin/git")],
         };
         let line = serde_json::to_string(&daemon).unwrap();
         assert!(!line.contains('\n'));

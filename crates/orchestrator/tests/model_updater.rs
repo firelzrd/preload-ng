@@ -113,6 +113,68 @@ fn a_file_open_observation_does_not_mark_the_exe_running() {
     );
 }
 
+/// 観測された exe は、走っているかに関わらず差分の `seen_exes` に載る。
+///
+/// 予測プラグインは `Stores` を読めない。`running_now` は procfs が言えたものだけ
+/// なので、fanotify でしか見えない短命なプログラムが使われたことはこれでしか
+/// 伝わらない。
+#[test]
+fn every_observed_exe_is_reported_as_seen_whether_running_or_not() {
+    let config = Config::default();
+    let mut updater = DefaultModelUpdater::new(&config);
+    let policy = DefaultAdmissionPolicy::new(&config);
+    let mut stores = Stores::default();
+
+    let exe_event = |path: &str, origin| {
+        let path: Arc<Path> = Arc::from(Path::new(path));
+        let mut lib = MapSegment::new(format!("{}.so", path.display()), 0, 2_220_400, 10);
+        lib.executable = true;
+        [
+            ObservationEvent::ExeSeen {
+                path: path.clone(),
+                pid: 0,
+                origin,
+            },
+            ObservationEvent::MapSeen {
+                exe_path: path,
+                map: lib,
+                origin,
+            },
+        ]
+    };
+    let mut observation = vec![ObservationEvent::ObsBegin {
+        time: 10,
+        scan_id: 1,
+    }];
+    observation.extend(exe_event("/usr/bin/git", ObservationOrigin::FileOpen));
+    observation.extend(exe_event("/usr/bin/vim", ObservationOrigin::ProcMaps));
+    observation.push(ObservationEvent::ObsEnd {
+        time: 10,
+        scan_id: 1,
+        warnings: Vec::new(),
+    });
+
+    let delta = updater.apply(&mut stores, &observation, &policy).unwrap();
+
+    let mut seen: Vec<String> = delta
+        .seen_exes
+        .iter()
+        .map(|key| key.path().display().to_string())
+        .collect();
+    seen.sort();
+    assert_eq!(seen, vec!["/usr/bin/git", "/usr/bin/vim"]);
+    let started: Vec<String> = delta
+        .running_now
+        .iter()
+        .map(|key| key.path().display().to_string())
+        .collect();
+    assert_eq!(
+        started,
+        vec!["/usr/bin/vim"],
+        "走り始めたと言えるのは procfs だけ"
+    );
+}
+
 /// procfs が観測した exe は実行中と記帳すること。
 ///
 /// `/proc` に居るなら、そのプロセスは今存在する。

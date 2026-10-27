@@ -728,6 +728,7 @@ fn build_tick(ctx: &ModelContext<'_>) -> DaemonMessage {
         started: paths(&delta.running_now),
         stopped: paths(&delta.stopped_now),
         new_exes: paths(&delta.new_exes),
+        seen: paths(&delta.seen_exes),
     }
 }
 
@@ -1135,6 +1136,7 @@ done"#,
             new_exes: vec![ExeKey::new("/usr/bin/c")],
             running_now: vec![ExeKey::new("/usr/bin/a")],
             stopped_now: vec![ExeKey::new("/usr/bin/b")],
+            seen_exes: vec![ExeKey::new("/usr/bin/a"), ExeKey::new("/usr/bin/git")],
             ..Default::default()
         };
 
@@ -1153,6 +1155,7 @@ done"#,
                 stopped,
                 new_exes,
                 cycle_secs,
+                seen,
             } => {
                 assert_eq!(scan_id, 9);
                 assert_eq!(model_time, 140);
@@ -1161,6 +1164,11 @@ done"#,
                 assert_eq!(started, vec![PathBuf::from("/usr/bin/a")]);
                 assert_eq!(stopped, vec![PathBuf::from("/usr/bin/b")]);
                 assert_eq!(new_exes, vec![PathBuf::from("/usr/bin/c")]);
+                // fanotify でしか見えない短命なプログラムも、使われたことは伝わる。
+                assert_eq!(
+                    seen,
+                    vec![PathBuf::from("/usr/bin/a"), PathBuf::from("/usr/bin/git")]
+                );
             }
             other => panic!("unexpected: {other:?}"),
         }

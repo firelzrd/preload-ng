@@ -36,6 +36,12 @@ pub struct ModelDelta {
     /// open されたが実行形式でないので学習しなかったファイルの数
     /// （`observation::executable`）。
     pub unlearned_opens: usize,
+    /// この tick にどれかの情報源が観測した exe（モデルに入れたものだけ）。
+    ///
+    /// `running_now` は procfs が「走り始めた」と言えたものに限られ、fanotify で
+    /// しか見えない短命なプログラム（`git --version` は 5ms で終わる）は入らない。
+    /// `Stores` を読めない予測器が「何が使われたか」を知る手段はこれしかない。
+    pub seen_exes: Vec<ExeKey>,
 }
 
 pub trait ModelUpdater: Send + Sync {
@@ -176,6 +182,7 @@ impl ModelUpdater for DefaultModelUpdater {
 
                     if seen_paths.contains(&candidate.path) {
                         active_exe_ids.insert(exe_id);
+                        delta.seen_exes.push(exe_key.clone());
                     }
                 }
             }

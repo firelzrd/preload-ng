@@ -26,7 +26,7 @@ Newline-delimited JSON, bidirectional. The daemon writes `hello`, then one
     -> {"type":"ready","name":"recency","protocol":1}
     <- {"type":"tick","scan_id":42,"model_time":840,"cycle_secs":20,
         "running":["/usr/bin/vim"],"started":[],"stopped":["/usr/bin/git"],
-        "new_exes":[]}
+        "new_exes":[],"seen":["/usr/bin/vim","/usr/bin/git"]}
     -> {"type":"scores","scan_id":42,"exes":[["/usr/bin/git",0.98]]}
 
 `scan_id` must be echoed back. The daemon discards responses carrying any other
@@ -83,7 +83,11 @@ class Recency:
         now = tick.get("model_time", 0)
         # Anything running now, or that stopped during this cycle, was in use as
         # of now. `started` is a subset of `running` but costs nothing to fold in.
-        for path in tick.get("running", []) + tick.get("stopped", []):
+        # `seen` adds programs fanotify saw that were never in `running`, such as
+        # one that ran for a few milliseconds. Older daemons do not send it.
+        for path in (
+            tick.get("running", []) + tick.get("stopped", []) + tick.get("seen", [])
+        ):
             self.last_seen[path] = now
         # A newly discovered program has no history. Treat first sight as use, so
         # it starts with a high score rather than being invisible until it runs
