@@ -70,17 +70,17 @@ pub enum ModelKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DeltaPolicy {
-    /// How much of a program's in-use time its evidence spans once the program
-    /// is in common use.
+    /// How long the `delta` model's evidence lasts, in daemon running time.
     ///
-    /// Each program learns with step `max(1/n, cycle/memory)`, where `n` counts
-    /// the cycles it was in use. Until it has been in use for `memory`, that is
-    /// the plain average of everything seen; after, older evidence fades with
-    /// a half-life of about 0.69 × `memory` of in-use time. Time a program is
-    /// not in use does not count, so nothing fades while the machine is idle
-    /// or off.
+    /// Each cycle the statistics are multiplied by `1 - cycle/memory`, so
+    /// evidence fades with a half-life of about 0.69 × `memory`. Ticks advance
+    /// only while the daemon runs, so nothing fades while the machine is off.
+    /// For a program that is not in use, the evidence for and against what it
+    /// predicts fades together: its estimate stays and only the confidence in
+    /// it drops, until that falls to about one observation (`memory × ln n`
+    /// for a program seen `n` times, a month for 100 with the default).
     ///
-    /// `0` keeps the plain average forever.
+    /// `0` never forgets.
     #[serde_as(as = "serde_with::DurationSeconds")]
     pub memory: Duration,
 }
