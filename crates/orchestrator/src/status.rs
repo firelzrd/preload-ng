@@ -164,6 +164,12 @@ pub struct PrefetchView {
     /// **もう全部温まっている**。この 2 つを区別できないと、正常な定常状態と
     /// 予測が働いていない状態が同じに見える。
     pub skipped_resident_maps: usize,
+    /// 既に常駐と分かって計画から外したバイト数。
+    ///
+    /// 件数だけでは「予算のどれだけの相当額をスキップしたか」が分からない。
+    /// recall の分子が計画ではなくページキャッシュ由来になるときの定量化にも
+    /// 使う（温めていないが載っている、の量）。
+    pub skipped_resident_bytes: u64,
     pub failures: usize,
 }
 
@@ -287,6 +293,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
             fetched_bytes: report.fetched_bytes,
             skipped_cached_bytes: report.skipped_cached_bytes,
             skipped_resident_maps: plan.skipped_resident.len(),
+            skipped_resident_bytes: skipped_resident_bytes(plan, stores),
             failures: report.failures.len(),
         },
         accuracy,
@@ -425,6 +432,19 @@ pub fn planned_records(
         });
     }
     out
+}
+
+/// 常駐と分かって計画から外したマップのバイト数の合計。
+///
+/// プランナは常駐を確認済みのマップを計画から外す（正しい最適化）。その規模は
+/// 件数だけでは測れない。スコア上位の libc 等が軒並みここへ回る状態は、
+/// recall の分子の多くが「温めていないが既に載っていた」であることを意味する。
+fn skipped_resident_bytes(plan: &PrefetchPlan, stores: &Stores) -> u64 {
+    plan.skipped_resident
+        .iter()
+        .filter_map(|id| stores.maps.get(*id))
+        .map(|map| map.length)
+        .fold(0u64, |sum, length| sum.saturating_add(length))
 }
 
 /// 常駐と分かって計画から外したマップのパス。

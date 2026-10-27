@@ -87,7 +87,8 @@ fn populated_snapshot() -> StatusSnapshot {
             total_bytes: 4 * 1024 * 1024 * 1024,
             fetched_bytes: 512 * 1024 * 1024,
             skipped_cached_bytes: 4 * 1024 * 1024 * 1024 - 512 * 1024 * 1024,
-            skipped_resident_maps: 0,
+            skipped_resident_maps: 1_031,
+            skipped_resident_bytes: 3 * 1024 * 1024 * 1024,
             failures: 0,
         },
         accuracy: AccuracyView {
@@ -95,6 +96,11 @@ fn populated_snapshot() -> StatusSnapshot {
             io_performed: true,
             precision: 0.782,
             recall: 0.614,
+            recall_total: 0.614,
+            // 実測の実態に合わせて、計画由来は総当たりの約 1/6 にとどめる。
+            recall_plan_attributed: 0.093,
+            plan_attributed_opens: 133,
+            resident_only_opens: 747,
             hits: 3201,
             prefetched: 4094,
             covered_opens: 880,
@@ -337,6 +343,20 @@ fn renders_at_a_small_terminal_without_panicking() {
             .draw(|frame| tui::ui::render(frame, &app))
             .unwrap_or_else(|e| panic!("{w}x{h} で描画に失敗: {e}"));
     }
+}
+
+#[test]
+fn recall_shows_the_plan_attributed_share_separately() {
+    // recall の分子の 82% は「温めていないが既に載っていた」（実測: covered 6,264
+    // のうち計画由来 1,676）。総当たり値だけを出すと、ページキャッシュの功績を
+    // このプログラムの成果として読むことになる。並べて出す。
+    let screen = draw(&app_with(populated_snapshot()));
+
+    assert!(screen.contains("61.4%"), "recall\n{screen}");
+    assert!(
+        screen.contains("9.3%"),
+        "計画由来の recall も並べる\n{screen}"
+    );
 }
 
 #[test]

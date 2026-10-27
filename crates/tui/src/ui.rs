@@ -456,6 +456,9 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
         );
     }
 
+    // recall の分子には「温めていないが既に載っていた」が混ざる（実測で分子の
+    // 82%）。プリフェッチ自身の的中率を並べて出さないと、ページキャッシュの功績を
+    // このプログラムの成果として読むことになる。
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::raw("recall    "),
@@ -464,6 +467,11 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
                 Style::default()
                     .fg(quality_color(acc.recall))
                     .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   plan "),
+            Span::styled(
+                format!("{:>6}", format::percent(acc.recall_plan_attributed)),
+                Style::default().fg(quality_color(acc.recall_plan_attributed)),
             ),
         ])),
         rows[2],

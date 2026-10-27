@@ -93,7 +93,36 @@ pub struct AccuracyView {
     /// 直近 `history` tick の precision。`available` が false のときは 0。
     pub precision: f32,
     /// 直近 `history` tick の recall。
+    ///
+    /// # この分子にはページキャッシュの功績が含まれる
+    ///
+    /// 「開かれた時点で既に常駐していた」パス（プランナが温める必要なしと判断して
+    /// 計画から外したもの）も当たりに数える。実測（40 分窓）では適格 open 18,053 件
+    /// のうち covered 6,264 件、その **82%（4,588 件）が常駐救済**で、
+    /// **計画由来は 1,676 件（適格 open の 9.3%）** だけだった。
+    ///
+    /// デーモン自身の働きを知りたいときは
+    /// [`recall_plan_attributed`](Self::recall_plan_attributed) を使うこと。
+    /// この欄の意味は互換のため変えない。
     pub recall: f32,
+    /// [`recall`](Self::recall) と同じ値。**「総当たり」の recall であること**を
+    /// 名前で分かるようにするための別名。
+    pub recall_total: f32,
+    /// 適格 open のうち、**実際に prefetch を発行したパス**が的中した割合。
+    ///
+    /// 分子は [`plan_attributed_opens`](Self::plan_attributed_opens)、分母は
+    /// [`eligible_opens`](Self::eligible_opens)。常駐と分かって計画から外したパスは
+    /// 入れない（温めていないものを「温めて当たった」とは数えない）。
+    pub recall_plan_attributed: f32,
+    /// [`recall_plan_attributed`](Self::recall_plan_attributed) の分子（生件数）。
+    pub plan_attributed_opens: u64,
+    /// 温めていないのに「開いた時点で既に載っていた」ために当たりに数えた適格 open。
+    ///
+    /// [`recall`](Self::recall) と
+    /// [`recall_plan_attributed`](Self::recall_plan_attributed) の差。これが大きい
+    /// ほど、recall の大半はページキャッシュ（＝カーネルの LRU）が既に提供している
+    /// 分で、プリフェッチの寄与ではない。
+    pub resident_only_opens: u64,
     pub hits: u64,
     pub prefetched: u64,
     pub covered_opens: u64,
@@ -168,6 +197,10 @@ impl Default for AccuracyView {
             available: false,
             precision: 0.0,
             recall: 0.0,
+            recall_total: 0.0,
+            recall_plan_attributed: 0.0,
+            plan_attributed_opens: 0,
+            resident_only_opens: 0,
             hits: 0,
             prefetched: 0,
             covered_opens: 0,
@@ -210,6 +243,18 @@ struct Batch {
     resident: FxHashSet<Arc<Path>>,
 }
 
+/// 1 tick ぶんの recall 集計。
+///
+/// `covered` は「開かれた時点で温かかった」適格 open 全部。`plan_attributed` は
+/// そのうち **実際に prefetch を発行した**パスが当たった分だけで、残りは
+/// 「温めていないが既に載っていた」（ページキャッシュの功績）。
+#[derive(Debug, Clone, Copy, Default)]
+struct Coverage {
+    eligible: u64,
+    covered: u64,
+    plan_attributed: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Outcome {
     hits: u64,
@@ -228,8 +273,8 @@ pub struct AccuracyTracker {
     live: VecDeque<Batch>,
     /// 窓を抜けたバッチの集計（precision 用）。
     outcomes: VecDeque<Outcome>,
-    /// tick ごとの (適格な open 数, そのうち温まっていた数)（recall 用）。
-    coverage: VecDeque<(u64, u64)>,
+    /// tick ごとの recall の分子・分母（窓ぶんだけ保持）。
+    coverage: VecDeque<Coverage>,
     /// 直前のバッチに含まれていたパス。`fresh` 判定に使う。
     previous_paths: FxHashSet<Arc<Path>>,
     available: bool,
@@ -346,24 +391,34 @@ impl AccuracyTracker {
     {
         let mut eligible = 0u64;
         let mut covered = 0u64;
+        let mut plan_attributed = 0u64;
 
         for (path, is_eligible) in opens {
-            let mut found = false;
+            // 「温めて当たった」と「温めていないが載っていた」を分ける。従来は
+            // この 2 つを `found` 1 つに潰していたため、recall の分子の 82% が
+            // プリフェッチの功績なのかページキャッシュの功績なのかを区別できなかった
+            // （実測: covered 6,264 のうち計画由来 1,676）。
+            let mut planned_hit = false;
+            let mut resident_hit = false;
             for batch in self.live.iter_mut() {
                 if let Some(entry) = batch.entries.get_mut(&path) {
                     entry.hit = true;
-                    found = true;
+                    planned_hit = true;
                 }
                 // 温めなかったが常駐は確認済み。開かれたときキャッシュに載って
                 // いたので、利用者から見た結果は当たりと同じ。
                 if batch.resident.contains(&path) {
-                    found = true;
+                    resident_hit = true;
                 }
             }
+            let found = planned_hit || resident_hit;
             if is_eligible {
                 eligible += 1;
                 if found {
                     covered += 1;
+                    if planned_hit {
+                        plan_attributed += 1;
+                    }
                 } else if let Some(count) = self.uncovered.get_mut(&path) {
                     *count += 1;
                 } else if self.uncovered.len() < MAX_UNCOVERED_PATHS {
@@ -372,7 +427,11 @@ impl AccuracyTracker {
             }
         }
 
-        self.coverage.push_back((eligible, covered));
+        self.coverage.push_back(Coverage {
+            eligible,
+            covered,
+            plan_attributed,
+        });
         while self.coverage.len() > self.config.history {
             self.coverage.pop_front();
         }
@@ -439,10 +498,13 @@ impl AccuracyTracker {
             precision_history.push(ratio(outcome.hits, outcome.prefetched));
         }
 
-        let (eligible_opens, covered_opens) = self
+        let (eligible_opens, covered_opens, plan_attributed_opens) = self
             .coverage
             .iter()
-            .fold((0u64, 0u64), |(e, c), (ee, cc)| (e + ee, c + cc));
+            .fold((0u64, 0u64, 0u64), |(e, c, a), row| {
+                (e + row.eligible, c + row.covered, a + row.plan_attributed)
+            });
+        let recall = ratio(covered_opens, eligible_opens);
 
         let mut top_uncovered: Vec<(std::path::PathBuf, u64)> = self
             .uncovered
@@ -457,7 +519,11 @@ impl AccuracyTracker {
             available: self.available,
             io_performed: self.io_performed,
             precision: ratio(hits, prefetched),
-            recall: ratio(covered_opens, eligible_opens),
+            recall,
+            recall_total: recall,
+            recall_plan_attributed: ratio(plan_attributed_opens, eligible_opens),
+            plan_attributed_opens,
+            resident_only_opens: covered_opens.saturating_sub(plan_attributed_opens),
             hits,
             prefetched,
             covered_opens,
@@ -1075,5 +1141,117 @@ mod fetched_waste_tests {
         assert_eq!(after.fetched_bytes, 0, "窓を抜けたら消える（累計ではない）");
         assert_eq!(after.wasted_bytes, 0);
         assert_eq!(after.wasted_fetched_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+
+    fn path(s: &str) -> Arc<Path> {
+        Arc::from(Path::new(s))
+    }
+
+    fn tracker(horizon: usize, history: usize) -> AccuracyTracker {
+        let mut t = AccuracyTracker::new(Config { horizon, history });
+        t.set_available(true);
+        t
+    }
+
+    /// recall の分子を「計画が的中した分」と「元から載っていた分」に分ける。
+    ///
+    /// 実測（40 分窓）: 適格 open 18,053 / covered 6,264（recall 0.347）のうち
+    /// **計画由来は 1,676（適格 open の 9.3%）**、残り 4,588 は「温めていないが
+    /// 開いた時点で既に載っていた」。総当たりの recall だけを見ると、これを
+    /// プリフェッチの成果と読み違える。
+    #[test]
+    fn plan_hits_and_page_cache_credit_are_separate() {
+        let mut t = tracker(2, 100);
+        // /lib/planned.so は実際に prefetch を発行。/lib/warm.so は常駐判定で計画外。
+        t.record_prefetch(
+            1,
+            [rec("/lib/planned.so", 100, 100)],
+            [path("/lib/warm.so")],
+            &Default::default(),
+            true,
+        );
+        t.record_opens([
+            (path("/lib/planned.so"), true),
+            (path("/lib/warm.so"), true),
+        ]);
+
+        let v = t.view();
+        assert_eq!(v.eligible_opens, 2);
+        assert_eq!(v.covered_opens, 2, "既存の recall の意味は変えない");
+        assert_eq!(v.recall, 1.0);
+        assert_eq!(v.recall_total, v.recall, "recall_total は recall と同値");
+        assert_eq!(v.plan_attributed_opens, 1, "実際に prefetch した分だけ");
+        assert_eq!(v.resident_only_opens, 1, "残りはページキャッシュの功績");
+        assert_eq!(v.recall_plan_attributed, 0.5);
+    }
+
+    /// 外れた open はどちらにも帰属しない。
+    #[test]
+    fn a_miss_is_attributed_to_neither_side() {
+        let mut t = tracker(2, 100);
+        t.record_prefetch(
+            1,
+            [rec("/lib/planned.so", 100, 100)],
+            [],
+            &Default::default(),
+            true,
+        );
+        t.record_opens([
+            (path("/lib/planned.so"), true),
+            (path("/lib/cold.so"), true),
+            (path("/proc/self/stat"), false),
+        ]);
+
+        let v = t.view();
+        assert_eq!(v.eligible_opens, 2, "適格でない open は分母に入らない");
+        assert_eq!(v.plan_attributed_opens, 1);
+        assert_eq!(v.resident_only_opens, 0);
+        assert_eq!(v.recall, 0.5);
+        assert_eq!(v.recall_plan_attributed, 0.5);
+    }
+
+    /// 常駐救済だけの recall では計画由来が 0 になる。
+    ///
+    /// スコア上位 32 マップ（libc 等 0.79-0.99）が全て `planned=false`、
+    /// skipped_resident 3,436/tick という実機の定常状態がこれ。
+    #[test]
+    fn residency_only_coverage_attributes_nothing_to_the_plan() {
+        let mut t = tracker(2, 100);
+        t.record_prefetch(
+            1,
+            [],
+            [path("/usr/lib/libc.so.6")],
+            &Default::default(),
+            true,
+        );
+        t.record_opens([(path("/usr/lib/libc.so.6"), true)]);
+
+        let v = t.view();
+        assert_eq!(v.recall, 1.0, "従来どおり当たり扱い");
+        assert_eq!(v.recall_plan_attributed, 0.0, "計画は何も発行していない");
+        assert_eq!(v.resident_only_opens, 1);
+    }
+
+    /// 帰属も窓で回る（累計ではない）。
+    #[test]
+    fn attribution_rolls_with_the_window() {
+        let mut t = tracker(0, 2);
+        t.record_prefetch(1, [rec("/lib/a.so", 10, 10)], [], &Default::default(), true);
+        t.record_opens([(path("/lib/a.so"), true)]);
+        assert_eq!(t.view().plan_attributed_opens, 1);
+
+        for scan in 2..=6 {
+            t.record_prefetch(scan, [], [], &Default::default(), true);
+            // エンジンは open が無くても毎 tick 呼ぶ。これで窓が回る。
+            t.record_opens([]);
+        }
+        let v = t.view();
+        assert_eq!(v.plan_attributed_opens, 0, "窓を抜けたら消える");
+        assert_eq!(v.covered_opens, 0);
     }
 }
