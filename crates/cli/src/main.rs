@@ -7,7 +7,7 @@ mod status_server;
 
 use clap::Parser;
 use cli::{Cli, Command};
-use config::Config;
+use config::{Config, ModelKind};
 use orchestrator::{
     ControlEvent, PreloadEngine, ReloadBundle, Services,
     clock::SystemClock,
@@ -16,7 +16,7 @@ use orchestrator::{
         ObservationSource, PluginConfig, PluginSource, ProcfsSource,
     },
     persistence::{InstanceLock, NoopRepository, SqliteRepository},
-    prediction::{MarkovModel, PluginModel, PluginModelConfig, PredictionModel},
+    prediction::{DeltaModel, MarkovModel, PluginModel, PluginModelConfig, PredictionModel},
     prefetch::{GreedyPrefetchPlanner, NoopPrefetcher, PrefetchRegistry, Prefetcher},
 };
 use tokio::sync::mpsc;
@@ -432,13 +432,17 @@ fn build_reload_bundle(config: Config, no_prefetch: bool) -> ReloadBundle {
 
 /// 設定に従って予測モデルを組み立てる。
 ///
-/// プラグインが指定されていれば、内蔵の Markov モデルを退避先として包む。
-/// 応答が来ない tick は退避先が使われ、その事実は status に出る。永続化される
-/// のも退避先の状態で、プラグインは自分の状態を自分で持つ。
+/// 内蔵モデルは `model.kind` で選ぶ。プラグインが指定されていれば、その内蔵
+/// モデルを退避先として包む。応答が来ない tick は退避先が使われ、その事実は
+/// status に出る。永続化されるのも退避先の状態で、プラグインは自分の状態を
+/// 自分で持つ。
 fn build_model(config: &Config) -> Box<dyn PredictionModel + Send> {
-    let markov = Box::new(MarkovModel::new(config));
+    let builtin: Box<dyn PredictionModel + Send> = match config.model.kind {
+        ModelKind::Markov => Box::new(MarkovModel::new(config)),
+        ModelKind::Delta => Box::new(DeltaModel::new(config)),
+    };
     let Some(spec) = &config.system.predictor else {
-        return markov;
+        return builtin;
     };
 
     let drop_to = match resolve_user(spec.user.as_deref()) {
@@ -451,7 +455,7 @@ fn build_model(config: &Config) -> Box<dyn PredictionModel + Send> {
                 %err,
                 "not using the predictor plugin: could not resolve the user to drop to"
             );
-            return markov;
+            return builtin;
         }
     };
 
@@ -465,7 +469,8 @@ fn build_model(config: &Config) -> Box<dyn PredictionModel + Send> {
         command = %spec.command.display(),
         ?timeout,
         drops_privileges = drop_to.is_some(),
-        "using an external predictor (falling back to markov when it does not answer)"
+        fallback = builtin.name(),
+        "using an external predictor (falling back to the built-in model when it does not answer)"
     );
 
     Box::new(PluginModel::new(
@@ -477,7 +482,7 @@ fn build_model(config: &Config) -> Box<dyn PredictionModel + Send> {
             // 起動待ちも同じ値。長くすると、その分だけ tick が止まる。
             ready_timeout: timeout,
         },
-        markov,
+        builtin,
     ))
 }
 

@@ -28,8 +28,8 @@ pub use persistence::{
     InstanceLock, NoopRepository, SqliteRepository, StateRepository, StoresSnapshot,
 };
 pub use prediction::{
-    MarkovModel, ModelContext, ModelRow, ModelState, PluginModel, PluginModelConfig, Prediction,
-    PredictionModel, PredictionSummary, PredictorStatus, derive_map_scores,
+    DeltaModel, MarkovModel, ModelContext, ModelRow, ModelState, PluginModel, PluginModelConfig,
+    Prediction, PredictionModel, PredictionSummary, PredictorStatus, derive_map_scores,
 };
 pub use prefetch::{
     ConcurrentPrefetcher, FetchStrategy, GreedyPrefetchPlanner, MadviseStrategy, NoopPrefetcher,

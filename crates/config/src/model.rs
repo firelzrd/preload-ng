@@ -46,6 +46,51 @@ pub struct Model {
     pub decay: f32,
 
     pub memory: MemoryPolicy,
+
+    /// Which built-in model predicts (and is the fallback of a predictor plugin).
+    pub kind: ModelKind,
+
+    /// Settings of the `delta` model.
+    pub delta: DeltaPolicy,
+}
+
+/// The built-in prediction models.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelKind {
+    /// Pairwise Markov chains over the running state of two programs.
+    #[default]
+    Markov,
+    /// The delta rule from the set of programs in use to the set that comes
+    /// into use next cycle.
+    Delta,
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DeltaPolicy {
+    /// How much of a program's in-use time its evidence spans once the program
+    /// is in common use.
+    ///
+    /// Each program learns with step `max(1/n, cycle/memory)`, where `n` counts
+    /// the cycles it was in use. Until it has been in use for `memory`, that is
+    /// the plain average of everything seen; after, older evidence fades with
+    /// a half-life of about 0.69 × `memory` of in-use time. Time a program is
+    /// not in use does not count, so nothing fades while the machine is idle
+    /// or off.
+    ///
+    /// `0` keeps the plain average forever.
+    #[serde_as(as = "serde_with::DurationSeconds")]
+    pub memory: Duration,
+}
+
+impl Default for DeltaPolicy {
+    fn default() -> Self {
+        Self {
+            memory: Duration::from_secs(7 * 24 * 60 * 60),
+        }
+    }
 }
 
 impl Default for Model {
@@ -59,6 +104,8 @@ impl Default for Model {
             half_life: None,
             decay: 0.01,
             memory: MemoryPolicy::default(),
+            kind: ModelKind::default(),
+            delta: DeltaPolicy::default(),
         }
     }
 }

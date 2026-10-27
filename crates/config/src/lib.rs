@@ -10,7 +10,7 @@ mod system;
 
 pub use error::Error;
 pub use memory_policy::MemoryPolicy;
-pub use model::Model;
+pub use model::{DeltaPolicy, Model, ModelKind};
 pub use persistence::Persistence;
 pub use plugin::{PluginSpec, PredictorSpec};
 pub use sort_strategy::SortStrategy;
@@ -231,6 +231,28 @@ mod tests {
         assert_eq!(
             cfg.persistence.autosave_interval,
             Some(Duration::from_secs(120))
+        );
+    }
+
+    #[test]
+    fn the_model_kind_and_its_settings_are_read() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.toml");
+        std::fs::write(
+            &path,
+            "[model]\nkind = \"delta\"\n[model.delta]\nmemory = 3600\n",
+        )
+        .unwrap();
+
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.model.kind, ModelKind::Delta);
+        assert_eq!(cfg.model.delta.memory, Duration::from_secs(3600));
+
+        let defaults = Config::default();
+        assert_eq!(defaults.model.kind, ModelKind::Markov, "既定は従来どおり");
+        assert_eq!(
+            defaults.model.delta.memory,
+            Duration::from_secs(7 * 24 * 60 * 60)
         );
     }
 }
