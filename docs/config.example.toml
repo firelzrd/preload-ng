@@ -29,14 +29,14 @@ decay = 0.01
 # [system.predictor]. Switching starts the new model from nothing.
 #
 # markov: pairwise Markov chains over whether two programs are running.
-# delta: the delta rule from the programs in use to the programs that come
-#        into use next cycle.
+# delta: a least-squares linear map from the programs in use to the programs
+#        that come into use next cycle.
 kind = "markov"
 
 [model.delta]
-# How much of a program's in-use time its evidence spans once it is in common
-# use (7 days). Only time in use counts, so nothing fades while a program is
-# unused or the machine is off. 0 averages everything forever.
+# How long evidence lasts, in daemon running time (7 days; half-life about
+# 0.69 of this). Nothing fades while the daemon is not running, and a program
+# not in use keeps its estimates, only with less confidence. 0 never forgets.
 memory = 604800
 
 [model.memory]
