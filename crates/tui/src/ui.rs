@@ -22,13 +22,13 @@ pub fn render(frame: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4), // header (identity + runtime)
-            Constraint::Length(4), // memory
-            Constraint::Length(4), // counters + sources
-            Constraint::Length(9), // timings | accuracy
-            Constraint::Min(6),    // top predictions
-            Constraint::Length(6), // logs
-            Constraint::Length(1), // key hints
+            Constraint::Length(4),  // header (identity + runtime)
+            Constraint::Length(4),  // memory
+            Constraint::Length(4),  // counters + sources
+            Constraint::Length(10), // timings | accuracy (7 stages + total + borders)
+            Constraint::Min(5),     // top predictions (header + 2 rows at 34 lines)
+            Constraint::Length(6),  // logs
+            Constraint::Length(1),  // key hints
         ])
         .split(area);
 
@@ -311,6 +311,8 @@ fn render_timings(frame: &mut Frame, area: Rect, app: &App) {
         ("predict", t.predict),
         ("plan", t.plan),
         ("prefetch", t.prefetch),
+        // status の組み立て自身。ここだけ伸びるなら表示のための計算が重い。
+        ("status", t.status),
     ];
 
     // 最長の段を基準に相対長のバーを引く。絶対時間でスケールすると、全段が

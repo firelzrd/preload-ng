@@ -79,7 +79,8 @@ fn populated_snapshot() -> StatusSnapshot {
             predict: Duration::from_micros(7_800),
             plan: Duration::from_micros(1_200),
             prefetch: Duration::from_micros(21_000),
-            total: Duration::from_micros(45_500),
+            status: Duration::from_micros(3_300),
+            total: Duration::from_micros(48_800),
         },
         prefetch: PrefetchView {
             planned_maps: 214,
@@ -202,12 +203,15 @@ fn renders_stage_timings_separately() {
     let screen = draw(&app_with(populated_snapshot()));
 
     // 段ごとに分かれていないと、どこが遅いのか分からない。
-    for stage in ["scan", "update", "predict", "plan", "prefetch", "total"] {
+    for stage in [
+        "scan", "update", "predict", "plan", "prefetch", "status", "total",
+    ] {
         assert!(screen.contains(stage), "段 {stage} が出ていない\n{screen}");
     }
     assert!(screen.contains("12.4 ms"), "scan の実測値\n{screen}");
     assert!(screen.contains("21.0 ms"), "prefetch の実測値\n{screen}");
-    assert!(screen.contains("45.5 ms"), "合計\n{screen}");
+    assert!(screen.contains("3.3 ms"), "status の組み立て\n{screen}");
+    assert!(screen.contains("48.8 ms"), "合計\n{screen}");
 }
 
 #[test]

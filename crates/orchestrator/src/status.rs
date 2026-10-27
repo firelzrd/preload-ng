@@ -135,6 +135,11 @@ pub struct TickTimings {
     pub predict: Duration,
     pub plan: Duration,
     pub prefetch: Duration,
+    /// この status スナップショット自身の組み立て。`total` に含む。
+    ///
+    /// 以前は計測の外にあり、ここで 1 周期あたり約 17 秒かかっていたのが
+    /// どこにも出なかった（`top_scored_maps` を参照）。
+    pub status: Duration,
     pub total: Duration,
 }
 
@@ -313,11 +318,16 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
     }
 }
 
-/// 予測スコアの高い順に exe を並べ、上位 `top_n` 件を返す。
+/// スコアの高い map を上位 `top_n` 件、計画に入ったかどうかと一緒に返す。
 ///
-/// スコアが同点のときはパスで決める。同点の並びが tick ごとに揺れると TUI の行が
-/// ちらついて読めなくなるため、順序は決定的でなければならない。
-/// スコアの高い map を、計画に入ったかどうかと一緒に返す。
+/// **全件は並べない。** 上位 `top_n` 件を選んでから、その中だけを並べる（O(n)）。
+/// 以前は正のスコアを持つ map を全件、同点をパスで比べながら並べていた。再帰
+/// grep で map が 600 万件に膨らんだとき、それらは同じ exe から導かれた同じ
+/// スコアを持つので比較のほとんどがパス比較になり、tick の外で 1 周期あたり
+/// 約 17 秒、1 コアを使い切った（実測: 同点 100 万件で 2.65 秒）。
+///
+/// 同点は `MapId` の順で決める。同点の並びが tick ごとに揺れると TUI の行が
+/// ちらつくので順序は決定的でなければならないが、パスである必要はない。
 fn top_scored_maps(
     stores: &Stores,
     prediction: &Prediction,
@@ -331,17 +341,18 @@ fn top_scored_maps(
         .filter(|(_, score)| **score > f16::ZERO)
         .map(|(id, score)| (*id, score.to_f32()))
         .collect();
-    // スコアの降順。同値はパス順にして、tick ごとに並びが揺れないようにする。
-    scored.sort_unstable_by(|a, b| {
-        b.1.total_cmp(&a.1).then_with(|| {
-            let ap = stores.maps.get(a.0).map(|m| m.path.clone());
-            let bp = stores.maps.get(b.0).map(|m| m.path.clone());
-            ap.cmp(&bp)
-        })
-    });
+    // スコアの降順、同点は MapId の昇順。
+    let rank = |a: &(MapId, f32), b: &(MapId, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    if top_n == 0 {
+        return Vec::new();
+    }
+    if scored.len() > top_n {
+        scored.select_nth_unstable_by(top_n - 1, rank);
+        scored.truncate(top_n);
+    }
+    scored.sort_unstable_by(rank);
     scored
         .into_iter()
-        .take(top_n)
         .filter_map(|(id, score)| {
             let map = stores.maps.get(id)?;
             Some(ScoredMap {
@@ -354,6 +365,11 @@ fn top_scored_maps(
         .collect()
 }
 
+/// 予測スコアの高い順に exe を並べ、上位 `top_n` 件を返す。
+///
+/// スコアが同点のときはパスで決める。同点の並びが tick ごとに揺れると TUI の行が
+/// ちらついて読めなくなるため、順序は決定的でなければならない。exe は map より
+/// 桁違いに少ないので、全件を並べてよい。
 fn top_scored_exes(stores: &Stores, prediction: &Prediction, top_n: usize) -> Vec<ScoredExe> {
     if top_n == 0 {
         return Vec::new();
@@ -728,6 +744,46 @@ mod scored_map_tests {
     }
 
     /// スコア 0 の map は出さない。候補ですらないものを並べても読めない。
+    #[test]
+    fn top_maps_select_the_best_without_sorting_everything_and_break_ties_by_id() {
+        // 上位だけを選ぶ。同点（同じ exe から導かれた map はみな同じスコア）は
+        // MapId の順で決め、毎回同じ並びになること。
+        let mut stores = Stores::default();
+        let exe = stores.ensure_exe(ExeKey::new("/usr/bin/grep"));
+        let mut prediction = Prediction::default();
+        let mut tied = Vec::new();
+        for i in 0..1000 {
+            let id = stores.ensure_map(MapSegment::new(format!("/data/f{i:04}"), 0, 4096, 0));
+            stores.attach_map(exe, id);
+            prediction.map_scores.insert(id, f16::from_f32(0.25));
+            tied.push(id);
+        }
+        let best = stores.ensure_map(MapSegment::new("/lib/best.so", 0, 4096, 0));
+        stores.attach_map(exe, best);
+        prediction.map_scores.insert(best, f16::from_f32(0.9));
+
+        let top = top_scored_maps(&stores, &prediction, &PrefetchPlan::empty(), 3);
+        tied.sort();
+        let expected: Vec<String> = std::iter::once("/lib/best.so".to_string())
+            .chain(
+                tied[..2]
+                    .iter()
+                    .map(|id| stores.maps.get(*id).unwrap().path.display().to_string()),
+            )
+            .collect();
+        let got: Vec<String> = top.iter().map(|m| m.path.clone()).collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            top_scored_maps(&stores, &prediction, &PrefetchPlan::empty(), 3)
+                .iter()
+                .map(|m| m.path.clone())
+                .collect::<Vec<_>>(),
+            got,
+            "毎回同じ並び"
+        );
+        assert!(top_scored_maps(&stores, &prediction, &PrefetchPlan::empty(), 0).is_empty());
+    }
+
     #[test]
     fn maps_scoring_zero_are_left_out() {
         let mut stores = Stores::default();

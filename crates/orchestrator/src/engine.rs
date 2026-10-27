@@ -494,7 +494,8 @@ impl PreloadEngine {
         timings: TickTimings,
         model_delta: &ModelDelta,
     ) {
-        let snapshot = build_snapshot(SnapshotInput {
+        let started = Instant::now();
+        let mut snapshot = build_snapshot(SnapshotInput {
             scan_id: self.scan_id,
             uptime: self.started_at.elapsed(),
             cycle: self.config.model.cycle,
@@ -517,6 +518,11 @@ impl PreloadEngine {
             unlearned_opens: model_delta.unlearned_opens,
             top_n: DEFAULT_TOP_N,
         });
+        // 組み立て自身の時間も載せる。計測の外に置くと、ここが重くなっても
+        // どこにも出ない（実際に 1 周期 17 秒かかっていて見えなかった）。
+        let status = started.elapsed();
+        snapshot.timings.status = status;
+        snapshot.timings.total += status;
 
         // 購読者がいなくてもエラーにはしない。TUI を使わない運転が通常。
         let _ = self.status_tx.send(snapshot);
