@@ -122,13 +122,35 @@ or future features.
 ## Persistence model
 
 Persistence is snapshot‑based and keyed by external identifiers (paths), not
-internal IDs. The SQLite repository stores:
+internal IDs. A current database holds five tables — `sqlite3 state.db
+".tables"` on a running install answers `state  exes  maps  exe_maps
+model_state`, plus sqlx's own `_sqlx_migrations` bookkeeping:
 
-- model time + last accounting time
-- exes (path + runtime stats)
-- maps (path + offset + length + update_time)
-- exe_maps (exe_path + map_key)
-- markov edges (exe_a + exe_b + time_to_leave + transition_prob + both_running_time)
+- `state` — schema version, app version, model time, last accounting time
+- `exes` — path + total running time + last seen time
+- `maps` — path + offset + length + update_time
+- `exe_maps` — exe_path + map_path + map_offset + map_length. The old `prob`
+  column is gone: `migrations/20260820000000_model_state.sql:26` drops it (it was
+  written as a constant 1.0 and `ExeMapIndex` threw the row away on read).
+- `model_state` — `model_name, version, key_a, key_b, values_json`, model-agnostic:
+  the shape of a row is the model's business. The built-in Markov chain writes
+  `values_json` as a JSON array of exactly 21 numbers
+  (`crates/orchestrator/src/prediction/markov/mod.rs:36` — `time_to_leave` 4 +
+  `transition_prob` 16 + `both_running_time` 1). Measured on a running database on
+  2026-10-27: 93096 rows, every one of them 21 values.
+
+The Markov-only `markovs` table — rkyv BLOBs that `sqlite3` could not show — is
+dropped by `migrations/20260820000000_model_state.sql:22`. A database that still
+lists `markovs` predates that migration and a current build cannot use it.
+
+Rows the running model cannot vouch for (wrong `model_name` or `version`,
+unparsable `values_json`) are copied out to a sidecar next to the database,
+`<state>.corrupt-model-rows.jsonl`, mode 0600
+(`crates/orchestrator/src/persistence/repo.rs:377-397`), and the next save drops
+them from the database. The sidecar is then the only copy that survives, and it
+holds learned values, so a long-lived install rotates it: the install on this
+machine uses `/etc/logrotate.d/preload-ng` (rename + `create 0600 root
+preload-ng`, no `postrotate`, so rotation never asks the daemon to reload).
 
 Runtime‑only data (active set, prediction scores, memstat) is not persisted.
 
@@ -150,6 +172,23 @@ See `docs/config.example.toml` for a complete example.
 
 All tests should pass on Linux. The procfs test is required because Linux is the
 target platform.
+
+- **Example plugins: CI does not run them.** `examples/plugins/pinned.py` and
+  `examples/plugins/recency.py` are plain Python outside the Cargo workspace, and
+  every CI step is a cargo command over the 5 workspace crates
+  (`.github/workflows/ci.yml`: `cargo fmt --check --all`,
+  `cargo check --workspace --all-features`,
+  `cargo clippy --all-targets --all-features`,
+  `cargo test --doc --all-features --workspace`,
+  `cargo llvm-cov … nextest --all-features --workspace`, and the nightly
+  `cargo build --workspace --all-features --release`). `cargo xtask gate`
+  (`crates/xtask/src/main.rs:235-262`) is the same three cargo commands, and the
+  pre-commit hooks in `lefthook.yml` match `*.rs` only. Nothing in CI, and
+  nothing in the local gate, imports, lints, or executes these two scripts. The
+  daemon's half of the protocol is what is covered
+  (`crates/orchestrator/src/observation/plugin/protocol.rs`,
+  `crates/orchestrator/src/prediction/plugin/protocol.rs`); the example scripts
+  are checked by hand — see `docs/plugin-protocol.md`, "Testing a plugin by hand".
 
 ### Benchmarks (`cargo xtask`)
 

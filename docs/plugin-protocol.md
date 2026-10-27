@@ -55,9 +55,25 @@ outliving the daemon.
 
 ## Messages
 
-One JSON object per line. Unknown message types are a protocol error, not
-something to ignore, so that a version mismatch is noticed rather than
-half-understood.
+One JSON object per line. A `type` the daemon does not know fails to parse, and
+a failed parse is **counted, not fatal**: the source's `events_dropped` counter
+goes up by one and the daemon keeps reading
+(`crates/orchestrator/src/observation/plugin/source.rs:391-398`). Predictor
+lines are handled the same way
+(`crates/orchestrator/src/prediction/plugin/model.rs:483-491`). Drop counts are
+reported per source in `preload-ng top` and in the status snapshot, so a plugin
+that sends a future message type shows up as a number while the events it does
+speak keep flowing.
+
+The handshake version is the part that really is a protocol error. A `ready`
+naming a protocol the daemon does not speak closes the connection, and the
+plugin is restarted with backoff
+(`crates/orchestrator/src/observation/plugin/source.rs:407-413`); a predictor
+that speaks the wrong version, sends anything before `ready`, or never becomes
+ready fails to start
+(`crates/orchestrator/src/prediction/plugin/model.rs:497-516`). A version
+mismatch is therefore reported, and an unrecognised message type is not
+half-understood — it is drops you can count.
 
 ### hello (daemon to plugin)
 

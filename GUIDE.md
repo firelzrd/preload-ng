@@ -61,7 +61,7 @@ Both show the same screen:
 
 ```
 ┌ status ──────────────────────────────────────────────────────────────────┐
-│preload-ng  v0.3.4  uptime 00:01:05  cycle 5s  backend readahead  tick #14│
+│preload-ng  v0.3.5  uptime 00:01:05  cycle 5s  backend readahead  tick #14│
 ┌ memory ──────────────────────────────────────────────────────────────────┐
 │█████████████████████████used 18.4 GiB / 30.7 GiB  avail 12.2 GiB         │
 │██          plan 224.7 MiB / budget 10.1 GiB  fetched 0 B  already cached │
@@ -98,8 +98,18 @@ Keys: `q` quit, `p` pause the display, `s` save state now, `r` reload config.
 `top` reads a Unix socket that the daemon opens at
 `/run/preload-ng/status.sock` (as root) or
 `$XDG_RUNTIME_DIR/preload-ng/status.sock`. It carries the paths of running
-executables, so it is created mode 0600 inside a 0700 directory — run `top` as
-the same user as the daemon. Disable it with `status_socket = false`.
+executables, so the daemon chmods the socket 0600 right after binding it
+(`crates/cli/src/status_server.rs:54`), and it sets 0700 only on a directory it
+created itself — an existing directory keeps the permissions it has
+(`crates/cli/src/status_server.rs:76-87`). Disable it with `status_socket = false`.
+
+Under systemd the directory is pre-created by the unit, so what you measure is the
+unit's mode, not the daemon's: on the install these numbers were taken from,
+`/run/preload-ng` is `drwxr-x---` 0750 root:preload-ng and the socket is
+`srw-rw----` 0660 root:preload-ng, widened to that group by `Group=preload-ng`,
+`RuntimeDirectoryMode=0750` and an `ExecStartPost` that chgrps and chmods the
+socket once it appears. Run `top` as the daemon's user, or as a member of the
+group the socket was granted to.
 
 The protocol is newline-delimited JSON, one snapshot per cycle, so anything that
 reads lines can consume it:
@@ -124,7 +134,11 @@ override earlier ones):
 
 ## Runtime controls (signals)
 
-- **SIGHUP**: Reload configuration.
+- **SIGHUP**: Reload configuration. The learned model is carried across the
+  reload (it is not a restart, and reloading does not empty what was learned).
+- **SIGTERM**: Shut down exactly like Ctrl-C. This is what `systemctl stop` and a
+  service restart send, and it is what the packaged unit asks for
+  (`KillSignal=SIGTERM`); `crates/cli/src/signals.rs:31-45` handles both.
 - **SIGUSR1**: Dump current config + state summary to logs.
 - **SIGUSR2**: Save state immediately.
 - **Ctrl-C**: Shut down (and save if `save_on_shutdown = true`).
@@ -288,6 +302,12 @@ of dependency-free Python.
 
 ## Operational notes and safety
 
+- **One daemon per state database:** the daemon keeps an advisory `flock` on
+  `preload-ng.lock`, in the same directory as the state DB
+  (`crates/orchestrator/src/persistence/instance_lock.rs:31-76`), and a second
+  instance started against the same database refuses to run and names the pid
+  holding the lock. Use a private `--state` (and `--status-socket`) for a second,
+  isolated instance.
 - **Linux only:** uses `/proc`, `fanotify`, and `readahead(2)`/`madvise(2)`.
 - **Prefetching uses disk I/O:** it can increase I/O load on slow disks. Tune
   `prefetch_concurrency` and memory budget to fit your system.
