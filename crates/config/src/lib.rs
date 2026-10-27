@@ -33,6 +33,7 @@ impl Config {
         let text = std::fs::read_to_string(path)?;
         let mut config: Config = toml_edit::de::from_str(&text)?;
         config.apply_defaults();
+        config.validate()?;
         Ok(config)
     }
 
@@ -61,7 +62,22 @@ impl Config {
         }
         let mut config: Config = toml_edit::de::from_str(&merged.to_string())?;
         config.apply_defaults();
+        config.validate()?;
         Ok(config)
+    }
+
+    /// 読めてしまったが動くはずのない設定を弾く。
+    ///
+    /// 構文が通ることと、デーモンがまともに動けることは別。ここで落とすのは
+    /// 「起動した瞬間に壊れている」とだけ分かる値に限定する。実行中に分かりうる
+    /// 値（ディスク残量など）はここで止めない。
+    pub fn validate(&self) -> Result<(), Error> {
+        // tick は 1 回まわると `cycle` ぶん寝る。0 だと休まず回り続けて
+        // CPU 1 コアを飽和させる。実際に観測されている。
+        if self.model.cycle < std::time::Duration::from_secs(1) {
+            return Err(Error::CycleTooSmall(format!("{:?}", self.model.cycle)));
+        }
+        Ok(())
     }
 
     fn apply_defaults(&mut self) {
@@ -116,6 +132,53 @@ mod tests {
         let loaded = Config::load(&path).unwrap();
 
         assert_eq!(config, loaded);
+    }
+
+    /// `cycle = 0` は構文として通るが、デーモンはまともに動かない。
+    ///
+    /// tick は 1 回まわると cycle ぶん寝るだけで、0 だと休まず回り続けて
+    /// CPU 1 コアを飽和させる。実際に観測されたので、起動時に落とす。
+    #[test]
+    fn a_zero_cycle_is_refused_at_load_time() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[model]\ncycle = 0\n").unwrap();
+
+        let err = Config::load(&path).expect_err("cycle = 0 must be refused");
+        let text = err.to_string();
+        assert!(text.contains("cycle"), "{text}");
+        assert!(text.contains("1 second"), "{text}");
+    }
+
+    #[test]
+    fn a_sub_second_cycle_is_refused_too() {
+        // 1 秒未満は `model_time` を 1 tick で 1 秒も進められない。
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[model]\ncycle = 0.5\n").unwrap();
+        assert!(Config::load(&path).is_err());
+    }
+
+    #[test]
+    fn a_one_second_cycle_is_accepted() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[model]\ncycle = 1\n").unwrap();
+        let config = Config::load(&path).expect("cycle = 1 is the minimum, not a mistake");
+        assert_eq!(config.model.cycle, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_default_cycle_passes_validation() {
+        Config::default().validate().expect("defaults are valid");
+    }
+
+    #[test]
+    fn load_multiple_refuses_a_zero_cycle() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.toml");
+        std::fs::write(&path, "[model]\ncycle = 0\n").unwrap();
+        assert!(Config::load_multiple([path]).is_err());
     }
 
     #[test]

@@ -61,7 +61,9 @@ mod unix {
 
     fn write_config(path: &Path, autosave: u64) -> io::Result<()> {
         let contents = format!(
-            "[model]\ncycle = 0\nminsize = 0\n\n[system]\n\
+            // `cycle = 1` は下限。0 は構文として通るが動く設定ではなかった
+            // （tick が休まずに CPU 1 コアを飽和させる）ので、読み込み時に弾かれる。
+            "[model]\ncycle = 1\nminsize = 0\n\n[system]\n\
 doscan = false\n\
 dopredict = false\n\
 autosave = {autosave}\n\n\

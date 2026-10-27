@@ -18,4 +18,13 @@ pub enum Error {
 
     #[error("invalid path: {0}")]
     InvalidPath(PathBuf),
+
+    /// `[model] cycle` が 1 秒に届かない。tick は 1 回まわると cycle ぶん寝る
+    /// ので、0（またはそれに近い値）だと休まず回り続けて CPU 1 コアを飽和させる。
+    /// 起動時に落とす。
+    #[error(
+        "[model] cycle = {0} is below the 1 second minimum: the daemon sleeps for one cycle \
+         between ticks, so a smaller cycle spins on a full core. Set cycle to at least 1 (seconds)."
+    )]
+    CycleTooSmall(String),
 }

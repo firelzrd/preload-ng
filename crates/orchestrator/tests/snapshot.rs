@@ -215,7 +215,10 @@ async fn a_corrupt_model_row_does_not_block_startup() {
         .expect("the broken row was copied out, not silently dropped");
     assert!(text.contains("[2.5, "), "本文がそのまま残っている: {text}");
     assert!(text.contains("/broken/two"));
-    assert!(text.contains("EOF while parsing a value"), "なぜ読めなかったか: {text}");
+    assert!(
+        text.contains("EOF while parsing a value"),
+        "なぜ読めなかったか: {text}"
+    );
 
     // DB からは消していない。読み直して直せるように残す。
     let left: i64 =
