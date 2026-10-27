@@ -9,5 +9,10 @@
     ":enablePreCommit",
     ":automergeMinor",
     ":rebaseStalePrs"
-  ]
+  ],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["every weekend"],
+    "matchFileNames": ["Cargo.lock"]
+  }
 }
