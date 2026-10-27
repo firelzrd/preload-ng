@@ -3,73 +3,66 @@
 //! Parsing and auditing of the packaged systemd units.
 //!
 //! This is the part of the packaging that must not rot. The unit files in
-//! `packaging/` are the product; a later developer adding one of the
-//! "standard hardening" lines breaks the daemon in a way that shows up as
-//! "fanotify unavailable" weeks later. So the rules are encoded as code and
-//! asserted in `crates/xtask/tests/unit_audit.rs`.
+//! `packaging/` are the product; a later developer adding one of the standard
+//! "hardening" lines breaks the daemon in a way that shows up weeks later as
+//! "fanotify unavailable". So the rules are code, asserted by
+//! `crates/xtask/tests/unit_audit.rs`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Directives that must never appear in a preload-ng unit.
-///
-/// Each entry is the reason a later developer must not add it.
+/// Directives that must never appear in a preload-ng unit. Each entry states
+/// the damage, which is what a later developer needs to read before adding it.
 pub const FORBIDDEN_DIRECTIVES: &[(&str, &str)] = &[
     (
         "ProtectProc",
-        "ProtectProc=invisible hides other users' /proc/<pid>/maps and /proc/<pid>/exe, \
-         which is the daemon's only source of scored maps (observation/procfs_source.rs).",
-    ),
-    (
-        "DynamicUser",
-        "DynamicUser=yes hands StateDirectory= to a transient uid that stops existing when \
-         the unit stops, so the learned database ends up owned by a uid that is not in /etc/passwd.",
-    ),
-    (
-        "IOSchedulingClass",
-        "The measured host's elevator is ADIOS 3.3.0, which never consults ioprio; the line \
-         only creates the belief that I/O priority is honoured.",
-    ),
-    (
-        "IOScheduling",
-        "Same as IOSchedulingClass=: ioprio is ignored by the ADIOS elevator, and the daemon \
-         already asks for ionice IDLE itself (crates/cli/src/priority.rs).",
-    ),
-    (
-        "CPUScheduling",
-        "A CPU scheduling policy is not what protects the interactive desktop here; Nice= is \
-         (measured: all threads inherit Nice=19 set by systemd before exec).",
+        "ProtectProc=invisible hides other users' /proc/<pid>/maps and /proc/<pid>/exe, which is the source the scored maps are built from (observation/procfs_source.rs).",
     ),
     (
         "ProcSubset",
-        "ProcSubset= only makes sense together with ProtectProc=, which is forbidden above.",
+        "ProcSubset= only means something together with ProtectProc=, which is forbidden above.",
+    ),
+    (
+        "DynamicUser",
+        "DynamicUser=yes hands StateDirectory= to a transient uid that stops existing when the unit stops, so the learned database is owned by a uid that is not in /etc/passwd.",
+    ),
+    (
+        "IOSchedulingClass",
+        "The measured host's elevator is ADIOS 3.3.0, which never consults ioprio; the line only creates the belief that I/O priority is honoured.",
+    ),
+    (
+        "IOScheduling",
+        "Same as IOSchedulingClass=: ioprio is ignored by the ADIOS elevator, and the daemon asks for ionice IDLE itself (crates/cli/src/priority.rs).",
+    ),
+    (
+        "CPUScheduling",
+        "A CPU scheduling policy is not what protects the desktop here. Nice= is (measured: every thread inherits the unit's Nice=19, because systemd sets it before exec).",
     ),
 ];
 
-/// Syscalls that the allow-list must contain.
+/// Syscalls the SystemCallFilter allow-list must name.
 ///
 /// `systemd-analyze syscall-filter` on the measured host: `fanotify_init` and
-/// `fanotify_mark` are members of `@privileged`, which `@system-service` does
-/// NOT include; `mincore` exists only in `@known`.
+/// `fanotify_mark` belong to `@privileged`, which `@system-service` does not
+/// include; `mincore` exists only in `@known`.
 pub const REQUIRED_SYSCALLS: &[&str] = &["mincore", "fanotify_init", "fanotify_mark"];
 
 /// A unit file read into sections and key/value pairs.
 #[derive(Debug, Clone, Default)]
 pub struct UnitFile {
     pub sections: Vec<String>,
-    /// (section, key, value) in file order, comments dropped.
+    /// `(section, key, value)` in file order; comments are dropped.
     pub entries: Vec<(String, String, String)>,
 }
 
 impl UnitFile {
-    /// Parse a systemd unit file. Comments and continuation lines are handled;
-    /// this is deliberately not a full systemd parser, it is a directive audit.
+    /// Parse a unit file. This is a directive audit parser, not a reimplementation
+    /// of systemd's parser: comments, sections and `Key=value` lines.
     pub fn parse(text: &str) -> Self {
         let mut parsed = Self::default();
         let mut section = String::new();
         for raw in text.lines() {
-            let line = raw.trim_end();
-            let trimmed = line.trim_start();
+            let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
                 continue;
             }
@@ -106,7 +99,7 @@ impl UnitFile {
         self.values(section, key).into_iter().next()
     }
 
-    /// Directives grouped as `(section, key)` for reporting.
+    /// Directives grouped as `section:key` for reporting.
     pub fn directives(&self) -> BTreeMap<String, Vec<String>> {
         let mut map = BTreeMap::new();
         for (section, key, value) in &self.entries {
@@ -118,9 +111,7 @@ impl UnitFile {
     }
 }
 
-/// Audit the rules that apply to both unit flavours.
-///
-/// Returns problems; an empty vector means acceptable.
+/// Audit the rules that apply to both unit flavours. Empty means acceptable.
 pub fn audit_unit(unit: &UnitFile) -> Vec<String> {
     let mut problems = Vec::new();
 
@@ -136,18 +127,16 @@ pub fn audit_unit(unit: &UnitFile) -> Vec<String> {
         }
     }
 
-    // A deny-list (`~`) in SystemCallFilter removes syscalls the daemon needs.
+    // A deny-list (`~`) removes syscalls the daemon needs.
     for value in unit.values("Service", "SystemCallFilter") {
         if value.split_whitespace().any(|token| token.starts_with('~')) {
             problems.push(format!(
-                "[Service] SystemCallFilter={value}: deny-list (~) is forbidden; \
-                 fanotify_init/fanotify_mark live in @privileged and \
-                 nice/ioprio_set/setpriority live in @resources"
+                "[Service] SystemCallFilter={value}: deny-list (~) is forbidden; fanotify_init and fanotify_mark live in @privileged, nice/ioprio_set/setpriority live in @resources"
             ));
         }
     }
 
-    // The allow-list must name the syscalls @system-service does not carry.
+    // The allow-list must name what @system-service does not carry.
     let allowed: Vec<String> = unit
         .values("Service", "SystemCallFilter")
         .iter()
@@ -157,26 +146,22 @@ pub fn audit_unit(unit: &UnitFile) -> Vec<String> {
     for required in REQUIRED_SYSCALLS {
         if !allowed.iter().any(|token| token == required) {
             problems.push(format!(
-                "[Service] SystemCallFilter: allow-list is missing `{required}` \
-                 (@system-service does not contain it)"
+                "[Service] SystemCallFilter: allow-list is missing `{required}` (@system-service does not contain it)"
             ));
         }
     }
 
-    // Requirements that come from measured behaviour, not from taste.
+    // Requirements that come from measured behaviour.
     for (section, key, expected) in [
         ("Service", "Nice", "19"),
         ("Service", "Restart", "on-failure"),
     ] {
         match unit.value(section, key).as_deref() {
-            Some(v) if v == expected => {}
-            Some(v) => problems.push(format!(
-                "[{section}] {key}={v}: expected {expected} (measured on the host; \
-                 see docs/packaging.md)"
+            Some(value) if value == expected => {}
+            Some(value) => problems.push(format!(
+                "[{section}] {key}={value}: expected {expected} (measured on the host, see docs/packaging.md)"
             )),
-            None => problems.push(format!(
-                "[{section}] {key} is missing (expected {expected})"
-            )),
+            None => problems.push(format!("[{section}] {key} is missing (expected {expected})")),
         }
     }
 
@@ -203,7 +188,7 @@ pub fn audit_unit(unit: &UnitFile) -> Vec<String> {
     problems
 }
 
-/// Audit the system unit: it runs as root, owns the learned database, and
+/// Audit the system unit: it runs as root, owns the learned database and
 /// carries the fanotify capabilities.
 pub fn audit_system_unit(unit: &UnitFile) -> Vec<String> {
     let mut problems = audit_unit(unit);
@@ -214,35 +199,30 @@ pub fn audit_system_unit(unit: &UnitFile) -> Vec<String> {
         ("StateDirectory", "preload-ng"),
     ] {
         match unit.value("Service", key).as_deref() {
-            Some(v) if v == expected => {}
-            Some(v) => problems.push(format!("[Service] {key}={v}: expected {expected}")),
+            Some(value) if value == expected => {}
+            Some(value) => problems.push(format!("[Service] {key}={value}: expected {expected}")),
             None => problems.push(format!("[Service] {key} is missing (expected {expected})")),
         }
     }
 
+    let caps: Vec<String> = unit
+        .value("Service", "CapabilityBoundingSet")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
     if unit.value("Service", "CapabilityBoundingSet").is_none() {
         problems.push("[Service] CapabilityBoundingSet is missing".to_string());
-    } else if !unit
-        .value("Service", "CapabilityBoundingSet")
-        .is_some_and(|v| v.split_whitespace().any(|c| c == "CAP_SYS_ADMIN"))
-    {
+    }
+    if !caps.iter().any(|c| c == "CAP_SYS_ADMIN") {
         problems.push(
-            "[Service] CapabilityBoundingSet: CAP_SYS_ADMIN is required by fanotify_init \
-             (FAN_UNLIMITED_QUEUE) and fanotify_mark(FAN_MARK_FILESYSTEM)"
+            "[Service] CapabilityBoundingSet: CAP_SYS_ADMIN is required by fanotify_init(FAN_UNLIMITED_QUEUE) and fanotify_mark(FAN_MARK_FILESYSTEM)"
                 .to_string(),
         );
     }
-
-    if unit
-        .value("Service", "CapabilityBoundingSet")
-        .is_some_and(|v| {
-            v.split_whitespace()
-                .any(|c| c == "CAP_FANOTIFY_ACCESS_PERMISSIONS")
-        })
-    {
+    if caps.iter().any(|c| c == "CAP_FANOTIFY_ACCESS_PERMISSIONS") {
         problems.push(
-            "[Service] CapabilityBoundingSet: CAP_FANOTIFY_ACCESS_PERMISSIONS is not needed \
-             (no FAN_CLASS_PERM, FAN_REPORT_FID or FAN_RENAME in observation/fanotify/)"
+            "[Service] CapabilityBoundingSet: CAP_FANOTIFY_ACCESS_PERMISSIONS is not needed (no FAN_CLASS_PERM, FAN_REPORT_FID or FAN_RENAME in observation/fanotify/)"
                 .to_string(),
         );
     }
@@ -257,8 +237,7 @@ pub fn audit_user_unit(unit: &UnitFile) -> Vec<String> {
     for key in ["User", "Group", "AmbientCapabilities", "StateDirectory"] {
         if let Some(value) = unit.value("Service", key) {
             problems.push(format!(
-                "[Service] {key}={value}: a user unit runs as the signed-in user; \
-                 root-only identity and directory setup belongs to the system unit"
+                "[Service] {key}={value}: a user unit runs as the signed-in user; root identity and root directory setup belong to the system unit"
             ));
         }
     }
@@ -273,8 +252,7 @@ pub fn audit_user_unit(unit: &UnitFile) -> Vec<String> {
         .is_none_or(|v| !v.contains("XDG_CACHE_HOME"))
     {
         problems.push(
-            "[Service] Environment=XDG_CACHE_HOME= is missing: the state database path comes \
-             from XDG_CACHE_HOME/HOME, and systemd sets neither for a service"
+            "[Service] Environment=XDG_CACHE_HOME= is missing: the state database path comes from XDG_CACHE_HOME and HOME, and systemd sets neither for a service"
                 .to_string(),
         );
     }
@@ -291,7 +269,7 @@ pub fn audit_for_flavour(unit: &UnitFile, user_service: bool) -> Vec<String> {
     }
 }
 
-/// Where the packaged units live inside the repository.
+/// Where the packaged units live in the repository.
 pub fn packaged_unit_path(user_service: bool) -> PathBuf {
     let name = if user_service {
         "preload-ng@user.service"
@@ -304,7 +282,7 @@ pub fn packaged_unit_path(user_service: bool) -> PathBuf {
         .join(name)
 }
 
-/// Read and audit one packaged unit. Returns the unit and its problems.
+/// Read and audit one packaged unit.
 pub fn load_packaged_unit(user_service: bool) -> Result<(UnitFile, Vec<String>), String> {
     let path = packaged_unit_path(user_service);
     let text = std::fs::read_to_string(&path)
@@ -312,4 +290,59 @@ pub fn load_packaged_unit(user_service: bool) -> Result<(UnitFile, Vec<String>),
     let unit = UnitFile::parse(&text);
     let problems = audit_for_flavour(&unit, user_service);
     Ok((unit, problems))
+}
+
+/// Read a packaged unit and point its `ExecStart` at the installed binary.
+///
+/// The unit in the repository names `/usr/local/bin/preload-ng`. An install with
+/// `--prefix /opt/preload-ng` puts the binary at `/opt/preload-ng/bin/preload-ng`,
+/// and a unit whose `ExecStart` points at a path that does not exist fails at
+/// start. The first token of `ExecStart` is rewritten; the arguments are kept.
+pub fn unit_text_for_install(user_service: bool, install_path: &Path) -> Result<String, String> {
+    let path = packaged_unit_path(user_service);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let install = install_path.display().to_string();
+    let rewritten: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("ExecStart=") {
+                return line.to_string();
+            }
+            let rest = trimmed.trim_start_matches("ExecStart=").trim();
+            let mut tokens = rest.split_whitespace();
+            let Some(first) = tokens.next() else {
+                return line.to_string();
+            };
+            if first == install {
+                return line.to_string();
+            }
+            let args: Vec<&str> = tokens.collect();
+            if args.is_empty() {
+                format!("ExecStart={install}")
+            } else {
+                format!("ExecStart={install} {}", args.join(" "))
+            }
+        })
+        .collect();
+    let out = rewritten.join("\n");
+
+    // A unit whose ExecStart does not name the installed binary is a bug here,
+    // not something to ship.
+    let unit = UnitFile::parse(&out);
+    let exec = unit
+        .value("Service", "ExecStart")
+        .ok_or_else(|| format!("{} has no ExecStart", path.display()))?;
+    if !exec.starts_with(&install) {
+        return Err(format!(
+            "the packaged unit's ExecStart ({exec}) does not start at the install path {install}; fix packaging/{} before installing",
+            if user_service {
+                "preload-ng@user.service"
+            } else {
+                "preload-ng.service"
+            }
+        ));
+    }
+    Ok(out)
 }

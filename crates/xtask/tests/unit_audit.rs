@@ -175,6 +175,44 @@ fn system_unit_starts_the_installed_binary_with_an_explicit_state_path() {
     );
 }
 
+/// `--prefix` support: the installed unit must name the binary where the
+/// install actually put it, otherwise the service fails at start.
+#[test]
+fn execstart_follows_the_install_prefix() {
+    let text = xtask::packaging::unit_text_for_install(
+        false,
+        std::path::Path::new("/opt/preload-ng/bin/preload-ng"),
+    )
+    .expect("the packaged system unit has an ExecStart");
+    let unit = UnitFile::parse(&text);
+    let exec = unit.value("Service", "ExecStart").expect("ExecStart");
+    assert!(
+        exec.starts_with("/opt/preload-ng/bin/preload-ng"),
+        "ExecStart must name the installed path, got {exec}"
+    );
+    assert!(
+        exec.contains("--state"),
+        "rewriting ExecStart must keep the arguments: {exec}"
+    );
+    // The rewrite must not invent a unit that fails its own audit.
+    assert!(
+        xtask::packaging::audit_system_unit(&unit).is_empty(),
+        "the rewritten unit must still pass the audit"
+    );
+}
+
+/// The repository copy names the default prefix, so the documentation, the
+/// audit and `install --dry-run` all describe the same path.
+#[test]
+fn packaged_unit_names_the_default_prefix() {
+    let unit = load(false);
+    let exec = unit.value("Service", "ExecStart").expect("ExecStart");
+    assert!(
+        exec.starts_with("/usr/local/bin/preload-ng"),
+        "docs/packaging.md documents /usr/local as the default prefix: {exec}"
+    );
+}
+
 fn fixture() -> UnitFile {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/8fc2bee4.service");
     UnitFile::parse(&std::fs::read_to_string(path).unwrap())

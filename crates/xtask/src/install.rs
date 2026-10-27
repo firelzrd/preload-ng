@@ -2,7 +2,7 @@
 
 //! `cargo xtask install`.
 //!
-//! Order of checks is the order a user needs the answers in: can a unit be
+//! The checks run in the order a user needs the answers: can a unit be
 //! installed here at all, is there something to install, is it safe to
 //! overwrite what is already there, is a distribution package in the way, and
 //! only then which paths are written. Everything is printed before it is
@@ -10,22 +10,23 @@
 //!
 //! Deliberately NOT done: `systemctl enable`, `systemctl start`, and any
 //! `dpkg`/`pacman` operation. Installing a file is not the same as deciding to
-//! run a root daemon with fanotify on ones filesystem; that is the operators
+//! run a root daemon with fanotify on your filesystems; that is the operator's
 //! call, so the command ends by printing the commands to run.
 
 use crate::packaging;
+use crate::packaging::UnitFile;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-/// Product name as it appears in `--version` and in the installed file name.
+/// Product name, as it appears in `--version` and in the installed file name.
 pub const PRODUCT: &str = "preload-ng";
 /// Default install prefix; `--prefix` overrides it.
 pub const DEFAULT_PREFIX: &str = "/usr/local";
 /// System unit directory: an administrator's directory, not the packaging one.
 pub const SYSTEM_UNIT_DIR: &str = "/etc/systemd/system";
-/// Distribution unit directory, detected and mentioned, never written to.
+/// Distribution unit directory: detected and mentioned, never written to.
 pub const VENDOR_UNIT_DIR: &str = "/usr/lib/systemd/system";
 /// Learned state (unrecoverable data).
 pub const STATE_DIR: &str = "/var/lib/preload-ng";
@@ -33,6 +34,10 @@ pub const STATE_DIR: &str = "/var/lib/preload-ng";
 pub const CONFIG_DIR: &str = "/etc/preload-ng";
 /// Relative path of the example config inside the repository.
 pub const EXAMPLE_CONFIG: &str = "docs/config.example.toml";
+/// Unit file names.
+pub const SYSTEM_UNIT_NAME: &str = "preload-ng.service";
+/// Unit file name of the user service.
+pub const USER_UNIT_NAME: &str = "preload-ng@user.service";
 
 /// Options of `cargo xtask install`.
 #[derive(Debug, Clone)]
@@ -64,7 +69,12 @@ impl Default for InstallOptions {
 pub struct Plan {
     pub lines: Vec<String>,
     pub writes: Vec<(PathBuf, PathBuf, String)>,
+    /// Files whose content is generated here (the unit, whose `ExecStart` must
+    /// name the binary at the chosen prefix).
+    pub text_writes: Vec<(PathBuf, String, String)>,
     pub creates_dir: Vec<PathBuf>,
+    /// Set when the guard refuses: the plan is printed, then the command fails.
+    pub blocked: Option<String>,
 }
 
 impl Plan {
@@ -74,6 +84,10 @@ impl Plan {
 
     fn write(&mut self, from: PathBuf, to: PathBuf, note: impl Into<String>) {
         self.writes.push((from, to, note.into()));
+    }
+
+    fn write_text(&mut self, to: PathBuf, content: String, note: impl Into<String>) {
+        self.text_writes.push((to, content, note.into()));
     }
 
     fn create_dir(&mut self, dir: PathBuf) {
@@ -95,9 +109,9 @@ impl std::fmt::Display for Version {
 
 /// Parse a version out of a `--version` line.
 ///
-/// Accepts `preload-ng 0.3.5`, `0.3.5`, `cli 0.3.4`, and a trailing suffix
-/// like `-dirty`. Anything that is not three dot-separated numbers is `None`,
-/// which callers must treat as "unknown", never as "old".
+/// Accepts `preload-ng 0.3.5`, `0.3.5`, `cli 0.3.4` and a suffix like
+/// `0.3.5-dirty`. Anything that is not three dot-separated numbers is `None`,
+/// and callers must treat `None` as "unknown", never as "old".
 pub fn parse_version(text: &str) -> Option<Version> {
     let token = text
         .split_whitespace()
@@ -114,7 +128,7 @@ pub fn parse_version(text: &str) -> Option<Version> {
     Some(Version(major, minor, patch))
 }
 
-/// Compare two version triples.
+/// Compare two version triples numerically (`0.3.10` is newer than `0.3.9`).
 pub fn compare_versions(a: Version, b: Version) -> Ordering {
     a.cmp(&b)
 }
@@ -136,11 +150,11 @@ pub enum BinaryDecision {
     Install,
     /// Overwrite allowed because `--force` was given.
     InstallForced,
-    /// Refuse without `--force`. The string says what to do about it.
+    /// Refused without `--force`. The string says what to fix.
     Refuse(String),
 }
 
-/// Decide what to do with the binary. Pure function, unit tested in
+/// Decide what to do with the binary. Pure function; the cases are pinned in
 /// `crates/xtask/tests/version_guard.rs`.
 pub fn decide_binary(
     existing: Option<&ExistingBinary>,
@@ -166,9 +180,9 @@ pub fn decide_binary(
 
     let Some(existing_version) = existing.version else {
         return refusal(format!(
-            "cannot read a version from {} (`--version` did not print a version); \
-             refusing to overwrite a binary we cannot identify. Check it with \
-             `{PRODUCT} --version` and re-run with `--force` if you are sure.",
+            "cannot read a version from {} (`--version` printed no version); refusing to \
+             overwrite a binary we cannot identify. Check it with `{PRODUCT} --version` \
+             and re-run with `--force` if you are sure.",
             existing.path.display()
         ));
     };
@@ -182,8 +196,8 @@ pub fn decide_binary(
         )),
         Ordering::Equal => refusal(format!(
             "{} has the same version {existing_version} but a different sha256 \
-             ({} != {new_sha256}): it is a different build of the same version, and \
-             neither is newer than the other. Re-run with `--force` to overwrite it.",
+             ({} != {new_sha256}): a different build of the same version, and neither is \
+             newer than the other. Re-run with `--force` to overwrite it.",
             existing.path.display(),
             existing.sha256
         )),
@@ -208,7 +222,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// `--version` of a binary, as parsed version plus the raw line.
+/// `--version` of a binary: the parsed version and the raw line.
 pub fn read_version(path: &Path) -> Result<(Option<Version>, String)> {
     let output = std::process::Command::new(path)
         .arg("--version")
@@ -228,8 +242,10 @@ pub fn read_version(path: &Path) -> Result<(Option<Version>, String)> {
 /// Is systemd the init system here?
 pub fn systemd_present(user: bool) -> bool {
     if user {
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        let Some(dir) = runtime_dir.filter(|p| p.is_absolute()) else {
+        let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        else {
             return false;
         };
         dir.join("systemd").is_dir()
@@ -239,19 +255,29 @@ pub fn systemd_present(user: bool) -> bool {
 }
 
 /// Where the unit file goes.
-pub fn resolve_unit_dir(options: &InstallOptions) -> PathBuf {
-    if let Some(dir) = &options.unit_dir {
-        return dir.clone();
+pub fn resolve_unit_dir(user: bool, unit_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = unit_dir {
+        return dir.to_path_buf();
     }
-    if options.user {
+    if user {
         let config_home = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("/etc/systemd/user"));
-        return config_home.join("systemd").join("user");
+        config_home.join("systemd").join("user")
+    } else {
+        PathBuf::from(SYSTEM_UNIT_DIR)
     }
-    PathBuf::from(SYSTEM_UNIT_DIR)
+}
+
+/// Unit file name for a flavour.
+pub fn unit_name(user: bool) -> &'static str {
+    if user {
+        USER_UNIT_NAME
+    } else {
+        SYSTEM_UNIT_NAME
+    }
 }
 
 /// A distribution package that already owns the name.
@@ -261,7 +287,7 @@ pub struct ForeignPackage {
     pub line: String,
 }
 
-/// Ask the package managers, without changing anything.
+/// Ask the package managers. Reading only; nothing is installed or removed.
 pub fn detect_distribution_packages() -> Vec<ForeignPackage> {
     let mut found = Vec::new();
     for (manager, args) in [
@@ -272,17 +298,17 @@ pub fn detect_distribution_packages() -> Vec<ForeignPackage> {
             continue;
         };
         if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             found.push(ForeignPackage {
                 manager,
-                line: text,
+                line: String::from_utf8_lossy(&output.stdout).trim().to_string(),
             });
         }
     }
     found
 }
 
-/// Does `state_path` appear in the config that the service will read?
+/// Does the config the service will read set `state_path`?
+/// `None` means no config file was found.
 pub fn config_sets_state_path(paths: &[PathBuf]) -> Option<bool> {
     let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
     if existing.is_empty() {
@@ -294,7 +320,7 @@ pub fn config_sets_state_path(paths: &[PathBuf]) -> Option<bool> {
     }
 }
 
-/// User-level state database from the XDG rules the daemon uses.
+/// The state database the daemon's own XDG resolution would pick.
 pub fn user_default_state_db() -> Option<PathBuf> {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -309,13 +335,12 @@ pub fn plan(options: &InstallOptions) -> Result<Plan> {
 
     // 1. Can a systemd unit be installed on this system at all?
     if !systemd_present(options.user) {
-        let kind = if options.user { "user" } else { "system" };
         bail!(
-            "no systemd {kind} instance detected (/run/systemd/system, \
-             $XDG_RUNTIME_DIR/systemd). A unit cannot be installed. \
-             Go to {}/packaging.md for the manual (no-systemd) procedure \
+            "no systemd {} instance detected (/run/systemd/system, \
+             $XDG_RUNTIME_DIR/systemd with --user). A unit cannot be installed here. \
+             docs/packaging.md has the manual (no-systemd) procedure: install the binary \
              and run the daemon by hand.",
-            "docs"
+            if options.user { "user" } else { "system" }
         );
     }
     plan.note(format!(
@@ -323,27 +348,27 @@ pub fn plan(options: &InstallOptions) -> Result<Plan> {
         if options.user {
             "user instance"
         } else {
-            "/run/systemd/system"
+            SYSTEM_UNIT_DIR
         }
     ));
 
     // 2. There must be a built binary. Building it is not done here: a daemon
-    //    that drops caches and marks filesystems must be built on purpose.
+    //    that marks every filesystem and reads every /proc is built on purpose.
     let built = options.repo_root.join("target/release/cli");
     if !built.is_file() {
         bail!(
             "no prebuilt binary at {}. Build it first: `cargo build --release -p cli`. \
-             The installed file is named {PRODUCT}; the crate is named `cli`.",
+             The crate is `cli`; the installed file is {PRODUCT}.",
             built.display()
         );
     }
     plan.note(format!("binary: {} (built)", built.display()));
 
-    let (new_version, version_line) = read_version(&built)?;
-    let new_version = new_version.unwrap_or(Version(0, 0, 0));
+    let (parsed, version_line) = read_version(&built)?;
+    let new_version = parsed.unwrap_or(Version(0, 0, 0));
     plan.note(format!("built version: {version_line}"));
 
-    // 3. Existing installation and the downgrade guard.
+    // 3. Existing installation, and the downgrade guard.
     let binary_dest = options.prefix.join("bin").join(PRODUCT);
     let existing = if binary_dest.is_file() {
         let sha = sha256_of(&binary_dest)?;
@@ -375,14 +400,13 @@ pub fn plan(options: &InstallOptions) -> Result<Plan> {
     match decide_binary(existing.as_ref(), &new_sha, new_version, options.force) {
         BinaryDecision::UpToDate => {
             plan.note(format!(
-                "{}: identical sha256, nothing to do",
+                "binary: {} is byte-identical to the build, nothing to do",
                 binary_dest.display()
             ));
-            plan.note("binary: unchanged".to_string());
         }
         BinaryDecision::Install => {
             plan.create_dir(options.prefix.join("bin"));
-            plan.write(built.clone(), binary_dest.clone(), "install 0755");
+            plan.write(built.clone(), binary_dest.clone(), "install, 0755");
         }
         BinaryDecision::InstallForced => {
             plan.note(format!(
@@ -390,27 +414,29 @@ pub fn plan(options: &InstallOptions) -> Result<Plan> {
                 binary_dest.display()
             ));
             plan.create_dir(options.prefix.join("bin"));
-            plan.write(built.clone(), binary_dest.clone(), "install 0755 (forced)");
+            plan.write(built.clone(), binary_dest.clone(), "install, 0755 (forced)");
         }
-        BinaryDecision::Refuse(why) => bail!("{why}"),
+        BinaryDecision::Refuse(why) => plan.blocked = Some(why),
     }
 
-    // 4. Distribution packages: reported only, never touched.
+    // 4. Distribution packages: reported, never touched.
     let foreign = detect_distribution_packages();
     if foreign.is_empty() {
-        plan.note("package managers: no `preload-ng` package found".to_string());
+        plan.note(format!(
+            "package managers: no `{PRODUCT}` package found (dpkg, pacman)"
+        ));
     }
     for package in &foreign {
         plan.note(format!(
-            "package manager `{}` already owns {PRODUCT}: {}. \
-             This install does not touch it. Two copies of the same daemon on one \
-             machine fight over the state database. Remove the packaged one \
-             (`sudo {} remove {PRODUCT}`), or install into a private --prefix.",
+            "package manager `{}` already owns {PRODUCT}: {}. Nothing here touches it. Two \
+             daemons on one machine fight over the state database, so remove the packaged \
+             one (`sudo {} remove {PRODUCT}`) or install into a private --prefix.",
             package.manager, package.line, package.manager
         ));
     }
 
-    // 5. Unit file: audited, then placed.
+    // 5. Unit file: audited, then placed. A unit that fails its own audit is
+    //    refused, not installed.
     let (unit, problems) =
         packaging::load_packaged_unit(options.user).map_err(anyhow::Error::msg)?;
     if !problems.is_empty() {
@@ -420,110 +446,110 @@ pub fn plan(options: &InstallOptions) -> Result<Plan> {
             problems.join("\n")
         );
     }
-    let unit_dir = resolve_unit_dir(options);
-    let unit_name = if options.user {
-        "preload-ng@user.service"
-    } else {
-        "preload-ng.service"
-    };
-    let unit_dest = unit_dir.join(unit_name);
+    let unit_dir = resolve_unit_dir(options.user, options.unit_dir.as_deref());
+    let unit_dest = unit_dir.join(unit_name(options.user));
     plan.note(format!(
-        "unit: {} -> {} (audited, {} directives)",
+        "unit: audited {} ({} directives) -> {}",
         packaging::packaged_unit_path(options.user).display(),
-        unit_dest.display(),
-        unit.entries.len()
+        unit.entries.len(),
+        unit_dest.display()
     ));
     if unit_dir == Path::new(SYSTEM_UNIT_DIR) && Path::new(VENDOR_UNIT_DIR).is_dir() {
         plan.note(format!(
-            "{VENDOR_UNIT_DIR} exists (distribution units); nothing is written there, \
-             the unit goes to {SYSTEM_UNIT_DIR}"
+            "{VENDOR_UNIT_DIR} exists (distribution units); nothing is written there, the \
+             unit goes to {SYSTEM_UNIT_DIR}"
         ));
     }
     plan.create_dir(unit_dir.clone());
-    plan.write(
-        packaging::packaged_unit_path(options.user),
-        unit_dest.clone(),
-        "unit file (new, 0644)",
-    );
+    let unit_text =
+        packaging::unit_text_for_install(options.user, &binary_dest).map_err(anyhow::Error::msg)?;
+    plan.write_text(unit_dest.clone(), unit_text, "unit file, 0644");
 
-    // 7. State path warning, before any start advice.
+    // 6. No enable, no start, ever.
+    plan.note(format!("unit name: {}", unit_name(options.user)));
+    plan.note("enable/start: NOT run by this command (printed at the end)".to_string());
+
+    // 7. State path warning, printed before any advice about starting.
     let system_config = PathBuf::from(CONFIG_DIR).join("config.toml");
     let user_config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .map(|dir| dir.join(PRODUCT).join("config.toml"));
-    let mut config_probe = vec![system_config.clone()];
+    let mut probe = vec![system_config];
     if let Some(path) = &user_config {
-        config_probe.push(path.clone());
+        probe.push(path.clone());
     }
-    let state_set = config_sets_state_path(&config_probe);
-    let user_db = user_default_state_db();
+    let state_set = config_sets_state_path(&probe);
     plan.note(format!(
         "state_path in config: {}",
         match state_set {
-            Some(true) => "set".to_string(),
-            Some(false) => "not set".to_string(),
-            None => "no config file found".to_string(),
+            Some(true) => "set",
+            Some(false) => "not set",
+            None => "no config file found",
         }
     ));
     if !options.user
-        && let Some(db) = &user_db
+        && let Some(db) = user_default_state_db()
         && db.is_file()
         && state_set != Some(true)
     {
         plan.note(format!(
-            "WARNING: {} exists but the config does not set state_path. A system \
-             service runs with User=root and systemd sets no HOME, so it cannot read \
-             that file: your learning is invisible to it and the service starts from \
-             an empty model. Set persistence.state_path to that file, or use \
-             StateDirectory= (this unit sets StateDirectory=preload-ng, i.e. \
-             {STATE_DIR}) and point state_path there. Ask before starting the service.",
+            "WARNING: {} exists and the config does not set state_path. The system service \
+             runs as User=root and systemd sets no HOME for services, so it cannot read \
+             that file: your learning is invisible to it and the service starts from an \
+             empty model. Set persistence.state_path to it, or point state_path at the \
+             StateDirectory= of this unit ({STATE_DIR}). Decide before starting.",
             db.display()
         ));
     }
 
-    // 8. Configuration file: never rewritten unless --force.
+    // 8. Configuration file: an existing one is never touched; overwriting it
+    //    is what --force means here.
     let config_dest_dir = if options.user {
         user_config
-            .clone()
-            .map(|p| p.parent().unwrap_or(Path::new(".")).to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("/etc/preload-ng"))
+            .as_ref()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from(CONFIG_DIR))
     } else {
         PathBuf::from(CONFIG_DIR)
     };
     let config_dest = config_dest_dir.join("config.toml");
-    plan.create_dir(config_dest_dir.clone());
+    plan.create_dir(config_dest_dir);
     let example = options.repo_root.join(EXAMPLE_CONFIG);
     if config_dest.exists() {
-        plan.note(format!(
-            "config: {} exists, left untouched",
-            config_dest.display()
-        ));
+        if options.force {
+            plan.note(format!(
+                "config: {} exists and --force was given: replaced by {EXAMPLE_CONFIG}",
+                config_dest.display()
+            ));
+            plan.write(example, config_dest, "config, 0644 (forced)");
+        } else {
+            plan.note(format!(
+                "config: {} exists, left untouched (overwriting needs --force)",
+                config_dest.display()
+            ));
+        }
     } else {
-        plan.write(
-            example.clone(),
-            config_dest.clone(),
-            "new config from example (0644)",
-        );
-    }
-    if options.force && config_dest.exists() {
         plan.note(format!(
-            "--force: {} would be replaced by {EXAMPLE_CONFIG}",
+            "config: {} does not exist; created from {EXAMPLE_CONFIG}",
             config_dest.display()
         ));
+        plan.write(example, config_dest, "new config, 0644");
     }
 
-    // 6. No enable, no start, ever.
-    plan.note(format!("unit name: {unit_name}"));
-    plan.note(format!(
-        "writes: {}",
-        plan.writes
+    let mut targets: Vec<String> = plan
+        .writes
+        .iter()
+        .map(|(_, to, _)| to.display().to_string())
+        .collect();
+    targets.extend(
+        plan.text_writes
             .iter()
-            .map(|(_, to, _)| to.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ));
+            .map(|(to, _, _)| to.display().to_string()),
+    );
+    plan.note(format!("writes: {}", targets.join(", ")));
+
     Ok(plan)
 }
 
@@ -542,77 +568,77 @@ pub fn run(options: &InstallOptions) -> Result<()> {
     );
     print_plan(&plan);
 
+    if let Some(why) = &plan.blocked {
+        println!("\nrefused: {why}");
+        bail!("{why}");
+    }
+
     if options.dry_run {
-        println!(
-            "
---dry-run: nothing was written."
-        );
+        println!("\n--dry-run: nothing was written.");
         print_next_steps(options);
         return Ok(());
     }
 
-    // Writing needs the rights to write them. Say so plainly instead of
-    // letting each copy fail with its own errno.
+    // Writing needs the right to write. Say so plainly, instead of letting
+    // every copy fail with its own errno.
     if !nix::unistd::geteuid().is_root() {
         bail!(
-            "not root: writing the binary, the unit file and {} needs root. \
-             Re-run with `sudo`, or use --dry-run to see the plan, \
-             or --prefix $HOME/.local with --user.",
-            if options.user {
-                "the user config".to_string()
-            } else {
-                CONFIG_DIR.to_string()
-            }
+            "not root (euid {}): writing {}, the unit file and {CONFIG_DIR} needs root. \
+             Re-run with sudo, use --dry-run to see the plan, or install a user service \
+             with --user --prefix $HOME/.local.",
+            nix::unistd::geteuid(),
+            binary_dest(options).display()
         );
     }
 
     for dir in &plan.creates_dir {
-        std::fs::create_dir_all(dir.as_path())
-            .with_context(|| format!("cannot create {}", dir.display()))?;
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
 
     for (from, to, note) in &plan.writes {
-        if from == to {
-            continue;
-        }
         println!("  copy {} -> {} ({note})", from.display(), to.display());
-        if to.exists() {
-            println!("  overwrite {} ({note}): ok", to.display());
-        }
         std::fs::copy(from, to).with_context(|| format!("cannot write {}", to.display()))?;
-        if to.file_name().is_some_and(|n| n == PRODUCT) {
+        if to.file_name().is_some_and(|name| name == PRODUCT) {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))
                 .with_context(|| format!("cannot chmod {}", to.display()))?;
         }
     }
 
-    println!(
-        "
-nothing was enabled and nothing was started."
-    );
+    for (to, content, note) in &plan.text_writes {
+        println!("  write {} ({note})", to.display());
+        std::fs::write(to, content).with_context(|| format!("cannot write {}", to.display()))?;
+    }
+
+    println!("\nnothing was enabled and nothing was started.");
     print_next_steps(options);
     Ok(())
 }
 
+/// Where the binary goes, for messages.
+pub fn binary_dest(options: &InstallOptions) -> PathBuf {
+    options.prefix.join("bin").join(PRODUCT)
+}
+
 fn print_next_steps(options: &InstallOptions) {
-    let unit_name = if options.user {
-        "preload-ng@user.service"
-    } else {
-        "preload-ng.service"
-    };
+    let name = unit_name(options.user);
     let scope = if options.user {
         "systemctl --user"
     } else {
         "sudo systemctl"
     };
-    let dir = resolve_unit_dir(options);
+    let dir = resolve_unit_dir(options.user, options.unit_dir.as_deref());
     println!();
     println!("Next steps, in this order (not run by this command):");
     println!("  1. {scope} daemon-reload");
-    println!("  2. systemd-analyze verify {}/{unit_name}", dir.display());
-    println!("  3. {scope} enable {unit_name}   (persist across boot)");
-    println!("  4. {scope} start {unit_name}    (start now)");
-    println!("  5. {scope} status {unit_name}   then `preload-ng top`");
-    println!("  Check the state_path warning above before 4.");
+    println!("  2. systemd-analyze verify {}/{name}", dir.display());
+    println!("  3. {scope} enable {name}   (persist across boot)");
+    println!("  4. {scope} start {name}    (start now)");
+    println!("  5. {scope} status {name}   and then `preload-ng top`");
+    println!("Read the state_path line above before 4.");
+}
+
+/// Re-exported for the tests: the audit entry point used by `install`.
+pub fn audit(unit: &UnitFile, user_service: bool) -> Vec<String> {
+    packaging::audit_for_flavour(unit, user_service)
 }
