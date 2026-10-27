@@ -107,6 +107,12 @@ struct RunningPlugin {
     /// リーダースレッドからのメッセージ。
     rx: Receiver<PluginMessage>,
     name: String,
+    /// 起動したときに見た `/proc/<pid>` の開始時刻。
+    ///
+    /// PID だけでは「今のその PID が自分が起動したやつだ」とは言えない。回収した
+    /// PID は再利用される。開始時刻を添えておくと、後で殺そうとしたときに
+    /// 別プロセスへ化けているのを見分けられる。
+    start_time: Option<u64>,
 }
 
 impl PluginModel {
@@ -189,15 +195,28 @@ impl PluginModel {
     /// tick を送る。送れたら `true`。
     fn send_tick(&mut self, ctx: &ModelContext<'_>) -> bool {
         let tick = build_tick(ctx);
-        let Some(plugin) = self.running.as_mut() else {
-            return false;
+        let result = match self.running.as_mut() {
+            Some(plugin) => send(&mut plugin.stdin, &tick),
+            None => return false,
         };
-        if let Err(err) = send(&mut plugin.stdin, &tick) {
+        if let Err(err) = result {
             warn!(?err, "failed to send tick to the predictor plugin");
-            self.running = None;
+            // `running = None` にするだけでは子プロセスを回収しない。生きたまま
+            // 捨てられた子は later にゾンビとして積み上がり、孫は孤児になる。
+            self.stop_plugin();
             return false;
         }
         true
+    }
+
+    /// プラグインを止めて回収し、`running` を空にする。
+    ///
+    /// `Option` を `None` にするだけの畳み方は禁止。`Child` は放置すると
+    /// 終了後にゾンビとして残り、再起動を繰り返すプラグインではそれが積み上がる。
+    fn stop_plugin(&mut self) {
+        if let Some(plugin) = self.running.take() {
+            reap(plugin);
+        }
     }
 
     /// 送った tick の答えを待つ。取れなければ `None`。
@@ -209,40 +228,47 @@ impl PluginModel {
 
         let timeout = self.config.timeout;
         let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let plugin = self.running.as_mut()?;
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            match plugin.rx.recv_timeout(remaining) {
-                Ok(PluginMessage::Scores { scan_id: got, exes }) => {
-                    match verify_scores(scan_id, got, exes) {
-                        ScoreVerdict::Accepted { exes, rejected } => {
-                            self.status.rejected_scores += rejected as u64;
-                            return Some(exes);
-                        }
-                        ScoreVerdict::StaleScanId { .. } => {
-                            self.status.stale_responses += 1;
-                            continue;
+        let died = 'wait: {
+            loop {
+                let plugin = self.running.as_mut()?;
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                match plugin.rx.recv_timeout(remaining) {
+                    Ok(PluginMessage::Scores { scan_id: got, exes }) => {
+                        match verify_scores(scan_id, got, exes) {
+                            ScoreVerdict::Accepted { exes, rejected } => {
+                                self.status.rejected_scores += rejected as u64;
+                                return Some(exes);
+                            }
+                            ScoreVerdict::StaleScanId { .. } => {
+                                self.status.stale_responses += 1;
+                                continue;
+                            }
                         }
                     }
-                }
-                Ok(PluginMessage::Warning { message }) => {
-                    warn!(plugin = %plugin.name, "{message}");
-                    continue;
-                }
-                Ok(PluginMessage::Ready { .. }) => continue,
-                Err(RecvTimeoutError::Timeout) => {
-                    self.status.timeouts += 1;
-                    // プラグインは畳まない。遅いだけなら次の tick で間に合う
-                    // かもしれず、起動し直すほうが高くつく。
-                    return None;
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    warn!("predictor plugin exited");
-                    self.running = None;
-                    return None;
+                    Ok(PluginMessage::Warning { message }) => {
+                        warn!(plugin = %plugin.name, "{message}");
+                        continue;
+                    }
+                    Ok(PluginMessage::Ready { .. }) => continue,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.status.timeouts += 1;
+                        // プラグインは畳まない。遅いだけなら次の tick で間に合う
+                        // かもしれず、起動し直すほうが高くつく。
+                        return None;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        warn!("predictor plugin exited");
+                        break 'wait true;
+                    }
                 }
             }
+        };
+        if died {
+            // 受信端が切れた = 子プロセスは終わっている。それでも回収しないと
+            // ゾンビが残る。
+            self.stop_plugin();
         }
+        None
     }
 }
 
@@ -338,25 +364,69 @@ impl std::fmt::Debug for PluginModel {
 
 impl Drop for PluginModel {
     fn drop(&mut self) {
-        if let Some(plugin) = self.running.take() {
-            reap(plugin.child);
-        }
+        self.stop_plugin();
     }
+}
+
+/// 走っているプラグインを止めて回収する。
+fn reap(plugin: RunningPlugin) {
+    reap_child(plugin.child, plugin.start_time);
 }
 
 /// 子プロセスをプロセスグループごと止めて回収する。
 ///
 /// 観測プラグインと同じ理由（`observation::plugin::source::reap` 参照）。
 /// 直接の子だけ殺すと、シェルラッパの孫がパイプを握ったまま残る。
-fn reap(mut child: Child) {
-    let pid = child.id() as i32;
-    if pid > 0 {
+///
+/// ただし **killpg を撃つのは「まだ自分の子である」と確かめられたときだけ**。
+/// `killpg(pgid)` は `pgid` を先頭とするグループ全員に届くので、その PID が
+/// 別プロセスへ化けていれば無関係なプロセスグループを殺してしまう。
+fn reap_child(mut child: Child, start_time: Option<u64>) {
+    let pid = child.id();
+    if group_is_still_ours(pid, start_time) {
         use nix::sys::signal::{Signal, killpg};
         use nix::unistd::Pid;
-        let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
     }
+    // グループへの送信が効かなかった場合の保険。未回収の子の PID は再利用され
+    // ないので、自分の子への `kill` は安全なはず。上の検査とは別に送る。
     let _ = child.kill();
+    // 回収しないとゾンビが残る。再起動を繰り返すプラグインで積み上がる。
     let _ = child.wait();
+}
+
+/// `/proc/<pid>/stat` の開始時刻（起動からのクロックティック）。
+///
+/// プロセスが無ければ `None`。PID だけでは同一性を確かめられない。回収した PID は
+/// 再利用されるからだ。開始時刻を添えると、同じ PID に化けた別プロセスを
+/// 見分けられる。
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // 2 番目のフィールド（comm）は空白も括弧も含みうる。最後の ')' から後ろを
+    // 割るのがこのファイルの慣れた読み方。
+    let tail = stat.rsplit_once(')')?.1;
+    // tail の 0 番目が 3 番目のフィールド（state）。開始時刻は 22 番目なので 19。
+    tail.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// その PID がまだ「自分が起動したあのプロセス」かどうか。
+///
+/// 開始時刻が読めない（もう居ない）なら `false`。確認できない相手にシグナルを
+/// 送らないほうが安全だ。
+fn group_is_still_ours(pid: u32, recorded_start: Option<u64>) -> bool {
+    match (recorded_start, process_start_time(pid)) {
+        (Some(recorded), Some(current)) => {
+            if recorded == current {
+                return true;
+            }
+            warn!(
+                pid,
+                "this pid now belongs to a process started elsewhere; not signalling its process group"
+            );
+            false
+        }
+        _ => false,
+    }
 }
 
 fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
@@ -376,6 +446,8 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
     }
 
     let mut child = command.spawn()?;
+    // 起動した直後に開始時刻を控えておく。後で killpg を撃つときの照合に使う。
+    let start_time = process_start_time(child.id());
     let mut stdin = child
         .stdin
         .take()
@@ -424,19 +496,19 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
     let name = match rx.recv_timeout(config.ready_timeout) {
         Ok(PluginMessage::Ready { name, protocol }) if protocol == PROTOCOL_VERSION => name,
         Ok(PluginMessage::Ready { protocol, .. }) => {
-            reap(child);
+            reap_child(child, start_time);
             return Err(std::io::Error::other(format!(
                 "predictor plugin speaks protocol {protocol}, daemon speaks {PROTOCOL_VERSION}"
             )));
         }
         Ok(other) => {
-            reap(child);
+            reap_child(child, start_time);
             return Err(std::io::Error::other(format!(
                 "predictor plugin sent {other:?} before ready"
             )));
         }
         Err(_) => {
-            reap(child);
+            reap_child(child, start_time);
             return Err(std::io::Error::other(
                 "predictor plugin did not become ready",
             ));
@@ -448,6 +520,7 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
         stdin,
         rx,
         name,
+        start_time,
     })
 }
 
@@ -774,5 +847,217 @@ done"#,
     fn try_recv_on_a_dead_channel_is_disconnected() {
         let rx = dead_receiver();
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    // ------------------------------------------------------------------
+    // 子プロセスの回収（ゾンビ・孤児・PID 再利用）
+    // ------------------------------------------------------------------
+
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    use nix::unistd::Pid;
+
+    /// このテストプロセスの子がまだ回収されていないか。
+    ///
+    /// 回収済み（または元から子ではない）なら `ECHILD` が返る。ゾンビとして
+    /// 残っていれば `Exited` で回収できてしまう。生きたまま残っていれば
+    /// `StillAlive`。
+    fn unreaped(pid: u32) -> bool {
+        match waitpid(Pid::from_raw(pid as i32), Some(WaitPidFlag::WNOHANG)) {
+            Err(nix::errno::Errno::ECHILD) => false,
+            Ok(WaitStatus::StillAlive) => true,
+            Ok(_) => true,
+            Err(err) => panic!("waitpid({pid}): {err}"),
+        }
+    }
+
+    /// その PID のプロセスがまだ居るか（ゾンビも含む）。
+    fn alive(pid: u32) -> bool {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[test]
+    fn the_start_time_of_a_live_process_is_readable() {
+        // `/proc/<pid>/stat` の 22 番目を取り違えると、生きている相手にも
+        // 「別プロセスだ」と誤って killpg を撃たなくなる。読み方自体を試す。
+        let me = std::process::id();
+        assert!(
+            process_start_time(me).is_some(),
+            "自分の開始時刻が読めないと何も確かめられない"
+        );
+        assert_eq!(process_start_time(u32::MAX), None);
+    }
+
+    #[test]
+    fn a_recycled_pid_is_never_signalled() {
+        // killpg の前に「自分が起動したあのプロセスか」を確かめる検査そのもの。
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let start = process_start_time(pid).expect("a live child has a start time");
+        assert!(
+            group_is_still_ours(pid, Some(start)),
+            "生きている自分の子は撃ってよい"
+        );
+        assert!(
+            !group_is_still_ours(pid, Some(start + 1)),
+            "開始時刻が違うなら別プロセス。撃ってはいけない"
+        );
+        assert!(
+            !group_is_still_ours(pid, None),
+            "開始時刻を控えていない（確認できない）なら撃たない"
+        );
+
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert_eq!(process_start_time(pid), None, "回収すると PID は消える");
+        assert!(
+            !group_is_still_ours(pid, Some(start)),
+            "消えた PID へは撃たない（再利用されているかもしれない）"
+        );
+    }
+
+    #[test]
+    fn dropping_the_model_reaps_a_running_plugin() {
+        // 回帰テスト: `Drop` が `running` を手放すだけで、生きている子は
+        // 回収されずにゾンビとして残っていた。
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script(
+            dir.path(),
+            r#"read _hello
+echo '{"type":"ready","name":"demo","protocol":1}'
+sleep 300"#,
+        );
+        let stores = stores_with(&["/usr/bin/a"]);
+        let delta = ModelDelta::default();
+
+        let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.5)));
+        predictor.learn(ctx(&stores, &delta));
+        let pid = predictor
+            .running
+            .as_ref()
+            .expect("plugin is running")
+            .child
+            .id();
+        assert!(alive(pid));
+
+        drop(predictor);
+
+        assert!(!unreaped(pid), "pid {pid} が回収されずに残っている");
+        assert!(!alive(pid), "pid {pid} が生き残っている");
+    }
+
+    #[test]
+    fn a_broken_pipe_reaps_the_plugin_instead_of_orphaning_it() {
+        // 回帰テスト: `send_tick` の失敗時に `running = None` するだけだと、
+        // 生きた子プロセスを捨てることになる。
+        let dir = tempfile::tempdir().unwrap();
+        // ready を返した少し後に stdin を閉じる。閉じたあとの書き込みは
+        // EPIPE になる。
+        let cfg = script(
+            dir.path(),
+            r#"read _hello
+echo '{"type":"ready","name":"demo","protocol":1}'
+sleep 0.4
+exec 0<&-
+sleep 300"#,
+        );
+        let stores = stores_with(&["/usr/bin/a"]);
+        let delta = ModelDelta::default();
+
+        let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.5)));
+        predictor.learn(ctx(&stores, &delta));
+        let pid = predictor
+            .running
+            .as_ref()
+            .expect("plugin is running")
+            .child
+            .id();
+
+        // 相手が stdin を閉じるのを待つ（スクリプト側の 0.4 秒より長めに）。
+        std::thread::sleep(Duration::from_millis(900));
+        predictor.learn(ctx(&stores, &delta));
+
+        assert!(predictor.running.is_none(), "パイプが切れたら畳む");
+        assert!(!unreaped(pid), "pid {pid} が回収されずに残っている");
+        assert!(!alive(pid), "pid {pid} が生き残っている");
+    }
+
+    #[test]
+    fn a_plugin_that_exits_is_reaped_after_the_channel_closes() {
+        // 子自身が終わり、受信端が切れた場合。終わっていても回収は必要。
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script(
+            dir.path(),
+            r#"read _hello
+echo '{"type":"ready","name":"gone","protocol":1}'
+read _tick"#,
+        );
+        let stores = stores_with(&["/usr/bin/a"]);
+        let delta = ModelDelta::default();
+
+        let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.5)));
+        predictor.learn(ctx(&stores, &delta));
+        let pid = predictor
+            .running
+            .as_ref()
+            .expect("plugin is running")
+            .child
+            .id();
+
+        let prediction = predictor.predict(ctx(&stores, &delta));
+        assert!(
+            prediction.exe_scores.values().all(|s| s.to_f32() == 0.5),
+            "応答が無いので退避先が出る"
+        );
+        assert!(predictor.running.is_none());
+        assert!(!unreaped(pid), "pid {pid} が回収されずに残っている");
+    }
+
+    #[test]
+    fn killpg_still_takes_the_whole_process_group() {
+        // 検査を強めた結果、killpg が効かなくなっていたら意味がない。
+        // シェルの孫（同じプロセスグループの `sleep`）まで消えることを確かめる。
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild.pid");
+        let body = format!(
+            r#"read _hello
+echo '{{"type":"ready","name":"demo","protocol":1}}'
+sleep 30 &
+echo $! > {}
+sleep 300"#,
+            marker.display()
+        );
+        let cfg = script(dir.path(), &body);
+        let stores = stores_with(&["/usr/bin/a"]);
+        let delta = ModelDelta::default();
+
+        let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.5)));
+        predictor.learn(ctx(&stores, &delta));
+        let pid = predictor
+            .running
+            .as_ref()
+            .expect("plugin is running")
+            .child
+            .id();
+
+        let mut grandchild = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                grandchild = text.trim().parse::<u32>().ok();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let grandchild = grandchild.expect("the plugin wrote its child's pid");
+
+        drop(predictor);
+
+        assert!(!alive(pid), "子本体が消えていない");
+        for _ in 0..50 {
+            if !alive(grandchild) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("孫のプロセス {grandchild} が生き残っている（killpg が効いていない）");
     }
 }
