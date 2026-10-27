@@ -7,11 +7,12 @@ use crate::persistence::{
 };
 use crate::prediction::{ModelRow, ModelState};
 use async_trait::async_trait;
+use serde::Serialize;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[async_trait]
 pub trait StateRepository: Send + Sync {
@@ -282,6 +283,9 @@ impl SqliteRepository {
         // 手で書き足された DB を黙って混ぜないため。
         let mut model = ModelState::default();
         let mut mismatched = 0usize;
+        // 解釈できなかった行。DB から消さずに、よそへ書き出して-from 起動は
+        // 続ける。読み取りの途中でプロセスを落とすのが最悪の選択だった。
+        let mut quarantined: Vec<QuarantinedRow> = Vec::new();
         for row in rows {
             if model.rows.is_empty() && model.name.is_empty() {
                 model.name = row.model_name.clone();
@@ -291,8 +295,22 @@ impl SqliteRepository {
                 mismatched += 1;
                 continue;
             }
-            let values: Vec<f64> = serde_json::from_str(&row.values_json)
-                .map_err(|err| Error::Json(err.to_string()))?;
+            // 1 行の JSON が壊れているだけで起動を諦めると、状態ファイルが
+            // 壊れた瞬間に prefetch が全停止する。行を隔離して続ける。
+            let values: Vec<f64> = match serde_json::from_str(&row.values_json) {
+                Ok(values) => values,
+                Err(err) => {
+                    quarantined.push(QuarantinedRow {
+                        model_name: row.model_name.clone(),
+                        version: row.version,
+                        key_a: row.key_a.clone(),
+                        key_b: row.key_b.clone(),
+                        values_json: row.values_json.clone(),
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+            };
             let mut keys = vec![PathBuf::from(row.key_a)];
             if !row.key_b.is_empty() {
                 keys.push(PathBuf::from(row.key_b));
@@ -300,16 +318,81 @@ impl SqliteRepository {
             model.rows.push(ModelRow { keys, values });
         }
         if mismatched > 0 {
-            tracing::warn!(
+            warn!(
                 mismatched,
                 model = %model.name,
                 "ignored model_state rows written by a different model or layout"
             );
         }
+        if !quarantined.is_empty() {
+            self.quarantine(&quarantined);
+        }
         state.model = model;
 
         Ok(StoresSnapshot { meta, state })
     }
+
+    /// 解釈できなかった `model_state` の行をよそへ書き出す。
+    ///
+    /// **サイレントに捨てない。** 壊れた行はそのまま DB に残し、同じ内容を
+    /// `sidecar` ファイル（`<state>.corrupt-model-rows.jsonl`）に追記する。
+    /// 後から中身を確認できるようにするためで、読み直して直せる保証はない。
+    ///
+    /// 書き出しに失敗しても起動は止めない。ログに出すだけ出す。
+    fn quarantine(&self, rows: &[QuarantinedRow]) {
+        let path = quarantine_path(&self.path);
+        let report = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            for row in rows {
+                let line = serde_json::to_string(row)
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                writeln!(file, "{line}")?;
+            }
+            file.flush()
+        })();
+        match report {
+            Ok(()) => warn!(
+                rows = rows.len(),
+                example = %rows[0].error,
+                quarantine = %path.display(),
+                "skipped model_state rows that do not parse; they were copied out, not deleted"
+            ),
+            Err(err) => warn!(
+                rows = rows.len(),
+                example = %rows[0].error,
+                quarantine = %path.display(),
+                %err,
+                "skipped model_state rows that do not parse and could not be copied out"
+            ),
+        }
+    }
+}
+
+/// 隔離した `model_state` の行。
+///
+/// DB の行そのもの（`values_json` を含む）をそのまま写す。直せるかもしれないし、
+/// 少なくとも「何を捨てたか」は残す。
+#[derive(Debug, Serialize)]
+struct QuarantinedRow {
+    model_name: String,
+    version: i64,
+    key_a: String,
+    key_b: String,
+    values_json: String,
+    error: String,
+}
+
+/// 隔離ファイルの場所。DB の隣に置く（同じディレクトリの権限を継ぐ）。
+fn quarantine_path(db: &Path) -> PathBuf {
+    let name = db
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state.db".to_string());
+    db.with_file_name(format!("{name}.corrupt-model-rows.jsonl"))
 }
 
 #[async_trait]

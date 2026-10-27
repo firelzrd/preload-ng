@@ -140,3 +140,123 @@ async fn an_empty_database_yields_an_empty_model_state() {
     let loaded = repo.load().await.unwrap();
     assert_eq!(loaded.state.model, ModelState::default());
 }
+
+/// 壊れた行を隔離した DB の場所。`SqliteRepository` の側と揃えている。
+fn sidecar_of(db: &std::path::Path) -> PathBuf {
+    db.with_extension("db.corrupt-model-rows.jsonl")
+}
+
+fn snapshot_with_rows(rows: Vec<ModelRow>) -> StoresSnapshot {
+    StoresSnapshot {
+        meta: SnapshotMeta {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            app_version: None,
+            created_at: None,
+        },
+        state: StateSnapshot {
+            model: ModelState {
+                name: "demo".into(),
+                version: 3,
+                rows,
+            },
+            ..Default::default()
+        },
+    }
+}
+
+/// `model_state` の 1 行が壊れているくらいで起動を諦めてはいけない。
+///
+/// 壊れた行は (1) 読み飛ばし、(2) そのまま DB に残し、(3) 同じ内容を横の
+/// JSONL ファイルへ写す。読み取りの途中でプロセスを落とすのが最悪の選択で、
+/// 状態ファイルが壊れた瞬間に prefetch が全停止していた。
+#[tokio::test]
+async fn a_corrupt_model_row_does_not_block_startup() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    let repo = SqliteRepository::new(db_path.clone()).await.unwrap();
+
+    repo.save(&snapshot_with_rows(vec![
+        ModelRow {
+            keys: vec![PathBuf::from("/good/one")],
+            values: vec![1.5],
+        },
+        ModelRow {
+            keys: vec![PathBuf::from("/broken/two")],
+            values: vec![2.5],
+        },
+    ]))
+    .await
+    .unwrap();
+
+    // 保存後に直書きで壊す（ディスク損傷や途中書き込みの真似）。
+    let pool = sqlx::SqlitePool::connect(&db_path.to_string_lossy())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE model_state SET values_json = '[2.5, ' WHERE key_a = '/broken/two'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let loaded = repo
+        .load()
+        .await
+        .expect("a broken row must not stop the daemon from starting");
+
+    assert_eq!(loaded.state.model.name, "demo");
+    assert_eq!(loaded.state.model.version, 3);
+    assert_eq!(loaded.state.model.rows.len(), 1, "読める行は残る");
+    assert_eq!(
+        loaded.state.model.rows[0].keys,
+        vec![PathBuf::from("/good/one")]
+    );
+
+    // 壊れた行は捨てずに外へ写してあること。
+    let text = std::fs::read_to_string(sidecar_of(&db_path))
+        .expect("the broken row was copied out, not silently dropped");
+    assert!(text.contains("[2.5, "), "本文がそのまま残っている: {text}");
+    assert!(text.contains("/broken/two"));
+    assert!(text.contains("EOF while parsing a value"), "なぜ読めなかったか: {text}");
+
+    // DB からは消していない。読み直して直せるように残す。
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM model_state WHERE key_a = '/broken/two'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 1, "隔離はコピーであって移動ではない");
+
+    // 2 回目の読み込みでも起動はできる（壊れた行は残り続けるので毎回同じ）。
+    assert!(repo.load().await.is_ok());
+}
+
+/// すべての行が壊れていても起動はできる。モデルは空から学び直す。
+#[tokio::test]
+async fn a_wholly_corrupt_model_state_still_loads() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    let repo = SqliteRepository::new(db_path.clone()).await.unwrap();
+    repo.save(&snapshot_with_rows(vec![
+        ModelRow {
+            keys: vec![PathBuf::from("/a")],
+            values: vec![1.0],
+        },
+        ModelRow {
+            keys: vec![PathBuf::from("/b")],
+            values: vec![2.0],
+        },
+    ]))
+    .await
+    .unwrap();
+
+    let pool = sqlx::SqlitePool::connect(&db_path.to_string_lossy())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE model_state SET values_json = 'not json at all'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let loaded = repo.load().await.expect("startup must survive");
+    assert!(loaded.state.model.rows.is_empty());
+    assert_eq!(loaded.state.model.name, "demo");
+}
