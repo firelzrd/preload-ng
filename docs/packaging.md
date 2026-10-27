@@ -151,9 +151,10 @@ capabilities).
 `CAP_FANOTIFY_ACCESS_PERMISSIONS` is not granted: the code uses no
 `FAN_CLASS_PERM`, `FAN_REPORT_FID` or `FAN_RENAME`.
 
-**Restart policy**: a failing tick propagates (`engine.rs`) and the release
-profile is `panic = "abort"`, so a bad tick ends the process.
-`Restart=on-failure`, `RestartSec=30`, `StartLimitIntervalSec=3600`,
+**Restart policy**: a failing tick or save is logged and counted, and the daemon
+keeps running (`PreloadEngine::run_until`, `engine.rs`); what still ends the
+process is a startup failure or a panic, since the release profile is
+`panic = "abort"`. `Restart=on-failure`, `RestartSec=30`, `StartLimitIntervalSec=3600`,
 `StartLimitBurst=5`: it comes back, and a crash loop stops after 5 per hour.
 
 **`Group=preload-ng` and the status socket.** The daemon binds

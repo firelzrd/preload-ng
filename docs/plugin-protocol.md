@@ -58,9 +58,9 @@ outliving the daemon.
 One JSON object per line. A `type` the daemon does not know fails to parse, and
 a failed parse is **counted, not fatal**: the source's `events_dropped` counter
 goes up by one and the daemon keeps reading
-(`crates/orchestrator/src/observation/plugin/source.rs:424-431`). Predictor
+(`crates/orchestrator/src/observation/plugin/source.rs:446-453`). Predictor
 lines are handled the same way
-(`crates/orchestrator/src/prediction/plugin/model.rs:589-597`). Drop counts are
+(`crates/orchestrator/src/prediction/plugin/model.rs:614-622`). Drop counts are
 reported per source in `preload-ng top` and in the status snapshot, so a plugin
 that sends a future message type shows up as a number while the events it does
 speak keep flowing.
@@ -75,10 +75,14 @@ without newlines cannot grow the daemon's memory. stderr lines over 64 KiB
 The handshake version is the part that really is a protocol error. A `ready`
 naming a protocol the daemon does not speak closes the connection, and the
 plugin is restarted with backoff
-(`crates/orchestrator/src/observation/plugin/source.rs:440-446`); a predictor
+(`crates/orchestrator/src/observation/plugin/source.rs:462-468`); a predictor
 that speaks the wrong version, sends anything before `ready`, or never becomes
 ready fails to start
-(`crates/orchestrator/src/prediction/plugin/model.rs:603-623`). A version
+(`crates/orchestrator/src/prediction/plugin/model.rs:628-648`).
+Starting is retried after 1, 2, 4, … cycles, at most 32 cycles apart, because
+waiting for `ready` happens inside the cycle; a successful start resets the
+interval, so a predictor that crashes while running is restarted on the next
+cycle. A version
 mismatch is therefore reported, and an unrecognised message type is not
 half-understood — it is drops you can count.
 
@@ -98,7 +102,9 @@ Sent once, then stdin is closed. A plugin may ignore it, but should check
 ```
 
 Send this once, before any events. `protocol` must be `1`; anything else makes
-the daemon reject the plugin and restart it. `name` is for diagnostics.
+the daemon reject the plugin and restart it. `name` is for diagnostics. Events
+sent before `ready` are dropped, since their origin is not known yet; they are
+counted in `events_dropped` and in the `events_before_ready` detail.
 
 `origin` declares what kind of observation this plugin makes, and applies to
 every event it sends. **There is no default, deliberately.**
@@ -137,8 +143,9 @@ already know it.
 {"type":"warning","message":"ring buffer overflow, 412 events lost"}
 ```
 
-Reported as a scan warning and counted against the plugin. Use it for the
-plugin's own gaps — a dropped event is a hole in what preload-ng can measure,
+Logged at warning level under the plugin's name and counted in the source's
+`warnings` detail. Up to 64 are logged per cycle; the rest are counted as
+`warnings_dropped` and not logged. Use it for the plugin's own gaps — a dropped event is a hole in what preload-ng can measure,
 and it should be visible rather than silent.
 
 ## What the daemon checks
@@ -152,6 +159,7 @@ The plugin is not a trusted input. Before an event reaches the model:
 - Zero-length files are dropped; there is nothing to warm.
 - Unparseable lines are counted and skipped. One bad line does not end the
   stream.
+- Events sent before `ready` are dropped and counted.
 - At most 64 warnings are taken per cycle. The rest are counted as
   `warnings_dropped` in the source's details.
 

@@ -3,8 +3,10 @@
 //! prefetch バックエンドの名前解決。
 //!
 //! 設定の `prefetch_backend` は名前（文字列）で、ここが実装へ解決する。組み込みの
-//! 3 つは最初から登録されており、第三者はクレートを足して
-//! [`PrefetchRegistry::register_strategy`] を呼ぶだけで同列に並ぶ。
+//! 3 つは最初から登録されており、[`PrefetchRegistry::register_strategy`] で
+//! 登録したものも同列に並ぶ。静的な登録なので、第三者の実装を使うには、
+//! そのクレートを依存に足し、レジストリを組み立てている `cli` の
+//! `PrefetchRegistry::with_builtins()` の直後で登録する 1 行を加えてビルドし直す。
 //!
 //! # なぜ enum ではなく名前か
 //!
