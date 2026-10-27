@@ -426,22 +426,17 @@ impl PreloadEngine {
         cancel: CancellationToken,
         mut control_rx: mpsc::UnboundedReceiver<ControlEvent>,
     ) -> Result<(), Error> {
-        loop {
+        // 終了理由。`'daemon` を抜けた場所が「キャンセルされた場所」であることを
+        // 値で伝える（`shutdown` フラグだと初期値を読まない、と怒られる形になる）。
+        let shutdown = 'daemon: loop {
             let tick_start = self.services.clock.now();
             let mut did_tick = false;
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    if self.config.persistence.save_on_shutdown {
-                        self.try_save("shutdown").await;
-                    }
-                    info!("shutdown requested");
-                    break;
+                    break 'daemon true;
                 }
                 Some(event) = control_rx.recv() => {
-                    if let Err(err) = self.handle_control(event).await {
-                        self.failures.controls += 1;
-                        Self::log_failure("control request", self.failures.controls, &err);
-                    }
+                    self.handle_control_event(event).await;
                 }
                 result = self.tick() => {
                     match result {
@@ -472,25 +467,52 @@ impl PreloadEngine {
                 }
             }
 
-            if did_tick {
+            if !did_tick {
+                continue;
+            }
+
+            // 次 tick までのあいだも制御要求を受け付ける。
+            //
+            // ここは以前 `sleep` だけを見ていた。だから再読込（SIGHUP）も状態保存
+            // （SIGUSR2）も、次の tick が始まるまで最大 1 cycle（既定 20 秒）届かない。
+            // `systemctl reload preload-ng` を叩いても当分何も起きない、という見え方
+            // になる。寝ている時間を「残り時間」に分解して、その都度選び直す。
+            loop {
                 let elapsed = tick_start.elapsed();
-                if elapsed < self.config.model.cycle {
-                    let sleep_for = self.config.model.cycle - elapsed;
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            if self.config.persistence.save_on_shutdown {
-                                let _ = self.save().await;
-                            }
-                            info!("shutdown requested");
-                            break;
-                        }
-                        _ = self.services.clock.sleep(sleep_for) => {}
+                if elapsed >= self.config.model.cycle {
+                    break;
+                }
+                let remaining = self.config.model.cycle - elapsed;
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        break 'daemon true;
                     }
+                    Some(event) = control_rx.recv() => {
+                        self.handle_control_event(event).await;
+                    }
+                    _ = self.services.clock.sleep(remaining) => {}
                 }
             }
-        }
+        };
 
+        if shutdown {
+            info!("shutdown requested");
+            if self.config.persistence.save_on_shutdown {
+                self.try_save("shutdown").await;
+            }
+        }
         Ok(())
+    }
+
+    /// 制御要求を 1 件処理する。
+    ///
+    /// 失敗は数えてログに出すだけで、ループを終わらせない。要求が効かなかった
+    /// だけでデーモンが死ぬのは、いちばん痛い形になる。
+    async fn handle_control_event(&mut self, event: ControlEvent) {
+        if let Err(err) = self.handle_control(event).await {
+            self.failures.controls += 1;
+            Self::log_failure("control request", self.failures.controls, &err);
+        }
     }
 
     /// Persist current state via the configured repository.
@@ -1423,6 +1445,92 @@ mod tests {
             "手動保存（制御要求）の失敗 {failures:?}"
         );
         assert_eq!(failures.ticks, 0, "tick 自体は成功している {failures:?}");
+    }
+
+    /// 保存を数えるだけの保管庫。
+    #[derive(Default)]
+    struct CountingRepo {
+        saves: Arc<AtomicU32>,
+    }
+
+    #[async_trait]
+    impl StateRepository for CountingRepo {
+        async fn load(&self) -> Result<StoresSnapshot, Error> {
+            Ok(StoresSnapshot {
+                meta: SnapshotMeta {
+                    schema_version: SNAPSHOT_SCHEMA_VERSION,
+                    app_version: None,
+                    created_at: None,
+                },
+                state: StateSnapshot::default(),
+            })
+        }
+        async fn save(&self, _snapshot: &StoresSnapshot) -> Result<(), Error> {
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_control_event_is_handled_during_the_inter_tick_sleep() {
+        // 回帰テスト: tick と tick の間、制御要求は受け付けられていなかった。
+        // 再読込も保存も、次の tick が来るまで最大 1 cycle（既定 20 秒）届かない。
+        let mut config = Config::default();
+        config.model.cycle = Duration::from_secs(30);
+        config.persistence.save_on_shutdown = false;
+        config.system.autosave = Duration::from_secs(3600);
+
+        let saves = Arc::new(AtomicU32::new(0));
+        let services = recording_services(
+            Box::new(StaticScanner),
+            Box::new(CountingRepo {
+                saves: saves.clone(),
+            }),
+        );
+        let mut engine = PreloadEngine::new(config, services).await.expect("engine");
+
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        // 最初の tick が眠りについたころに保存要求を入れる。
+        let sender = {
+            let tx = control_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = tx.send(ControlEvent::SaveNow);
+            })
+        };
+        let stopper = {
+            let cancel = cancel.clone();
+            let saves = saves.clone();
+            tokio::spawn(async move {
+                for _ in 0..1_000 {
+                    if saves.load(Ordering::SeqCst) >= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                cancel.cancel();
+            })
+        };
+
+        let started = Instant::now();
+        engine
+            .run_until(cancel, control_rx)
+            .await
+            .expect("run_until");
+        let elapsed = started.elapsed();
+        sender.await.expect("sender");
+        stopper.await.expect("stopper");
+
+        assert!(
+            saves.load(Ordering::SeqCst) >= 1,
+            "眠っているあいだの保存要求が効いていない"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cycle（30 秒）を待たずに処理したこと (elapsed={elapsed:?})"
+        );
     }
 
     #[tokio::test]
