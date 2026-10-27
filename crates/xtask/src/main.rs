@@ -23,6 +23,7 @@ mod report;
 mod stats;
 
 use xtask::install::{self, InstallOptions};
+use xtask::uninstall::{self, UninstallOptions};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -84,6 +85,31 @@ enum Commands {
         force: bool,
     },
 
+    /// Remove the binary, the unit file and its drop-ins. Keeps state and config.
+    ///
+    /// The removal list is printed first. `--purge` additionally deletes the
+    /// learned database, which cannot be restored, and asks for the word
+    /// `purge` (`--yes` skips the prompt).
+    Uninstall {
+        /// Prefix the binary was installed into. Default /usr/local.
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<PathBuf>,
+        /// Unit directory. Default /etc/systemd/system, $XDG_CONFIG_HOME/systemd/user with --user.
+        #[arg(long, value_name = "DIR")]
+        unit_dir: Option<PathBuf>,
+        /// Uninstall the user service.
+        #[arg(long)]
+        user: bool,
+        /// Print the removal list and remove nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also delete /var/lib/preload-ng and /etc/preload-ng (UNRECOVERABLE).
+        #[arg(long)]
+        purge: bool,
+        /// Skip the `purge` confirmation word (with --purge).
+        #[arg(long)]
+        yes: bool,
+    },
 
     /// Check that every prefetch backend actually makes pages resident.
     ///
@@ -198,6 +224,21 @@ async fn main() -> Result<()> {
             dry_run,
             force,
             ..InstallOptions::default()
+        }),
+        Commands::Uninstall {
+            prefix,
+            unit_dir,
+            user,
+            dry_run,
+            purge,
+            yes,
+        } => uninstall::run(&UninstallOptions {
+            prefix: prefix.unwrap_or_else(|| PathBuf::from(uninstall::resolve_prefix_default())),
+            unit_dir,
+            user,
+            dry_run,
+            purge,
+            yes,
         }),
         Commands::VerifyResidency { files, concurrency } => {
             verify_residency(files, concurrency).await
