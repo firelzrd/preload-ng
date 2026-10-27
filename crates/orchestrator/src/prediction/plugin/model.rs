@@ -68,6 +68,13 @@ const MAX_QUEUED: usize = 8;
 /// 書き残しがあるとき、応答を待つ合間に押し込む間隔。
 const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
+/// 起動に失敗し続けるときの、試行の間隔の上限（tick 数）。
+///
+/// 起動は tick の中で同期的に行い、`ready` を返さないプラグインには毎回
+/// `ready_timeout` だけ tick が止まる。失敗が続くたびに間隔を 1, 2, 4, … tick と
+/// 倍にし、ここで頭打ちにする。既定の cycle（20 秒）で約 10 分に 1 回。
+const MAX_SPAWN_INTERVAL: u32 = 32;
+
 /// 予測モデルプラグインの起動設定。
 #[derive(Debug, Clone)]
 pub struct PluginModelConfig {
@@ -134,6 +141,10 @@ pub struct PluginModel {
     /// 変わったときだけ `warn!` に出す。`debug!` だけだと、権限の降格に失敗して
     /// 一度も起動していないことに気づけない。
     last_spawn_error: Option<String>,
+    /// 連続した起動失敗の回数。起動できたら 0 に戻る。
+    spawn_failures: u32,
+    /// 次に起動を試みるまでに見送る tick の数。
+    spawn_skips: u32,
 }
 
 struct RunningPlugin {
@@ -168,6 +179,8 @@ impl PluginModel {
             running: None,
             pending: None,
             last_spawn_error: None,
+            spawn_failures: 0,
+            spawn_skips: 0,
         }
     }
 
@@ -188,15 +201,27 @@ impl PluginModel {
         if self.running.is_some() {
             return;
         }
+        if self.spawn_skips > 0 {
+            self.spawn_skips -= 1;
+            return;
+        }
         match spawn(&self.config) {
             Ok(plugin) => {
                 info!(plugin = %plugin.name, "predictor plugin started");
                 self.running = Some(plugin);
                 self.last_spawn_error = None;
+                self.spawn_failures = 0;
             }
             Err(err) => {
-                // 毎 tick 起動を試みる。バックオフを置かないのは、tick 自体が
-                // 既に間隔（既定 20 秒）を持っているため。
+                // 失敗が続くほど間隔を空ける（`MAX_SPAWN_INTERVAL`）。1 回目の
+                // 失敗の直後は次の tick で試す。走っていたプラグインが落ちた
+                // ときは失敗が 0 から数え直しなので、すぐに起動し直す。
+                self.spawn_failures = self.spawn_failures.saturating_add(1);
+                let interval = 1u32
+                    .checked_shl(self.spawn_failures - 1)
+                    .unwrap_or(u32::MAX)
+                    .min(MAX_SPAWN_INTERVAL);
+                self.spawn_skips = interval - 1;
                 let reason = err.to_string();
                 if self.last_spawn_error.as_deref() == Some(reason.as_str()) {
                     debug!(%reason, "predictor plugin could not be started");
@@ -845,6 +870,45 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_that_cannot_start_is_retried_with_backoff() {
+        // 起動は tick の中で同期的に行う。ready を返さないプラグインに毎 tick
+        // ready_timeout を払わないよう、失敗が続くほど試行の間隔を空ける。
+        let stores = stores_with(&["/usr/bin/a"]);
+        let delta = ModelDelta::default();
+        let mut predictor = PluginModel::new(
+            config("/nonexistent/predictor", 100),
+            Box::new(Fixed::new("markov", 0.5)),
+        );
+
+        // 試行は tick 1, 2, 4, 8, … 。7 tick 回すと 3 回。
+        for _ in 0..7 {
+            tick(&mut predictor, ctx(&stores, &delta));
+        }
+        assert_eq!(predictor.spawn_failures, 3);
+        assert_eq!(
+            predictor.status().fallbacks,
+            7,
+            "見送った tick も退避先で埋める"
+        );
+
+        tick(&mut predictor, ctx(&stores, &delta));
+        assert_eq!(predictor.spawn_failures, 4, "tick 8 で 4 回目");
+    }
+
+    #[test]
+    fn the_spawn_interval_stops_growing_at_its_ceiling() {
+        let stores = stores_with(&["/usr/bin/a"]);
+        let delta = ModelDelta::default();
+        let mut predictor = PluginModel::new(
+            config("/nonexistent/predictor", 100),
+            Box::new(Fixed::new("markov", 0.5)),
+        );
+        predictor.spawn_failures = 40;
+        tick(&mut predictor, ctx(&stores, &delta));
+        assert_eq!(predictor.spawn_skips, MAX_SPAWN_INTERVAL - 1);
+    }
+
+    #[test]
     fn a_plugin_that_answers_is_used() {
         let dir = tempfile::tempdir().unwrap();
         // hello を読み、ready を返し、tick ごとにスコアを返す。
@@ -1309,9 +1373,13 @@ sleep 300"#,
             .id();
 
         let mut grandchild = None;
-        for _ in 0..100 {
-            if let Ok(text) = std::fs::read_to_string(&marker) {
-                grandchild = text.trim().parse::<u32>().ok();
+        // `echo $! > file` はファイルを作ってから書く。その間に読むと空なので、
+        // 読めただけでは抜けない（空を読んで諦め、テストが落ちたことがある）。
+        for _ in 0..250 {
+            grandchild = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            if grandchild.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));

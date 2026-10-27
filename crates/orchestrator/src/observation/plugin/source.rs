@@ -67,8 +67,12 @@ struct Counters {
     events_emitted: AtomicU64,
     events_dropped: AtomicU64,
     restarts: AtomicU64,
+    /// 受け取った警告の累計（捨てたものも含む）。
+    warnings: AtomicU64,
     /// [`MAX_WARNINGS`] を超えて捨てた警告。
     warnings_dropped: AtomicU64,
+    /// `ready` より前に届いて捨てたイベント。`events_dropped` にも含まれる。
+    events_before_ready: AtomicU64,
     /// プラグインが名乗った出所。`Ready` を受け取るまでは未確定。
     origin_is_file_open: AtomicBool,
     ready: AtomicBool,
@@ -207,9 +211,14 @@ impl ObservationSource for PluginSource {
             }
             .with_detail("restarts", self.counters.restarts.load(Ordering::Relaxed))
             .with_detail("buffered", buffered as u64)
+            .with_detail("warnings", self.counters.warnings.load(Ordering::Relaxed))
             .with_detail(
                 "warnings_dropped",
                 self.counters.warnings_dropped.load(Ordering::Relaxed),
+            )
+            .with_detail(
+                "events_before_ready",
+                self.counters.events_before_ready.load(Ordering::Relaxed),
             )
             .with_detail(
                 "ready",
@@ -395,6 +404,15 @@ fn run_once(
         *guard = Some(child);
     }
 
+    // ここより前に停止要求が来ていたら、`Drop` は空の `slot` を見て素通りし、
+    // `join` で待っている。このまま読み始めると、何も書かないプラグインでは
+    // `join` が返らない。`Drop` は `stop` を立ててから `slot` を取るので、
+    // 上のロックを経たここでは確実に見える。
+    if stop.load(Ordering::Relaxed) {
+        reap(slot);
+        return Ok(());
+    }
+
     let result = read_messages(name, stdout, buffer, counters, stop);
     // Drop が先に取っていれば None。その場合は既に回収済み。
     reap(slot);
@@ -455,6 +473,7 @@ fn read_messages(
                 info!(plugin = %name, reported = %reported, ?origin, "plugin ready");
             }
             PluginMessage::Warning { message } => {
+                counters.warnings.fetch_add(1, Ordering::Relaxed);
                 let mut guard = match buffer.lock() {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
@@ -463,7 +482,18 @@ fn read_messages(
                     counters.warnings_dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
+                // ログにはここで出す。`ScanWarning` は `ObsEnd` に載るが、
+                // それを読んでログに出す消費者はいない。上限の内側だけ出すので、
+                // 警告を連打するプラグインでもログは 1 サイクル 64 行まで。
+                warn!(plugin = %name, "{message}");
                 guard.warnings.push(message);
+            }
+            // `ready` の前は出所（origin）が決まっていない。仮の出所で記帳すると、
+            // `file_open` のイベントが的中判定から漏れたり、その逆が起きたりする。
+            _ if !counters.ready.load(Ordering::Relaxed) => {
+                counters.events_dropped.fetch_add(1, Ordering::Relaxed);
+                counters.events_before_ready.fetch_add(1, Ordering::Relaxed);
+                debug!(plugin = %name, "event before ready; dropped");
             }
             event => {
                 let mut guard = match buffer.lock() {
@@ -728,10 +758,71 @@ sleep 30"#,
                 .stats()
                 .expect("stats")
                 .detail
+                .get("warnings")
+                .copied(),
+            Some(MAX_WARNINGS as u64 + 10),
+            "捨てた分も含めて受け取った数を数える"
+        );
+        assert_eq!(
+            source
+                .stats()
+                .expect("stats")
+                .detail
                 .get("warnings_dropped")
                 .copied(),
             Some(10)
         );
+    }
+
+    #[test]
+    fn events_before_ready_are_dropped_and_counted() {
+        // ready の前は出所が決まらない。仮の出所で記帳しない。
+        let dir = tempfile::tempdir().unwrap();
+        let config = script_plugin(
+            dir.path(),
+            r#"echo '{"type":"exe_seen","path":"/usr/bin/early","pid":1}'
+echo '{"type":"ready","name":"demo","protocol":1,"origin":"file_open"}'
+echo '{"type":"exe_seen","path":"/usr/bin/demo","pid":2}'
+sleep 30"#,
+        );
+
+        let mut source = PluginSource::spawn("demo", config);
+        assert!(wait_buffered(&source, 1, Duration::from_secs(5)));
+
+        let output = source.collect(0, 1).expect("collect");
+        match output.events.as_slice() {
+            [ObservationEvent::ExeSeen { path, .. }] => {
+                assert_eq!(&**path, std::path::Path::new("/usr/bin/demo"))
+            }
+            other => panic!("ready の後のイベントだけが残る: {other:?}"),
+        }
+        let stats = source.stats().expect("stats");
+        assert_eq!(stats.events_dropped, 1, "{stats:?}");
+        assert_eq!(stats.detail.get("events_before_ready").copied(), Some(1));
+    }
+
+    #[test]
+    fn a_stop_requested_before_reading_does_not_wait_for_the_plugin() {
+        // 回帰テスト: `Drop` が `slot` を見たのが子の格納より前だと、子は殺されず、
+        // 何も書かないプラグインの stdout を読み続けて `join` が返らなかった。
+        // 停止要求が先に立っている状態で `run_once` を直接呼んで再現する。
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let config = script_plugin(dir.path(), "exec sleep 300");
+            let buffer = Arc::new(Mutex::new(Buffer::default()));
+            let counters = Arc::new(Counters::default());
+            let stop = Arc::new(AtomicBool::new(true));
+            let slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+            let result = run_once("demo", &config, &buffer, &counters, &stop, &slot);
+            let _ = done_tx.send((result.is_ok(), slot.lock().unwrap().is_none()));
+        });
+
+        let (ok, reaped) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("run_once が返らない（停止要求を見ずに読み始めている）");
+        assert!(ok);
+        assert!(reaped, "子を回収してから戻る");
     }
 
     #[test]
