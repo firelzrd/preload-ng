@@ -13,7 +13,9 @@ pub mod prefetch;
 pub mod status;
 pub mod stores;
 
-pub use engine::{ControlEvent, PreloadEngine, ReloadBundle, Services, TickReport};
+pub use engine::{
+    ControlEvent, PreloadEngine, ReloadBundle, RuntimeFailures, Services, TickReport,
+};
 pub use observation::{
     AdmissionDecision, AdmissionPolicy, AdmissionPolicyStats, CandidateExe, Completeness,
     DefaultAdmissionPolicy, DefaultModelUpdater, FanotifyStats, FanotifyWatcher, ModelDelta,

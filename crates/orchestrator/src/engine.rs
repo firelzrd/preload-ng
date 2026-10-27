@@ -20,7 +20,7 @@ use config::Config;
 use std::time::{Instant, SystemTime};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub struct Services {
     pub scanner: Box<dyn Scanner + Send + Sync>,
@@ -48,6 +48,27 @@ pub enum ControlEvent {
     SaveNow,
 }
 
+/// サイクルを回す途中で起きた一時的な失敗の累計。
+///
+/// デーモンは 1 サイクルの失敗で終わらせてはいけない。観測の 1 回分の読み取り
+/// 失敗や保存の 1 回の I/O エラーは、次のサイクルでは直っていることのほうが多い。
+/// 何より prefetch が止まるほうが利用者に痛い。だから落とさずに数える。
+///
+/// 数えるだけだと「いつから壊れているか」が分からないのでログにも出す。連続失敗の
+/// 1 回目は `error!`、そのあとは 100 回に 1 回 `error!`、他は `debug!` に落とす。
+/// 毎サイクル `error!` を出すと、他のエラーが埋もれる。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeFailures {
+    /// `tick` の途中で失敗した累計。
+    pub ticks: u64,
+    /// 状態の保存に失敗した累計（自動保存・手動保存・終了時保存を合わせて）。
+    pub saves: u64,
+    /// 制御要求の処理に失敗した累計。
+    pub controls: u64,
+    /// 失敗が続いている tick の数。成功時に 0 に戻る。
+    pub consecutive_ticks: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct TickReport {
     pub scan_id: u64,
@@ -73,6 +94,8 @@ pub struct PreloadEngine {
     residency: ResidencyCache,
     /// 直前の tick で計画が丸ごと失敗していたか。状態の変わり目だけ報告するため。
     prefetch_all_failed: bool,
+    /// サイクルの途中で起きた一時的な失敗の累計。[`RuntimeFailures`] を参照。
+    failures: RuntimeFailures,
 }
 
 impl PreloadEngine {
@@ -89,6 +112,7 @@ impl PreloadEngine {
             last_save: Instant::now(),
             started_at: Instant::now(),
             prefetch_all_failed: false,
+            failures: RuntimeFailures::default(),
         })
     }
 
@@ -133,6 +157,7 @@ impl PreloadEngine {
             last_save: Instant::now(),
             started_at: Instant::now(),
             prefetch_all_failed: false,
+            failures: RuntimeFailures::default(),
         })
     }
 
@@ -379,6 +404,23 @@ impl PreloadEngine {
     }
 
     /// Run ticks until the cancellation token is triggered. Handles autosave.
+    ///
+    /// # 一時的な失敗でデーモンを終わらせない
+    ///
+    /// tick の中身は観測・記帳・学習・予測・温めと、外部に触る段が多い。1 段でも
+    /// `?` で抜けてプロセスごと落ちていたのでは、温められているはずのものが
+    /// 次回起動まで冷えたままになる。だからここでは失敗を **数えて** 継続する。
+    ///
+    /// 致命的なもの（設定不正・DB を開けない・プレフィックス指定の矛盾）は
+    /// 起動時にだけ分かる類のもので、`PreloadEngine::load` と `cli` の起動経路が
+    /// 既にエラーにして落ちる。このループまで来た失敗は、次のサイクルでは直って
+    /// いる一時的なものと扱う。それが成り立たない場合（DB が恒久的に書けない等）は
+    /// 保存だけが効かない状態で動き続けるが、prefetch は動くのでデーモンを
+    /// 止めるより損害が小さい。
+    ///
+    /// 失敗しても「サイクルは消費した」ことにする。`did_tick` を立てないと次 tick
+    /// までの sleep が飛んで、直らない失敗が CPU を 1 コア飽和させる熱ループに
+    /// なる（`model.cycle = 0` のとき実際に起きた形と同じ）。
     pub async fn run_until(
         &mut self,
         cancel: CancellationToken,
@@ -390,16 +432,27 @@ impl PreloadEngine {
             tokio::select! {
                 _ = cancel.cancelled() => {
                     if self.config.persistence.save_on_shutdown {
-                        let _ = self.save().await;
+                        self.try_save("shutdown").await;
                     }
                     info!("shutdown requested");
                     break;
                 }
                 Some(event) = control_rx.recv() => {
-                    self.handle_control(event).await?;
+                    if let Err(err) = self.handle_control(event).await {
+                        self.failures.controls += 1;
+                        Self::log_failure("control request", self.failures.controls, &err);
+                    }
                 }
                 result = self.tick() => {
-                    result?;
+                    match result {
+                        Ok(_) => self.failures.consecutive_ticks = 0,
+                        Err(err) => {
+                            self.failures.ticks += 1;
+                            self.failures.consecutive_ticks += 1;
+                            Self::log_failure("tick", self.failures.consecutive_ticks, &err);
+                        }
+                    }
+                    // 成功でも失敗でも、この反復は 1 サイクルを消費した。
                     did_tick = true;
                 }
             }
@@ -412,8 +465,9 @@ impl PreloadEngine {
 
             if autosave.as_secs() > 0 {
                 let elapsed = self.last_save.elapsed();
-                if elapsed >= autosave {
-                    self.save().await?;
+                if elapsed >= autosave && self.try_save("autosave").await {
+                    // 失敗時に `last_save` を進めない = 次サイクルでやり直す。
+                    // 進めると、直らない間に保存が黙って止まる。
                     self.last_save = Instant::now();
                 }
             }
@@ -450,6 +504,41 @@ impl PreloadEngine {
         self.services.repo.save(&snapshot).await
     }
 
+    /// 保存して、失敗を数えてログに出す。[`run_until`](Self::run_until) は
+    /// 保存の失敗で終わらないので、成否だけを返す。
+    async fn try_save(&mut self, reason: &str) -> bool {
+        match self.save().await {
+            Ok(()) => true,
+            Err(err) => {
+                self.failures.saves += 1;
+                Self::log_failure(reason, self.failures.saves, &err);
+                false
+            }
+        }
+    }
+
+    /// 一時的な失敗をログに出す。
+    ///
+    /// 1 回目と 100 回ごとに `error!`、そのあいだは `debug!`。毎サイクル `error!` を
+    /// 出すと、同じ原因の繰り返しでログが埋まって他のエラーが見えなくなる。
+    fn log_failure(what: &str, count: u64, err: &Error) {
+        if count == 1 || count.is_multiple_of(100) {
+            error!(
+                what,
+                failures = count,
+                %err,
+                "transient failure; the daemon keeps running and counts it"
+            );
+        } else {
+            debug!(what, failures = count, %err, "transient failure");
+        }
+    }
+
+    /// 一時的な失敗の累計。`dump-status` とテストから見る。
+    pub fn failures(&self) -> RuntimeFailures {
+        self.failures
+    }
+
     /// Read-only access to in-memory stores (useful for tests).
     pub fn stores(&self) -> &Stores {
         &self.stores
@@ -465,6 +554,8 @@ impl PreloadEngine {
                 self.dump_status();
             }
             ControlEvent::SaveNow => {
+                // 失敗を `run_until` まで返す。ここでは落とさないが、失敗した
+                // 事実を呼び出し側（数えてログに出す）に渡す。
                 self.save().await?;
                 self.last_save = Instant::now();
                 info!("state saved");
@@ -511,6 +602,7 @@ impl PreloadEngine {
             ?model_entries,
             active_count,
             model_time = self.stores.model_time,
+            failures = ?self.failures,
             "state summary"
         );
         if let Some(stats) = self.services.admission.stats() {
@@ -1158,5 +1250,208 @@ mod tests {
         let exe_id = engine.stores.exes.id_by_key(&exe_key).unwrap();
         let linked_maps: Vec<_> = engine.stores.exe_maps.maps_for_exe(exe_id).collect();
         assert_eq!(linked_maps.len(), 1, "only allowed map link should remain");
+    }
+
+    /// 最初の N 回のスキャンだけ失敗する情報源。
+    ///
+    /// 「一時的な失敗」を作るための道具。観測段は tick の中で最初に外部へ触る
+    /// 場所なので、ここを落とせば tick 全体が `Err` になる。
+    struct FlakyScanner {
+        calls: Arc<AtomicU32>,
+        fail_first: u32,
+    }
+
+    impl Scanner for FlakyScanner {
+        fn scan(&mut self, _time: u64, _scan_id: u64) -> Result<Observation, Error> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call < self.fail_first {
+                return Err(Error::Io(std::io::Error::other("transient scan failure")));
+            }
+            Ok(vec![])
+        }
+    }
+
+    /// 保存を常に断る保管庫。DB が書けない状態の真似をする。
+    struct FailingRepo;
+
+    #[async_trait]
+    impl StateRepository for FailingRepo {
+        async fn load(&self) -> Result<StoresSnapshot, Error> {
+            Ok(StoresSnapshot {
+                meta: SnapshotMeta {
+                    schema_version: SNAPSHOT_SCHEMA_VERSION,
+                    app_version: None,
+                    created_at: None,
+                },
+                state: StateSnapshot::default(),
+            })
+        }
+        async fn save(&self, _snapshot: &StoresSnapshot) -> Result<(), Error> {
+            Err(Error::Io(std::io::Error::other("disk is full")))
+        }
+    }
+
+    fn recording_services(
+        scanner: Box<dyn Scanner + Send + Sync>,
+        repo: Box<dyn StateRepository + Send + Sync>,
+    ) -> Services {
+        let hits = Arc::new(AtomicU32::new(0));
+        Services {
+            scanner,
+            admission: Box::new(Recording {
+                id: 1,
+                hits: hits.clone(),
+            }),
+            updater: Box::new(Recording {
+                id: 1,
+                hits: hits.clone(),
+            }),
+            model: Box::new(Recording {
+                id: 1,
+                hits: hits.clone(),
+            }),
+            planner: Box::new(Recording {
+                id: 1,
+                hits: hits.clone(),
+            }),
+            prefetcher: Box::new(Recording {
+                id: 1,
+                hits: hits.clone(),
+            }),
+            repo,
+            clock: Box::new(crate::clock::SystemClock),
+        }
+    }
+
+    /// 一定回数まわしてから停止させる。`run_until` は `&mut self` を取るので、
+    /// エンジンを別タスクに移さず、止める側だけ別タスクにする。
+    async fn run_until_scans(
+        engine: &mut PreloadEngine,
+        control_rx: mpsc::UnboundedReceiver<ControlEvent>,
+        cancel: CancellationToken,
+        calls: &Arc<AtomicU32>,
+        want: u32,
+    ) {
+        let watcher = {
+            let calls = calls.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                for _ in 0..5_000 {
+                    if calls.load(Ordering::SeqCst) >= want {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                cancel.cancel();
+            })
+        };
+        engine
+            .run_until(cancel, control_rx)
+            .await
+            .expect("run_until");
+        watcher.await.expect("watcher");
+    }
+
+    #[tokio::test]
+    async fn a_transient_tick_failure_keeps_the_daemon_running() {
+        // 回帰テスト: 観測の一時失敗でデーモン全体が終了していた。
+        // 失敗は数えて継続し、プロセスは生き続けること。
+        let mut config = Config::default();
+        config.model.cycle = Duration::from_millis(5);
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let services = recording_services(
+            Box::new(FlakyScanner {
+                calls: calls.clone(),
+                fail_first: 3,
+            }),
+            Box::new(NoopRepository),
+        );
+        let mut engine = PreloadEngine::new(config, services).await.expect("engine");
+
+        let (_control_tx, control_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        run_until_scans(&mut engine, control_rx, cancel.clone(), &calls, 8).await;
+
+        assert!(
+            calls.load(Ordering::SeqCst) >= 8,
+            "失敗した後も tick が回り続けること (calls={})",
+            calls.load(Ordering::SeqCst)
+        );
+        let failures = engine.failures();
+        assert_eq!(
+            failures.ticks, 3,
+            "失敗した回数が数えられている {failures:?}"
+        );
+        assert_eq!(failures.consecutive_ticks, 0, "成功で 0 に戻る");
+    }
+
+    #[tokio::test]
+    async fn a_failing_save_keeps_the_daemon_running() {
+        // 回帰テスト: 自動保存と `SaveNow` の失敗でデーモンが終了していた。
+        // 保存が効かないのは痛いが高がってデーモンを止める理由にはならない。
+        let mut config = Config::default();
+        config.model.cycle = Duration::from_millis(5);
+        config.persistence.autosave_interval = Some(Duration::from_secs(1));
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let services = recording_services(
+            Box::new(FlakyScanner {
+                calls: calls.clone(),
+                fail_first: 0,
+            }),
+            Box::new(FailingRepo),
+        );
+        let mut engine = PreloadEngine::new(config, services).await.expect("engine");
+        // 自動保存の締切を過ぎた状態から始める。
+        engine.last_save = Instant::now() - Duration::from_secs(60);
+
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        // select! は準備の揃った枝をランダムに選ぶので、同じ要求を何度か入れる。
+        for _ in 0..3 {
+            control_tx
+                .send(ControlEvent::SaveNow)
+                .expect("control channel");
+        }
+        let cancel = CancellationToken::new();
+        run_until_scans(&mut engine, control_rx, cancel.clone(), &calls, 12).await;
+
+        let failures = engine.failures();
+        assert!(failures.saves >= 1, "自動保存の失敗 {failures:?}");
+        assert!(
+            failures.controls >= 1,
+            "手動保存（制御要求）の失敗 {failures:?}"
+        );
+        assert_eq!(failures.ticks, 0, "tick 自体は成功している {failures:?}");
+    }
+
+    #[tokio::test]
+    async fn a_permanently_failing_tick_does_not_spin_the_cpu() {
+        // 失敗が続くとき、次 tick までの sleep が飛んで熱ループになってはいけない。
+        // `model.cycle` ぶんは待っていること。
+        let mut config = Config::default();
+        config.model.cycle = Duration::from_millis(120);
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let services = recording_services(
+            Box::new(FlakyScanner {
+                calls: calls.clone(),
+                fail_first: u32::MAX,
+            }),
+            Box::new(NoopRepository),
+        );
+        let mut engine = PreloadEngine::new(config, services).await.expect("engine");
+
+        let (_control_tx, control_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        run_until_scans(&mut engine, control_rx, cancel.clone(), &calls, 3).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(engine.failures().consecutive_ticks, 3);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "失敗しても cycle ぶんは寝ること (elapsed={elapsed:?})"
+        );
     }
 }
