@@ -74,7 +74,7 @@ fn a_file_open_observation_does_not_mark_the_exe_running() {
     let exe: Arc<Path> = Arc::from(Path::new("/usr/bin/git"));
     // fanotify は libc を開いたのを見た。ELF なので学習の対象になる。
     let mut libc = MapSegment::new("/usr/lib/libc.so.6", 0, 2_220_400, 10);
-    libc.elf = true;
+    libc.executable = true;
     let observation = vec![
         ObservationEvent::ObsBegin {
             time: 10,
@@ -155,22 +155,22 @@ fn a_procfs_observation_does_mark_the_exe_running() {
     assert!(stores.exes.get(id).unwrap().running);
 }
 
-/// open されただけのファイルは ELF だけを学習する。マップされているファイルは
+/// open されただけのファイルは実行形式だけを学習する。マップされているファイルは
 /// 種類を問わず学習する。
 ///
 /// 再帰 grep 1 回で、検索対象 597 万件が grep の map として入ったことへの対処。
 /// 入力として読まれたファイルは exe から予測できない。
 #[test]
-fn only_elf_is_learned_from_opens_while_mapped_files_are_learned_regardless() {
+fn only_executables_are_learned_from_opens_while_mapped_files_are_learned_regardless() {
     let config = Config::default();
     let policy = DefaultAdmissionPolicy::new(&config);
     let mut updater = DefaultModelUpdater::new(&config);
     let mut stores = Stores::default();
 
     let exe_path: Arc<Path> = Arc::from(Path::new("/usr/bin/app"));
-    let segment = |path: &str, elf: bool| {
+    let segment = |path: &str, executable: bool| {
         let mut map = MapSegment::from_arc(Arc::from(Path::new(path)), 0, config.model.minsize, 0);
-        map.elf = elf;
+        map.executable = executable;
         map
     };
     let seen = |map: MapSegment, origin| ObservationEvent::MapSeen {
@@ -189,7 +189,7 @@ fn only_elf_is_learned_from_opens_while_mapped_files_are_learned_regardless() {
             pid: 1,
             origin: ObservationOrigin::FileOpen,
         },
-        // open された ELF: 学習する（短命なプログラムのライブラリはこれでしか見えない）。
+        // open された実行形式: 学習する（短命なプログラムのライブラリはこれでしか見えない）。
         seen(
             segment("/usr/lib/libplugin.so", true),
             ObservationOrigin::FileOpen,

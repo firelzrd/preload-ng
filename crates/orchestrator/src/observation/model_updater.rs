@@ -33,7 +33,8 @@ pub struct ModelDelta {
     pub period: u64,
     /// 保持期間を過ぎて外れた exe と map の数。
     pub forgotten: Forgotten,
-    /// open されたが ELF でないので学習しなかったファイルの数（`observation::elf`）。
+    /// open されたが実行形式でないので学習しなかったファイルの数
+    /// （`observation::executable`）。
     pub unlearned_opens: usize,
 }
 
@@ -102,15 +103,15 @@ impl ModelUpdater for DefaultModelUpdater {
                         .entry(path.clone())
                         .or_insert_with(|| CandidateExe::new(path.clone(), *pid));
                 }
-                // **open されただけのファイルは ELF だけを学習する。** マップされている
-                // ファイルは種類を問わずプログラムが使う資源だが、open されただけの
-                // ELF でないファイルの大半は入力で、exe からは予測できない
-                // （再帰 grep 1 回で 597 万件入った）。理由は `observation::elf`。
+                // **open されただけのファイルは実行形式だけを学習する。** マップされて
+                // いるファイルは種類を問わずプログラムが使う資源だが、open されただけの
+                // 実行形式でないファイルの大半は入力で、exe からは予測できない
+                // （再帰 grep 1 回で 597 万件入った）。理由と判定は `observation::executable`。
                 //
                 // それ以外は出所を問わない。procfs の「マップされている」も fanotify の
-                // 「開かれた ELF」も、「この exe はこのファイルを使う」という同じ証拠。
+                // 「開かれた実行形式」も、「この exe はこのファイルを使う」という同じ証拠。
                 ObservationEvent::MapSeen { origin, map, .. }
-                    if *origin == ObservationOrigin::FileOpen && !map.elf =>
+                    if *origin == ObservationOrigin::FileOpen && !map.executable =>
                 {
                     unlearned_opens += 1;
                 }

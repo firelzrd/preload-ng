@@ -96,10 +96,10 @@ pub struct Counts {
     /// 保持期間を過ぎて外れた数。増えないなら記帳は伸びる一方になる。
     pub gone_exes: usize,
     pub gone_maps: usize,
-    /// 直近の tick で、open されたが ELF でないので学習しなかったファイルの数。
+    /// 直近の tick で、open されたが実行形式でないので学習しなかったファイルの数。
     ///
     /// 入力として読まれたデータファイル（検索対象、文書、ログ）がここに出る。
-    /// 学習の規則は `observation::elf` を参照。
+    /// 学習の規則は `observation::executable` を参照。
     pub unlearned_opens: usize,
 }
 

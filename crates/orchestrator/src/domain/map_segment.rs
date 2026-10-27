@@ -14,12 +14,13 @@ pub struct MapSegment {
     pub device: u64,
     /// Inode number. 0 = unknown.
     pub inode: u64,
-    /// 先頭が ELF マジック（`\x7fELF`）だと確かめたか。
+    /// 実行形式（ELF、PE/DOS、`.jar`、`.asar`）だと確かめたか。
     ///
     /// 確かめていない（`/proc/[pid]/maps` 由来など）なら `false`。open されただけの
     /// ファイルを学習するかどうかの判定に使う（`DefaultModelUpdater`）。マップされて
-    /// いるファイルは種類を問わず学習するので、procfs 由来では調べない。
-    pub elf: bool,
+    /// いるファイルは種類を問わず学習するので、procfs 由来では調べない。判定の
+    /// 規則は `observation::executable`。
+    pub executable: bool,
 }
 
 impl MapSegment {
@@ -31,7 +32,7 @@ impl MapSegment {
             update_time,
             device: 0,
             inode: 0,
-            elf: false,
+            executable: false,
         }
     }
 
@@ -43,7 +44,7 @@ impl MapSegment {
             update_time,
             device: 0,
             inode: 0,
-            elf: false,
+            executable: false,
         }
     }
 

@@ -31,10 +31,10 @@ pub struct Round {
     pub scan_id: u64,
     pub precision: f32,
     pub recall: f32,
-    /// ELF の open に限った recall。open されただけのファイルは ELF しか学習
-    /// しないので、学習の範囲での的中率はこちら。この欄を持たない古い記録は 0。
+    /// 実行形式の open に限った recall。open されただけのファイルは実行形式しか
+    /// 学習しないので、学習の範囲での的中率はこちら。この欄を持たない古い記録は 0。
     #[serde(default)]
-    pub recall_elf: f32,
+    pub recall_executable: f32,
     pub hits: u64,
     pub prefetched: u64,
     pub covered_opens: u64,
@@ -92,14 +92,14 @@ impl Outcome {
         Some(tail.iter().map(|r| r.recall).sum::<f32>() / tail.len() as f32)
     }
 
-    /// 最後の 1/3 の平均 ELF recall（[`Round::recall_elf`]）。
-    pub fn settled_recall_elf(&self) -> Option<f32> {
+    /// 最後の 1/3 の平均の実行形式 recall（[`Round::recall_executable`]）。
+    pub fn settled_recall_executable(&self) -> Option<f32> {
         if self.rounds.is_empty() {
             return None;
         }
         let start = self.rounds.len() * 2 / 3;
         let tail = &self.rounds[start..];
-        Some(tail.iter().map(|r| r.recall_elf).sum::<f32>() / tail.len() as f32)
+        Some(tail.iter().map(|r| r.recall_executable).sum::<f32>() / tail.len() as f32)
     }
 }
 
@@ -264,7 +264,7 @@ struct SampleAccuracy {
     recall: f32,
     /// 古いデーモンは送らない。
     #[serde(default)]
-    recall_elf: f32,
+    recall_executable: f32,
     hits: u64,
     prefetched: u64,
     covered_opens: u64,
@@ -295,7 +295,7 @@ impl Sample {
             scan_id: self.scan_id,
             precision: self.accuracy.precision,
             recall: self.accuracy.recall,
-            recall_elf: self.accuracy.recall_elf,
+            recall_executable: self.accuracy.recall_executable,
             hits: self.accuracy.hits,
             prefetched: self.accuracy.prefetched,
             covered_opens: self.accuracy.covered_opens,
@@ -330,7 +330,7 @@ pub fn render(outcome: &Outcome) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "{:>5} {:>7} {:>11} {:>9} {:>9} {:>13} {:>15} {:>10} {:>10}\n",
-        "round", "tick", "precision", "recall", "elf", "hits", "covered", "cand", "tick (ms)"
+        "round", "tick", "precision", "recall", "exec", "hits", "covered", "cand", "tick (ms)"
     ));
     out.push_str(&"-".repeat(102));
     out.push('\n');
@@ -342,7 +342,7 @@ pub fn render(outcome: &Outcome) -> String {
             r.scan_id,
             r.precision * 100.0,
             r.recall * 100.0,
-            r.recall_elf * 100.0,
+            r.recall_executable * 100.0,
             r.hits,
             r.prefetched,
             r.covered_opens,
@@ -358,9 +358,9 @@ pub fn render(outcome: &Outcome) -> String {
             settled * 100.0
         ));
     }
-    if let Some(settled) = outcome.settled_recall_elf() {
+    if let Some(settled) = outcome.settled_recall_executable() {
         out.push_str(&format!(
-            "settled ELF recall (last third): {:.1}%\n",
+            "settled executable recall (last third): {:.1}%\n",
             settled * 100.0
         ));
     }
@@ -382,7 +382,7 @@ mod tests {
             scan_id: n as u64,
             precision,
             recall,
-            recall_elf: 0.0,
+            recall_executable: 0.0,
             hits: 1,
             prefetched: 2,
             covered_opens: 3,

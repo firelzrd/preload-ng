@@ -470,7 +470,7 @@ impl PreloadEngine {
             opens.push(crate::metrics::ObservedOpen {
                 path: map.path.clone(),
                 eligible,
-                elf: map.elf,
+                executable: map.executable,
             });
         }
 

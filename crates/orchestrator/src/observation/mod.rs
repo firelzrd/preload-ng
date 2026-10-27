@@ -2,8 +2,8 @@
 
 mod admission;
 mod composite;
-pub(crate) mod elf;
 mod event;
+pub(crate) mod executable;
 pub mod fanotify;
 mod model_updater;
 pub mod plugin;

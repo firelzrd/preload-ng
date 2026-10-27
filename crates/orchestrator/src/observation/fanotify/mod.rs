@@ -158,7 +158,7 @@ impl FanotifyWatcher {
             let mut segment = MapSegment::from_arc(file_path, 0, fm.size, time);
             segment.device = fm.device;
             segment.inode = fm.inode;
-            segment.elf = fm.elf;
+            segment.executable = fm.executable;
             events.push(ObservationEvent::MapSeen {
                 exe_path,
                 map: segment,

@@ -107,9 +107,9 @@ fn populated_snapshot() -> StatusSnapshot {
             covered_opens: 880,
             eligible_opens: 1433,
             // 他のどこにも出ない値にして、表示されたことを確かめられるようにする。
-            recall_elf: 0.871,
-            elf_opens: 412,
-            elf_covered_opens: 359,
+            recall_executable: 0.871,
+            executable_opens: 412,
+            executable_covered_opens: 359,
             // 計画長ベースの名目値と、実読みちベースの実測値をわざと離す。
             // （777 MiB はこのフィクスチャの他のどこにも出ない値にする）
             wasted_bytes: 777 * 1024 * 1024,
@@ -365,14 +365,17 @@ fn recall_shows_the_plan_attributed_share_separately() {
 }
 
 #[test]
-fn recall_shows_the_elf_share_and_unlearned_opens() {
-    // open されただけのファイルは ELF しか学習しない。全 open の recall には当てに
+fn recall_shows_the_executable_share_and_unlearned_opens() {
+    // open されただけのファイルは実行形式しか学習しない。全 open の recall には当てに
     // 行かないデータファイルが外れとして入るので、学習の範囲に限った値を並べ、
     // 学習しなかった open の数も出す。
     let screen = draw(&app_with(populated_snapshot()));
 
-    assert!(screen.contains("elf"), "{screen}");
-    assert!(screen.contains("87.1%"), "ELF に限った recall\n{screen}");
+    assert!(screen.contains("exec"), "{screen}");
+    assert!(
+        screen.contains("87.1%"),
+        "実行形式に限った recall\n{screen}"
+    );
     assert!(screen.contains("unlearned"), "{screen}");
 }
 

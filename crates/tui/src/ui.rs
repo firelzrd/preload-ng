@@ -476,13 +476,13 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
                 format!("{:>6}", format::percent(acc.recall_plan_attributed)),
                 Style::default().fg(quality_color(acc.recall_plan_attributed)),
             ),
-            // open されただけのファイルは ELF しか学習しない。全 open の recall には
+            // open されただけのファイルは実行形式しか学習しない。全 open の recall には
             // 当てに行かないデータファイルが外れとして入るので、学習の範囲に限った
             // 値を並べる。
-            Span::raw("   elf "),
+            Span::raw("   exec "),
             Span::styled(
-                format!("{:>6}", format::percent(acc.recall_elf)),
-                Style::default().fg(quality_color(acc.recall_elf)),
+                format!("{:>6}", format::percent(acc.recall_executable)),
+                Style::default().fg(quality_color(acc.recall_executable)),
             ),
         ])),
         rows[2],
