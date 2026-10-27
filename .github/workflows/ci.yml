@@ -82,10 +82,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Nightly build
-        run: cargo build -p preload-ng --all-features --release
+        # 実在するのは workspace の 5 クレート（cli, config, orchestrator, tui,
+        # xtask）だけ。`-p preload-ng` というクレートは無いので、このジョブは
+        # 毎回ビルドに失敗していた。成果物（デーモンのバイナリ）は `cli` が
+        # 作る `target/release/cli`。
+        run: cargo build --workspace --all-features --release
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v6
         with:
           name: preload-nightly
-          path: target/release/preload-ng
+          path: target/release/cli
