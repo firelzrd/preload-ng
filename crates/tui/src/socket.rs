@@ -117,11 +117,11 @@ impl StatusSource for SocketSource {
                     return Some(snapshot);
                 }
                 Err(err) => {
-                    if let Some(daemon) = reported_version {
-                        if daemon != orchestrator::STATUS_SCHEMA_VERSION {
-                            self.warn_on_schema_mismatch(daemon);
-                            continue;
-                        }
+                    if let Some(daemon) = reported_version
+                        && daemon != orchestrator::STATUS_SCHEMA_VERSION
+                    {
+                        self.warn_on_schema_mismatch(daemon);
+                        continue;
                     }
                     // 1 行壊れていても接続ごと畳む必要はない。次の行を待つ。
                     warn!(?err, "failed to parse status snapshot; skipping line");
