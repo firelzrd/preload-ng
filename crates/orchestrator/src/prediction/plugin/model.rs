@@ -128,6 +128,12 @@ pub struct PluginModel {
     /// 「自分で取りに行かなかった答え」として黙って捨てられる。
     pending: Option<u64>,
     status: PredictorStatus,
+    /// 直前の起動失敗の理由。
+    ///
+    /// 起動は毎 tick 試みるので、毎回 `warn!` すると同じ行でログが埋まる。理由が
+    /// 変わったときだけ `warn!` に出す。`debug!` だけだと、権限の降格に失敗して
+    /// 一度も起動していないことに気づけない。
+    last_spawn_error: Option<String>,
 }
 
 struct RunningPlugin {
@@ -161,6 +167,7 @@ impl PluginModel {
             fallback,
             running: None,
             pending: None,
+            last_spawn_error: None,
         }
     }
 
@@ -185,11 +192,18 @@ impl PluginModel {
             Ok(plugin) => {
                 info!(plugin = %plugin.name, "predictor plugin started");
                 self.running = Some(plugin);
+                self.last_spawn_error = None;
             }
             Err(err) => {
                 // 毎 tick 起動を試みる。バックオフを置かないのは、tick 自体が
                 // 既に間隔（既定 20 秒）を持っているため。
-                debug!(?err, "predictor plugin could not be started");
+                let reason = err.to_string();
+                if self.last_spawn_error.as_deref() == Some(reason.as_str()) {
+                    debug!(%reason, "predictor plugin could not be started");
+                } else {
+                    warn!(%reason, "predictor plugin could not be started; using the built-in predictor");
+                    self.last_spawn_error = Some(reason);
+                }
             }
         }
     }

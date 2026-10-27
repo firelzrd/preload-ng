@@ -220,6 +220,13 @@ pub fn audit_system_unit(unit: &UnitFile) -> Vec<String> {
                 .to_string(),
         );
     }
+    for cap in ["CAP_SETUID", "CAP_SETGID"] {
+        if !caps.iter().any(|c| c == cap) {
+            problems.push(format!(
+                "[Service] CapabilityBoundingSet: {cap} is required for a plugin's `user =` to drop privileges before exec; without it such a plugin never starts"
+            ));
+        }
+    }
     if caps.iter().any(|c| c == "CAP_FANOTIFY_ACCESS_PERMISSIONS") {
         problems.push(
             "[Service] CapabilityBoundingSet: CAP_FANOTIFY_ACCESS_PERMISSIONS is not needed (no FAN_CLASS_PERM, FAN_REPORT_FID or FAN_RENAME in observation/fanotify/)"

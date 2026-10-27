@@ -177,7 +177,9 @@ user = "nobody"
 - `command` — absolute path.
 - `user` — optional. Drops to that user before `exec`. If the name cannot be
   resolved the plugin is **not started**: running it as root anyway would be the
-  opposite of what the setting asks for.
+  opposite of what the setting asks for. Dropping needs `CAP_SETUID` and
+  `CAP_SETGID`; the packaged system unit grants both. A user service cannot
+  switch users, so leave `user` out there: the plugin already runs as you.
 
 Plugins are peers of the built-in sources, so this is a valid configuration:
 

@@ -136,6 +136,9 @@ fn system_unit_keeps_the_capabilities_fanotify_needs() {
         "CAP_FOWNER",
         "CAP_SYS_PTRACE",
         "CAP_DAC_OVERRIDE",
+        // A plugin's `user =` drops privileges in the child before exec.
+        "CAP_SETUID",
+        "CAP_SETGID",
     ] {
         assert!(caps.iter().any(|c| c == cap), "{cap} missing: {caps:?}");
     }

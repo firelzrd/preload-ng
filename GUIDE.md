@@ -226,7 +226,9 @@ user = "nobody"
 - `user`: optional. Drop to this user before `exec`. preload-ng runs as root
   with `CAP_SYS_ADMIN`; a plugin that does not need that should not have it. If
   the name cannot be resolved the plugin is not started, rather than running
-  with privileges the configuration asked to give up.
+  with privileges the configuration asked to give up. Switching users needs
+  `CAP_SETUID` and `CAP_SETGID`, which the packaged system unit grants; under
+  the user service leave `user` out.
 
 A plugin is a peer of the built-in sources, not an addition to them, so running
 only a plugin is a valid configuration:

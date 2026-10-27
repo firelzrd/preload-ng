@@ -143,7 +143,11 @@ keeps the learned database unreadable by other accounts.
 non-owned file is EPERM — measured recall 0.3% → 28.6%),
 `CAP_SYS_PTRACE` (`/proc/<pid>/exe` readlink and `/proc/<pid>/maps` of other
 users under `PTRACE_MODE_READ_FSCREDS`, `observation/procfs_source.rs:31,248`),
-`CAP_DAC_OVERRIDE` + `CAP_DAC_READ_SEARCH` (warming other users' 0600 files).
+`CAP_DAC_OVERRIDE` + `CAP_DAC_READ_SEARCH` (warming other users' 0600 files),
+`CAP_SETUID` + `CAP_SETGID` (a plugin's `user =`: the child calls
+setgid/setgroups/setuid before exec, which is EPERM without them, so the plugin
+never starts; after the drop to a non-zero uid the plugin holds no
+capabilities).
 `CAP_FANOTIFY_ACCESS_PERMISSIONS` is not granted: the code uses no
 `FAN_CLASS_PERM`, `FAN_REPORT_FID` or `FAN_RENAME`.
 
@@ -167,6 +171,8 @@ into `$XDG_CONFIG_HOME/systemd/user`, started with `systemctl --user`.
 * It has no capabilities, so `fanotify_init` is refused: the daemon logs
   `fanotify init failed (need CAP_SYS_ADMIN)` and runs on the procfs scanner
   alone. Coverage is narrower. That is expected, not a failure.
+* For the same reason a plugin's `user =` cannot take effect: switching users
+  needs `CAP_SETUID`/`CAP_SETGID`. Leave it out; the plugin runs as you.
 * `StateDirectory=` is not available to a user unit on systemd 249 (it appeared
   for user units in systemd 254). The state path is therefore the daemon's own
   resolution, `XDG_CACHE_HOME` then `HOME/.cache`, so the unit sets
