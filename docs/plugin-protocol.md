@@ -268,7 +268,8 @@ previous tick — has the next tick skipped rather than queued.
 ```json
 {"type":"tick","scan_id":42,"model_time":840,"cycle_secs":20,
  "running":["/usr/bin/vim"],"started":["/usr/bin/vim"],
- "stopped":["/usr/bin/git"],"new_exes":["/usr/bin/node"]}
+ "stopped":["/usr/bin/git"],"new_exes":["/usr/bin/node"],
+ "seen":["/usr/bin/vim","/usr/bin/git"]}
 ```
 
 - `scan_id` -- echo this back. See below.
@@ -277,6 +278,12 @@ previous tick — has the next tick skipped rather than queued.
   it left off.
 - `running` -- everything running right now.
 - `started` / `stopped` / `new_exes` -- what changed this cycle.
+- `seen` -- every program any source observed this cycle, running or not.
+  `running` and `started` come from `/proc` alone, so a program fanotify saw
+  for a few milliseconds (`git --version`) appears only here. Use
+  `running` + `seen` as "in use". Added after the first release of the
+  protocol: older daemons omit it, so treat a missing `seen` as empty. Ignore
+  fields you do not know; more may be added the same way.
 
 Only the delta is sent. The full model is far too large to ship every cycle
 (13693 mapped files on the machine this was developed on), so a plugin
@@ -360,3 +367,11 @@ reading another model's rows would silently produce wrong numbers.
 `examples/plugins/recency.py` scores by how recently a program last ran,
 halving every 30 minutes of model time. It is deliberately weak: it exists as a
 floor to measure the Markov chain against.
+
+`examples/plugins/delta.py` learns, with the delta rule, which programs come
+into use next from the set in use now (numpy). `--record PATH` saves the tick
+stream, and `examples/plugins/replay.py PATH` compares recency and delta on it
+offline, by the rank each gave to the programs that actually came into use.
+`cargo xtask bench accuracy --predictor PATH [--predictor-arg ARG]...` runs the
+benchmark with a plugin, and notes it if the daemon fell back to the built-in
+predictor during the run.
