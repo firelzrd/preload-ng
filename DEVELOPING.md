@@ -64,10 +64,11 @@ for this reason: `/proc/[pid]/maps` means "currently mapped", fanotify means
 credit preload-ng for the maps of processes that were already running.
 
 The origin also decides what is learned. `DefaultModelUpdater` learns every
-mapped file but, of opened files, only those whose first four bytes are the ELF
-magic (`MapSegment::elf`, set by `FanotifySource` from the event's descriptor
-and by `PluginSource` for `file_open` plugins). The reasoning is in
-`observation/elf.rs` and the ADR addendum *Learn Code From Opens, Not Input*.
+mapped file but, of opened files, only executable formats: ELF and MZ (PE/DOS)
+by magic, `.jar` and `.asar` by name (`MapSegment::executable`, set by
+`FanotifySource` from the event's descriptor and by `PluginSource` for
+`file_open` plugins). The reasoning is in `observation/executable.rs` and the
+ADR addendum *Learn Code From Opens, Not Input*.
 
 ### Runtime control (signals)
 

@@ -111,14 +111,14 @@ every event it sends. **There is no default, deliberately.**
 
 | `origin` | Meaning | Effect |
 |---|---|---|
-| `file_open` | "this file was just opened" | Only ELF files are learned (the daemon reads the first four bytes); every open counts towards preload-ng's own hit-rate measurement |
+| `file_open` | "this file was just opened" | Only executable formats are learned (ELF and PE/DOS by their magic, `.jar` and `.asar` by name; the daemon checks); every open counts towards preload-ng's own hit-rate measurement |
 | `proc_maps` | "this file is currently mapped" | Feeds the model whatever the file type; not used to confirm a hit |
 
 Declaring `file_open` when you are not observing opens silently inflates the
 precision preload-ng reports about itself. If you are reporting a standing set
 of files rather than observed opens, say `proc_maps`.
 
-Opened files that are not ELF are not learned, because what a program opens
+Opened files that are not an executable format are not learned, because what a program opens
 besides its own code is mostly input — what it was asked to read — and cannot
 be predicted from the program. Mapped files are a program's own resources and
 are learned regardless of type.

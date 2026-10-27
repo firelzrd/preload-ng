@@ -369,17 +369,43 @@ Decision:
 - **Mapped files are learned whatever their type.** A mapping is a resource the
   program chose (fonts, icon caches, `locale-archive`), and the address space
   bounds how many there can be.
-- **Opened files are learned only if they are ELF**: executables, shared and
-  `dlopen`ed libraries. fanotify is still needed for these, because a
-  short-lived program's libraries are invisible to a 20-second `/proc` scan.
-  The check reads four bytes from the descriptor fanotify hands over, so it
-  inspects the opened object itself, costs no extra open, and hits the page
-  cache.
+- **Opened files are learned only if they are an executable format**, judged
+  by the mark the loader itself uses:
+
+  | Format | Loader | Mark |
+  |---|---|---|
+  | ELF | kernel, `ld.so` | magic `\x7fELF` |
+  | MZ (PE and DOS) | Wine/Proton, .NET | magic `MZ` |
+  | `.jar` | JVM, which picks its class path by name | extension |
+  | `.asar` | Electron, which looks for `resources/app.asar` | extension |
+
+  fanotify is needed for all of these. A short-lived program's libraries are
+  invisible to a 20-second `/proc` scan; the JVM and Electron read their
+  archives rather than map them; and Wine maps only the first 4 KiB of a PE
+  whose sections are not page-aligned (most third-party applications and
+  games) and reads the rest into anonymous memory. Measured: Wine's own DLLs
+  were mapped whole (70 of 75 files), while a 2 MB `MediaCoder.exe` showed a
+  single 4096-byte mapping. Under an ELF-only rule a Proton game's code would
+  never be learned. The magic is read from the descriptor fanotify hands over,
+  so it inspects the opened object itself, costs no extra open, and hits the
+  page cache. `.jar` is judged by name because its ZIP magic is shared with
+  `.docx` and `.epub`.
+
+  Not included: `.py`, `.pyc`, `.js`, `.class`. Their loaders also choose by
+  name, but they are mostly read by a shared interpreter according to its
+  arguments, which the executable does not predict (`python3.10` alone had
+  19,289 maps). A shared JVM (`/usr/bin/java`) has the same weakness for
+  `.jar`; most Java applications bundle their own runtime (JDownloader's is
+  `~/.local/opt/jd2/jre/bin/java`), and every Electron application does, so
+  there the executable identifies the application.
 - fanotify still reports every open for the accuracy metric. `recall` keeps its
-  definition; `recall_elf` restricts the denominator to ELF opens so the
-  model's own range can be compared across versions.
+  definition; `recall_executable` restricts the denominator to opens of
+  executable formats so the model's own range can be compared across
+  versions.
 
 Cost: resources a program reads with `read()` rather than mapping (individual
-PNG/SVG icons, theme CSS, config files) are no longer prefetched, and
-interpreted programs' modules (`.py`, `.js`) were never predictable from the
-interpreter's executable to begin with.
+PNG/SVG icons, theme CSS, config files, game assets) are no longer prefetched.
+A scanner that reads executables as input (a recursive grep over build
+directories) still teaches the model those files: about 0.3% of grep's 5.97M
+were ELF. That is bounded by the number of executables on disk, not by the
+number of files.
