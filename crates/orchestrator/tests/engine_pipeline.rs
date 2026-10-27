@@ -199,9 +199,16 @@ async fn engine_tick_flows_through_pipeline() {
 
 #[tokio::test]
 async fn engine_persists_and_loads_state() {
-    let exe_path: Arc<Path> = Arc::from(Path::new("/test/exe"));
-    let map_a: Arc<Path> = Arc::from(Path::new("/test/map-a"));
-    let map_b: Arc<Path> = Arc::from(Path::new("/test/map-b"));
+    // 起動時の prune（`PreloadEngine::load` 内の `prune_missing`）は、ディスクから
+    // 消えた exe / map を記帳から外す。このテストは「保存→再読込で残るもの」を
+    // 見るので、パスは実在させる。実在しないパスの扱いは `tests/startup_prune.rs`。
+    let dir = tempdir().unwrap();
+    let exe_path: Arc<Path> = Arc::from(dir.path().join("exe").as_path());
+    let map_a: Arc<Path> = Arc::from(dir.path().join("map-a").as_path());
+    let map_b: Arc<Path> = Arc::from(dir.path().join("map-b").as_path());
+    for path in [&exe_path, &map_a, &map_b] {
+        std::fs::write(path, "not really an executable").unwrap();
+    }
 
     let observation = vec![
         ObservationEvent::ObsBegin {
@@ -232,11 +239,10 @@ async fn engine_persists_and_loads_state() {
 
     let mut config = Config::default();
     config.model.minsize = 1;
-    config.system.exeprefix = vec!["!/".into(), "/test/".into()];
-    config.system.mapprefix = vec!["!/".into(), "/test/".into()];
+    config.system.exeprefix = vec!["!/".into(), dir.path().to_string_lossy().into_owned()];
+    config.system.mapprefix = vec!["!/".into(), dir.path().to_string_lossy().into_owned()];
     config.system.dopredict = false;
 
-    let dir = tempdir().unwrap();
     let db_path = dir.path().join("state.db");
     let repo = SqliteRepository::new(db_path.clone()).await.unwrap();
 

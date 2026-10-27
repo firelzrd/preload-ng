@@ -17,6 +17,8 @@ use crate::status::{
 };
 use crate::stores::Stores;
 use config::Config;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -40,6 +42,23 @@ pub struct ReloadBundle {
     pub model: Box<dyn PredictionModel + Send>,
     pub planner: Box<dyn PrefetchPlanner + Send + Sync>,
     pub prefetcher: Box<dyn Prefetcher + Send + Sync>,
+}
+
+/// 起動時 prune が消したものの要約。件数と、`info!` に出す例（先頭 5 件）。
+///
+/// 全件は `debug!` に出してある。info レベルの journald には例だけ出し、
+/// 必要なら `-v` で全パスを追えるようにする。
+struct StartupPrune {
+    maps: usize,
+    exes: usize,
+    example_maps: Vec<Arc<Path>>,
+    example_exes: Vec<Arc<Path>>,
+}
+
+impl StartupPrune {
+    fn is_empty(&self) -> bool {
+        self.maps == 0 && self.exes == 0
+    }
 }
 
 pub enum ControlEvent {
@@ -142,6 +161,19 @@ impl PreloadEngine {
             );
         }
 
+        // 存在チェックによる prune。プレフィックスの purge が「設定で禁じたもの」を
+        // 消すだけで、ディスク上の実在を一切見ないのは承知の上で、こちらは逆をやる。
+        let pruned = Self::prune_missing(&mut stores);
+        if !pruned.is_empty() {
+            info!(
+                example_maps = ?pruned.example_maps,
+                example_exes = ?pruned.example_exes,
+                "startup prune: removed {} maps, {} exes (ENOENT/ENOTDIR)",
+                pruned.maps,
+                pruned.exes
+            );
+        }
+
         // exe の集合が確定してから復元する。モデルの行はパスで exe を指すので、
         // 引き当てられない行はここで落ちる。
         services.model.load_state(model_state, &stores);
@@ -159,6 +191,96 @@ impl PreloadEngine {
             prefetch_all_failed: false,
             failures: RuntimeFailures::default(),
         })
+    }
+
+    /// `fs::metadata` が **ENOENT / ENOTDIR** を返したときだけ true。
+    ///
+    /// `Path::exists()` は EACCES・ESTALE・ETIMEDOUT でも false を返す。パーミッションが
+    /// 無くて stat できないだけの実在パス（cifs の `/nas`、autofs、後から mount される
+    /// 外付け）を記帳から落とすと、その起動で学習ごと失う。エラー kind を見て
+    /// **本当に無いと分かったものだけ**消す。`tick` 内の ENOENT purge は
+    /// `Path::exists()` を使っているが、あれは prefetch の計画に載った map だけの
+    /// 話なので、ここで同じ実装を踏襲しない。
+    fn gone_from_disk(path: &Path) -> bool {
+        match std::fs::metadata(path) {
+            Ok(_) => false,
+            // ENOTDIR は経路の途中がディレクトリではなかった場合。やはり使えない。
+            Err(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        }
+    }
+
+    /// 起動時に、ディスクから消えた exe と map を記帳から外す。
+    ///
+    /// 実行中の掃除（`tick` の ENOENT purge）は **prefetch の計画に載った map だけ**が
+    /// 対象で、計画はメモリ予算が律速でスコア上位が先に並ぶ。ステールなパスはスコア
+    /// 最下位に固まるため計画に載らず、ENOENT を観測する機会そのものが無く、
+    /// retention（既定 30 モデル日）も発動しない。実測で maps 74189 行のうち 9100 行
+    /// （12.3%）・exes 489 件のうち 23 件が実体のないパスとして残り、4.5 時間で 544 件
+    /// 中 6 件しか減らなかった。残った行は保存のたびに全 DELETE + 全 INSERT
+    /// （`SqliteRepository::save_snapshot`）で 104 MB の DB を書き直させ続ける。
+    ///
+    /// **flatpak の名前空間パス（`/app/*` など）を消すことがこの修正の目的。**
+    /// `/app/discord/Discord` は host 上に存在しないが flatpak 内プロセスの
+    /// `/proc/<pid>/maps` に載る（procfs は `(deleted)` を除外するが名前空間パスは
+    /// 除外しない）。デーモンは毎 tick 観測するのに stat は ENOENT、という
+    /// 「永久 ENOENT クラス」で、実測 135 件（`~/.var/app/*` 109 件、flatpak runtime
+    /// 30 件）が残っていた。消えても次の tick で再観測されるので実害は無く、
+    /// 消えないことのほうが高い（DB 肥大と学習ノイズ）。
+    ///
+    /// exe を消すと `exe_maps` の辺も外れる（`ExeMapIndex::remove_exe`）。参照ゼロに
+    /// なった map はここでは消さない — 毎 tick の `Stores::forget_stale` が「参照が
+    /// 無い map は時刻に関係なく」外すので、そこが仕事場として正しい。
+    ///
+    /// 安全側への寄せ方として「prune 前に一度 save する」は採らなかった。save は
+    /// 全 DELETE + 全 INSERT（実測 104 MB）を起動のたびに足すだけで**戻し先にならない**
+    /// （次の autosave が同じファイルを上書く）。prune は `load` の中 = 最初の保存
+    /// より前でしか起きないので、起動途中で死ねば DB は無傷のまま残る。代わりに
+    /// **消したものをログに残す**: 件数と例を `info!`（既定の journald に出る）、
+    /// 全件を `debug!`。誤 prune の疑い（起動時にまだ mount が上がっていない等）は
+    /// journald を読めば追跡できる。
+    fn prune_missing(stores: &mut Stores) -> StartupPrune {
+        let dead_maps: Vec<_> = stores
+            .maps
+            .iter()
+            .filter(|(_, map)| Self::gone_from_disk(&map.path))
+            .map(|(_, map)| map.key())
+            .collect();
+        for key in &dead_maps {
+            debug!(path = %key.path.display(), "startup prune: map is gone from disk");
+            stores.remove_map_by_key(key);
+        }
+
+        let dead_exes: Vec<_> = stores
+            .exes
+            .iter()
+            .filter(|(_, exe)| Self::gone_from_disk(exe.key.path()))
+            .map(|(_, exe)| exe.key.clone())
+            .collect();
+        for key in &dead_exes {
+            debug!(path = %key.path().display(), "startup prune: exe is gone from disk");
+            if let Some(id) = stores.exes.id_by_key(key) {
+                stores.exe_maps.remove_exe(id);
+                stores.exes.remove(id);
+            }
+        }
+
+        StartupPrune {
+            maps: dead_maps.len(),
+            exes: dead_exes.len(),
+            example_maps: dead_maps
+                .iter()
+                .take(5)
+                .map(|key| key.path.clone())
+                .collect(),
+            example_exes: dead_exes
+                .iter()
+                .take(5)
+                .map(|key| key.arc_path().clone())
+                .collect(),
+        }
     }
 
     /// Execute a single scan/update/predict/prefetch cycle without sleeping.
@@ -1181,16 +1303,23 @@ mod tests {
         )
     }
 
-    /// An admission policy that denies maps under `/tmp/`.
+    /// 指定ディレクトリ配下の map を拒否する受け入れ方針。
+    ///
+    /// 以前は「`/tmp/` 配下を拒否」だった。起動時の prune（`PreloadEngine::prune_missing`）
+    /// が実在しないパスを記帳から外すので、テストの exe / map は実在させないといけない。
+    /// tempdir は `/tmp` の下なので、`/tmp` 拒否のままだと「policy で消えた」のか
+    /// 「prune で消えた」のか区別できない。
     #[derive(Debug)]
-    struct DenyTmpPolicy;
+    struct DenyUnder {
+        denied: std::path::PathBuf,
+    }
 
-    impl AdmissionPolicy for DenyTmpPolicy {
+    impl AdmissionPolicy for DenyUnder {
         fn allow_exe(&self, _path: &Path) -> bool {
             true
         }
         fn allow_map(&self, path: &Path) -> bool {
-            !path.starts_with("/tmp/")
+            !path.starts_with(&self.denied)
         }
         fn decide(&self, _candidate: &CandidateExe) -> AdmissionDecision {
             AdmissionDecision::Accept {
@@ -1220,6 +1349,18 @@ mod tests {
             StateSnapshot, StoresSnapshot,
         };
 
+        // 起動時の prune は実在するパスだけを残すので、このテストの exe / map も
+        // 実在させる。実在しないパスは prune の対象で、policy のせいではない。
+        let dir = tempfile::tempdir().expect("tempdir");
+        let denied_dir = dir.path().join("denied");
+        std::fs::create_dir_all(&denied_dir).expect("denied dir");
+        let exe_path = dir.path().join("app");
+        let allowed_path = dir.path().join("lib.so");
+        let denied_path = denied_dir.join("cache.so");
+        for path in [&exe_path, &allowed_path, &denied_path] {
+            std::fs::write(path, b"not really an executable").expect("seed file");
+        }
+
         let snapshot = StoresSnapshot {
             meta: SnapshotMeta {
                 schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -1230,19 +1371,19 @@ mod tests {
                 model_time: 100,
                 last_accounting_time: 100,
                 exes: vec![ExeRecord {
-                    path: "/usr/bin/app".into(),
+                    path: exe_path.clone(),
                     total_running_time: 10,
                     last_seen_time: Some(100),
                 }],
                 maps: vec![
                     MapRecord {
-                        path: "/usr/lib/lib.so".into(),
+                        path: allowed_path.clone(),
                         offset: 0,
                         length: 4096,
                         update_time: 100,
                     },
                     MapRecord {
-                        path: "/tmp/cache.so".into(),
+                        path: denied_path.clone(),
                         offset: 0,
                         length: 4096,
                         update_time: 100,
@@ -1250,12 +1391,12 @@ mod tests {
                 ],
                 exe_maps: vec![
                     ExeMapRecord {
-                        exe_path: "/usr/bin/app".into(),
-                        map_key: MapKey::new("/usr/lib/lib.so", 0, 4096),
+                        exe_path: exe_path.clone(),
+                        map_key: MapKey::new(allowed_path.clone(), 0, 4096),
                     },
                     ExeMapRecord {
-                        exe_path: "/usr/bin/app".into(),
-                        map_key: MapKey::new("/tmp/cache.so", 0, 4096),
+                        exe_path: exe_path.clone(),
+                        map_key: MapKey::new(denied_path.clone(), 0, 4096),
                     },
                 ],
                 model: ModelState::default(),
@@ -1266,7 +1407,9 @@ mod tests {
         let config = Config::default();
         let services = Services {
             scanner: Box::new(StaticScanner),
-            admission: Box::new(DenyTmpPolicy),
+            admission: Box::new(DenyUnder {
+                denied: denied_dir.clone(),
+            }),
             updater: Box::new(Recording {
                 id: 1,
                 hits: hits.clone(),
@@ -1291,24 +1434,24 @@ mod tests {
             .await
             .expect("load should succeed");
 
-        let map_paths: HashSet<_> = engine
+        let map_paths: HashSet<PathBuf> = engine
             .stores
             .maps
             .iter()
-            .map(|(_, m)| m.path.clone())
+            .map(|(_, m)| PathBuf::from(m.path.as_ref()))
             .collect();
 
         assert!(
-            map_paths.contains(std::path::Path::new("/usr/lib/lib.so")),
+            map_paths.contains(&allowed_path),
             "allowed map should be retained"
         );
         assert!(
-            !map_paths.contains(std::path::Path::new("/tmp/cache.so")),
+            !map_paths.contains(&denied_path),
             "denied map should be purged"
         );
 
         // Verify the exe-map link for the denied map was also cleaned up.
-        let exe_key = ExeKey::new("/usr/bin/app");
+        let exe_key = ExeKey::new(exe_path.clone());
         let exe_id = engine.stores.exes.id_by_key(&exe_key).unwrap();
         let linked_maps: Vec<_> = engine.stores.exe_maps.maps_for_exe(exe_id).collect();
         assert_eq!(linked_maps.len(), 1, "only allowed map link should remain");
@@ -1622,13 +1765,22 @@ mod tests {
         // 学習済みの DB を作る。辺は 3 本、指す exe は 4 つ実在させる。
         // 復元側はモデルの行をパスで exe に引き当てるので、引けない行は捨てられる。
         let seeded = 3usize;
+        // exe は実在するパスにする。起動時の prune（`PreloadEngine::prune_missing`）が
+        // ENOENT の exe を記帳から外すと、モデルの行は引き当て先を失って消える。
+        // それは正しい挙動だが、このテストが測るのはリロードでの消失のほう。
+        let exe_paths: Vec<PathBuf> = (0..4).map(|i| dir.path().join(format!("exe{i}"))).collect();
+        for path in &exe_paths {
+            std::fs::write(path, "#!/bin/sh\n").expect("seed exe file");
+        }
         let seed = {
             // 空のモデルに名乗らせて、名前と版を借りる（テストから定数を触らない）。
             let probe = MarkovModel::new(&config).save_state(&Stores::default());
-            let exes = (0..4)
-                .map(|i| ExeRecord {
-                    path: PathBuf::from(format!("/usr/bin/exe{i}")),
-                    total_running_time: 10 * i,
+            let exes = exe_paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| ExeRecord {
+                    path: path.clone(),
+                    total_running_time: 10 * i as u64,
                     last_seen_time: Some(1_000),
                 })
                 .collect();
@@ -1636,10 +1788,7 @@ mod tests {
             // 形が違えばモデルが行を捨てるので、下の `before` の検査で分かる。
             let rows = (0..seeded)
                 .map(|i| ModelRow {
-                    keys: vec![
-                        PathBuf::from(format!("/usr/bin/exe{i}")),
-                        PathBuf::from(format!("/usr/bin/exe{}", i + 1)),
-                    ],
+                    keys: vec![exe_paths[i].clone(), exe_paths[i + 1].clone()],
                     values: vec![0.5; 21],
                 })
                 .collect();

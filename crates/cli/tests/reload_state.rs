@@ -20,7 +20,7 @@ use orchestrator::persistence::{
 };
 use orchestrator::prediction::{MarkovModel, ModelRow, ModelState, PredictionModel};
 use orchestrator::stores::Stores;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -66,10 +66,20 @@ async fn seed(db: &Path) -> usize {
         .expect("clock")
         .as_secs();
 
-    let exes: Vec<ExeRecord> = (0..4)
-        .map(|i| ExeRecord {
-            path: Path::new(&format!("/usr/bin/exe{i}")).to_path_buf(),
-            total_running_time: 10 * i,
+    // exe は実在するパスにする。起動時の prune（`PreloadEngine::prune_missing`）が
+    // ENOENT の exe を記帳から外すと、モデルの行は引き当て先を失って消える。
+    // DB の隣に空ファイルを作っておけば、prune は何も消さない。
+    let dir = db.parent().expect("db sits in a directory");
+    let exe_paths: Vec<PathBuf> = (0..4).map(|i| dir.join(format!("exe{i}"))).collect();
+    for path in &exe_paths {
+        std::fs::write(path, "#!/bin/sh\n").expect("seed exe file");
+    }
+    let exes: Vec<ExeRecord> = exe_paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| ExeRecord {
+            path: path.clone(),
+            total_running_time: 10 * i as u64,
             last_seen_time: Some(now),
         })
         .collect();
@@ -77,10 +87,7 @@ async fn seed(db: &Path) -> usize {
     // 形が合わないとモデルが行を捨てるので、下の基準値の検査で分かる。
     let rows: Vec<ModelRow> = (0..3)
         .map(|i| ModelRow {
-            keys: vec![
-                Path::new(&format!("/usr/bin/exe{i}")).to_path_buf(),
-                Path::new(&format!("/usr/bin/exe{}", i + 1)).to_path_buf(),
-            ],
+            keys: vec![exe_paths[i].clone(), exe_paths[i + 1].clone()],
             values: marked_values(),
         })
         .collect();
