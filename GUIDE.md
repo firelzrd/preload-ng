@@ -165,6 +165,33 @@ All values are in seconds unless noted.
   executables).
 - `half_life`: Optional decay half-life. If set, it overrides `decay`.
 - `decay`: Decay factor for exponential smoothing (ignored if `half_life` is set).
+- `kind`: Which built-in model predicts: `markov` (default) or `delta`. It is
+  also the fallback of a `[system.predictor]` plugin. The models store their
+  state under their own names, so switching starts the new one from nothing;
+  the other model's rows are moved aside at startup, not read as its own.
+
+`markov` keeps, for every pair of recently active programs, a Markov chain over
+whether each of the two is running. `delta` learns one linear map from the set
+of programs in use (running, or seen by any source this cycle) to the programs
+that come into use next cycle, with the delta rule: each cycle the prediction
+error is shared by the programs that were in use. Because it adds the error,
+not the co-occurrence, an estimate settles at a probability and never climbs
+towards 1; because the error is shared, two programs that predict the same
+thing do not count the same evidence twice. It is linear, so "C follows only
+when A and B are both in use" is out of its reach (as it is of the pairwise
+chains).
+
+### `[model.delta]`
+
+- `memory`: How much of a program's in-use time its evidence spans once the
+  program is in common use (default 604800, 7 days). Each program learns with
+  step `max(1/n, cycle/memory)`, where `n` counts the cycles it was in use, so
+  until it has been in use for `memory` it averages everything seen, and after
+  that older evidence fades with a half-life of about 0.69 × `memory`. Only
+  time in use counts: nothing fades while a program is unused or the machine is
+  off. With the default only programs in near constant use (a desktop shell, a
+  browser open all day) ever reach the floor. `0` averages forever, which stops
+  those programs following a change of habit.
 
 ### `[model.memory]`
 
@@ -254,8 +281,8 @@ rejected data shows up as a number rather than as silence.
 
 ### `[system.predictor]`
 
-An external predictor plugin, replacing the built-in Markov model. Singular:
-only one predictor runs.
+An external predictor plugin, replacing the built-in model (`model.kind`).
+Singular: only one predictor runs.
 
 ```toml
 [system.predictor]
