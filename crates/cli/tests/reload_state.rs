@@ -66,9 +66,9 @@ async fn seed(db: &Path) -> usize {
         .expect("clock")
         .as_secs();
 
-    // exe は実在するパスにする。起動時の prune（`PreloadEngine::prune_missing`）が
-    // ENOENT の exe を記帳から外すと、モデルの行は引き当て先を失って消える。
-    // DB の隣に空ファイルを作っておけば、prune は何も消さない。
+    // exe は実在するパスにしておく。起動時の prune（`PreloadEngine::prune_missing`）は
+    // map しか消さないが、モデルの行は exe をパスで指すので、実在させておけば
+    // どの経路でも引き当てが外れない。DB の隣に空ファイルを作っておけば安心。
     let dir = db.parent().expect("db sits in a directory");
     let exe_paths: Vec<PathBuf> = (0..4).map(|i| dir.join(format!("exe{i}"))).collect();
     for path in &exe_paths {

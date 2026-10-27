@@ -48,16 +48,17 @@ pub struct ReloadBundle {
 ///
 /// 全件は `debug!` に出してある。info レベルの journald には例だけ出し、
 /// 必要なら `-v` で全パスを追えるようにする。
+///
+/// exe は数えない。[`PreloadEngine::prune_missing`] は map しか消さないため、
+/// 記録すべき exe は常に 0 になる。
 struct StartupPrune {
     maps: usize,
-    exes: usize,
     example_maps: Vec<Arc<Path>>,
-    example_exes: Vec<Arc<Path>>,
 }
 
 impl StartupPrune {
     fn is_empty(&self) -> bool {
-        self.maps == 0 && self.exes == 0
+        self.maps == 0
     }
 }
 
@@ -167,10 +168,8 @@ impl PreloadEngine {
         if !pruned.is_empty() {
             info!(
                 example_maps = ?pruned.example_maps,
-                example_exes = ?pruned.example_exes,
-                "startup prune: removed {} maps, {} exes (ENOENT/ENOTDIR)",
-                pruned.maps,
-                pruned.exes
+                "startup prune: removed {} maps (ENOENT/ENOTDIR); exes are kept on purpose",
+                pruned.maps
             );
         }
 
@@ -212,27 +211,48 @@ impl PreloadEngine {
         }
     }
 
-    /// 起動時に、ディスクから消えた exe と map を記帳から外す。
+    /// 起動時に、ディスクから消えた **map だけ**を記帳から外す。
     ///
     /// 実行中の掃除（`tick` の ENOENT purge）は **prefetch の計画に載った map だけ**が
     /// 対象で、計画はメモリ予算が律速でスコア上位が先に並ぶ。ステールなパスはスコア
     /// 最下位に固まるため計画に載らず、ENOENT を観測する機会そのものが無く、
     /// retention（既定 30 モデル日）も発動しない。実測で maps 74189 行のうち 9100 行
-    /// （12.3%）・exes 489 件のうち 23 件が実体のないパスとして残り、4.5 時間で 544 件
-    /// 中 6 件しか減らなかった。残った行は保存のたびに全 DELETE + 全 INSERT
-    /// （`SqliteRepository::save_snapshot`）で 104 MB の DB を書き直させ続ける。
+    /// （12.3%）が実体のないパスとして残り、4.5 時間で 544 件中 6 件しか減らなかった。
+    /// 残った行は保存のたびに全 DELETE + 全 INSERT（`SqliteRepository::save_snapshot`）で
+    /// 104 MB の DB を書き直させ続ける。
     ///
     /// **flatpak の名前空間パス（`/app/*` など）を消すことがこの修正の目的。**
     /// `/app/discord/Discord` は host 上に存在しないが flatpak 内プロセスの
     /// `/proc/<pid>/maps` に載る（procfs は `(deleted)` を除外するが名前空間パスは
     /// 除外しない）。デーモンは毎 tick 観測するのに stat は ENOENT、という
     /// 「永久 ENOENT クラス」で、実測 135 件（`~/.var/app/*` 109 件、flatpak runtime
-    /// 30 件）が残っていた。消えても次の tick で再観測されるので実害は無く、
-    /// 消えないことのほうが高い（DB 肥大と学習ノイズ）。
+    /// 30 件）が残っていた。map を消して学習の損得は無い。`exe_maps` は辺が張られた
+    /// 事実だけで、重みも時刻も持たない。しかも `/app/*` は host 名前空間から
+    /// `File::open` できない（`prefetch::executor::open_for_prefetch` は host 側で
+    /// 開く）ので、候補に残っても prefetch は 1 バイトも読めない。
     ///
-    /// exe を消すと `exe_maps` の辺も外れる（`ExeMapIndex::remove_exe`）。参照ゼロに
-    /// なった map はここでは消さない — 毎 tick の `Stores::forget_stale` が「参照が
-    /// 無い map は時刻に関係なく」外すので、そこが仕事場として正しい。
+    /// ## exe は prune しない
+    ///
+    /// 以前は exe も消していたが、これは学習を捨ててゴースト辺を作るだけだった。
+    ///
+    /// - モデルの状態は exe を **パス 2 本**で指す（`MarkovModel::snapshot` の
+    ///   `keys`）。exe を記帳から落とすと、その exe を指す辺は次回起動の
+    ///   `MarkovModel::restore` で `unknown_exes` として行ごと捨てられる。
+    /// - 消える exe の大半は flatpak 名前空間で、**次の tick でそのまま復活する**。
+    ///   実測で flatpak 系 exe 7 件を毎起動で消し、6 件が最初の tick で再観測された。
+    ///   削除 → 再学習の無駄な往復で、恒久寄与は 3 頂点ぶんしかなかった。
+    /// - 活動集合 `Stores::active` は `stores_from_snapshot` が `last_seen_time` から
+    ///   `load` の中で組み直すので、prune より先に作られる。prune で exe を落とすと
+    ///   `active` に残った ExeId が引けなくなり、`MarkovModel::learn` は活動中の全ペアに
+    ///   `ensure_edge` するので、実体のない exe を端に持つ辺が C(n, 2) で増える。
+    ///   実測: 9 exe を削除した起動で status の model_entries = 117,370 = C(485,2)、
+    ///   永続化は 113,050 = C(476,2)（`snapshot` が引けない辺を落とす）。差 4,320 本。
+    ///
+    /// exe を残せば `active ⊆ exes` が保たれ、ゴースト辺は生じない。exe を外す経路は
+    /// `Stores::forget_stale`（活動集合の exe を明示的に避ける）だけになる。
+    ///
+    /// 参照ゼロになった map はここでは消さない — 毎 tick の `Stores::forget_stale` が
+    /// 「参照が無い map は時刻に関係なく」外すので、そこが仕事場として正しい。
     ///
     /// 安全側への寄せ方として「prune 前に一度 save する」は採らなかった。save は
     /// 全 DELETE + 全 INSERT（実測 104 MB）を起動のたびに足すだけで**戻し先にならない**
@@ -253,32 +273,12 @@ impl PreloadEngine {
             stores.remove_map_by_key(key);
         }
 
-        let dead_exes: Vec<_> = stores
-            .exes
-            .iter()
-            .filter(|(_, exe)| Self::gone_from_disk(exe.key.path()))
-            .map(|(_, exe)| exe.key.clone())
-            .collect();
-        for key in &dead_exes {
-            debug!(path = %key.path().display(), "startup prune: exe is gone from disk");
-            if let Some(id) = stores.exes.id_by_key(key) {
-                stores.exe_maps.remove_exe(id);
-                stores.exes.remove(id);
-            }
-        }
-
         StartupPrune {
             maps: dead_maps.len(),
-            exes: dead_exes.len(),
             example_maps: dead_maps
                 .iter()
                 .take(5)
                 .map(|key| key.path.clone())
-                .collect(),
-            example_exes: dead_exes
-                .iter()
-                .take(5)
-                .map(|key| key.arc_path().clone())
                 .collect(),
         }
     }
@@ -1765,9 +1765,9 @@ mod tests {
         // 学習済みの DB を作る。辺は 3 本、指す exe は 4 つ実在させる。
         // 復元側はモデルの行をパスで exe に引き当てるので、引けない行は捨てられる。
         let seeded = 3usize;
-        // exe は実在するパスにする。起動時の prune（`PreloadEngine::prune_missing`）が
-        // ENOENT の exe を記帳から外すと、モデルの行は引き当て先を失って消える。
-        // それは正しい挙動だが、このテストが測るのはリロードでの消失のほう。
+        // exe は実在するパスにしておく。起動時の prune（`PreloadEngine::prune_missing`）
+        // は map しか消さないが、モデルの行は exe をパスで指すので、実在させておけば
+        // 引き当てが外れる経路そのものが無い。このテストが測るのはリロードでの消失。
         let exe_paths: Vec<PathBuf> = (0..4).map(|i| dir.path().join(format!("exe{i}"))).collect();
         for path in &exe_paths {
             std::fs::write(path, "#!/bin/sh\n").expect("seed exe file");

@@ -6,7 +6,12 @@
 //! map しか見ない**。計画はメモリ予算が律速でスコア上位が先に並ぶため、ステールな
 //! パスはスコア最下位に固まって計画に載らず、ENOENT を観測する機会そのものが無く、
 //! retention（既定 30 モデル日）も発動しない。実測で maps 74189 行のうち 9100 行
-//! （12.3%）・exes 489 件中 23 件が残り続けていた。
+//! （12.3%）が残り続けていた。
+//!
+//! prune するのは **map だけ**。exe は消さない。モデルの状態は exe をパスで指すので
+//! exe を落とすと辺が行ごと捨てられ、しかも flatpak 名前空間の exe は次の tick で
+//! 復活する。加えて活動集合（`Stores::active`）は prune より先に組み直されるので、
+//! exe を消すと `active` だけが残ってゴースト辺の原因になる。
 //!
 //! ここでは「DB に存在しないパスを混ぜて起動する」形で、消えるもの／残るものを
 //! 実ファイルで検証する。
@@ -111,8 +116,10 @@ fn exe_paths(stores: &orchestrator::stores::Stores) -> Vec<PathBuf> {
 ///
 /// 削除条件は **ENOENT / ENOTDIR に限定**。`Path::exists()` は EACCES でも false に
 /// なるので、パーミッションで読めないだけの実在パスを消してはいけない。
+///
+/// 消えるのは **map だけ**。exe は ENOENT でも残る（`exe` の項を参照）。
 #[tokio::test]
-async fn startup_prune_removes_missing_paths_and_keeps_unreadable_ones() {
+async fn startup_prune_removes_missing_maps_but_never_exes() {
     let dir = tempdir().unwrap();
 
     // 実在するもの（残る）。
@@ -121,7 +128,7 @@ async fn startup_prune_removes_missing_paths_and_keeps_unreadable_ones() {
     write_file(&alive_exe);
     write_file(&alive_map);
 
-    // 存在しないもの（消える / ENOENT）。
+    // 存在しないもの（map は消える / ENOENT。exe は消えない）。
     let gone_exe = dir.path().join("gone-exe");
     let gone_map = dir.path().join("gone-map");
     assert!(!gone_exe.exists() && !gone_map.exists());
@@ -235,16 +242,14 @@ async fn startup_prune_removes_missing_paths_and_keeps_unreadable_ones() {
         .expect("startup must survive a database full of missing paths");
     let stores = engine.stores();
 
-    // ENOENT の map / exe は消える。
     let maps = map_paths(stores);
     let exes = exe_paths(stores);
+
+    // --- map: 実体のないものだけ消える ---
+    // ENOENT は消える。
     assert!(
         !maps.contains(&gone_map),
         "ENOENT の map は prune される: {maps:?}"
-    );
-    assert!(
-        !exes.contains(&gone_exe),
-        "ENOENT の exe は prune される: {exes:?}"
     );
     // ENOTDIR（途中がディレクトリでない）も同じく消える。
     assert!(
@@ -253,32 +258,40 @@ async fn startup_prune_removes_missing_paths_and_keeps_unreadable_ones() {
     );
     // 実在するものは残る。
     assert!(maps.contains(&alive_map), "実在する map は残る: {maps:?}");
-    assert!(exes.contains(&alive_exe), "実在する exe は残る: {exes:?}");
     // **EACCES は消さない**（`Path::exists()` だと消える）。
     assert!(
         maps.contains(&locked_map),
         "読めないだけの実在 map は残る: {maps:?}"
-    );
-    assert!(
-        exes.contains(&locked_exe),
-        "読めないだけの実在 exe は残る: {exes:?}"
     );
     assert_eq!(
         maps.len(),
         2,
         "残る map は alive / locked の 2 件: {maps:?}"
     );
-    assert_eq!(
-        exes.len(),
-        2,
-        "残る exe は alive / locked の 2 件: {exes:?}"
-    );
 
-    // exe が消えたとき、その exe の辺も一緒に外れていること。
-    let alive_id = stores
-        .exes
-        .id_by_key(&orchestrator::domain::ExeKey::new(alive_exe.clone()))
-        .expect("alive exe");
+    // --- exe: prune しない ---
+    // ENOENT の exe も残る。モデルの行は exe をパスで指すので、exe を落とすと
+    // その exe を指す辺が次回起動で捨てられる。flatpak 名前空間の exe は毎起動で
+    // 消えても次の tick で復活するので、消すほうが損だった。
+    assert!(
+        exes.contains(&gone_exe),
+        "ENOENT の exe は prune されない: {exes:?}"
+    );
+    assert!(exes.contains(&alive_exe), "実在する exe は残る: {exes:?}");
+    // EACCES はそもそも消さない。
+    assert!(
+        exes.contains(&locked_exe),
+        "読めないだけの実在 exe は残る: {exes:?}"
+    );
+    assert_eq!(exes.len(), 3, "exe は 3 件とも残る: {exes:?}");
+
+    // exe は残っても、消えた map との辺は外れていること。
+    let exe_id = |path: &Path| {
+        stores
+            .exes
+            .id_by_key(&orchestrator::domain::ExeKey::new(path.to_path_buf()))
+    };
+    let alive_id = exe_id(&alive_exe).expect("alive exe");
     let linked: Vec<PathBuf> = stores
         .exe_maps
         .maps_for_exe(alive_id)
@@ -286,13 +299,27 @@ async fn startup_prune_removes_missing_paths_and_keeps_unreadable_ones() {
         .map(|map| PathBuf::from(map.path.as_ref()))
         .collect();
     assert_eq!(linked, vec![alive_map.clone()], "消えた map の辺も外れる");
+    let gone_id = exe_id(&gone_exe).expect("prune しないので exe は引きける");
     assert!(
-        stores
-            .exes
-            .id_by_key(&orchestrator::domain::ExeKey::new(gone_exe.clone()))
-            .is_none(),
-        "prune した exe は引きけない"
+        stores.exe_maps.maps_for_exe(gone_id).next().is_none(),
+        "消えた map との辺は外れていて、残った exe は孤立している"
     );
+
+    // ゴースト辺の再発防止。活動集合（`Stores::active`）は prune より前に
+    // `last_seen_time` から組み直されるので、exe を消すと `active` 側に実体のない
+    // ExeId が残る。`MarkovModel::learn` は活動中の全ペアに辺を張るので、そこが
+    // C(n, 2) のゴースト辺になって status と永続化の件数をずらす。
+    let active: Vec<_> = stores.active.exes().into_iter().collect();
+    assert!(
+        !active.is_empty(),
+        "前提: last_seen_time が窓内なので活動集合は空ではない"
+    );
+    for id in active {
+        assert!(
+            stores.exes.get(id).is_some(),
+            "活動集合に実体のない ExeId が残った（ゴースト辺の原因）"
+        );
+    }
 
     // prune はメモリ上で消しただけ。保存すると DB からも消える（＝掃除として成立）。
     engine.save().await.expect("save after prune");
@@ -306,8 +333,8 @@ async fn startup_prune_removes_missing_paths_and_keeps_unreadable_ones() {
         .unwrap();
     assert_eq!(
         (maps_after, exes_after),
-        (2, 2),
-        "保存すると DB からもステールな行が消える（{maps_before},{exes_before} -> ）"
+        (2, 3),
+        "保存すると DB からもステールな map が消える（exe は残る）（{maps_before},{exes_before} -> ）"
     );
 
     // tempdir を片付けられるように戻す（000 のままだと削除できない）。

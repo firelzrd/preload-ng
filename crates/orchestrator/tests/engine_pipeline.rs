@@ -200,8 +200,9 @@ async fn engine_tick_flows_through_pipeline() {
 #[tokio::test]
 async fn engine_persists_and_loads_state() {
     // 起動時の prune（`PreloadEngine::load` 内の `prune_missing`）は、ディスクから
-    // 消えた exe / map を記帳から外す。このテストは「保存→再読込で残るもの」を
-    // 見るので、パスは実在させる。実在しないパスの扱いは `tests/startup_prune.rs`。
+    // 消えた map を記帳から外す（exe は外さない）。このテストは「保存→再読込で
+    // 残るもの」を見るので、パスは実在させる。実在しないパスの扱いは
+    // `tests/startup_prune.rs`。
     let dir = tempdir().unwrap();
     let exe_path: Arc<Path> = Arc::from(dir.path().join("exe").as_path());
     let map_a: Arc<Path> = Arc::from(dir.path().join("map-a").as_path());
