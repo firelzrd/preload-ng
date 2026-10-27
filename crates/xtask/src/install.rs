@@ -287,26 +287,33 @@ pub struct ForeignPackage {
     pub line: String,
 }
 
+/// Package names that own a readahead daemon in a distribution: the product name
+/// and the upstream name. The upstream `preload` package ships `/usr/sbin/preload`
+/// and its own unit; two readahead daemons on one machine observe the same opens
+/// and prefetch the same files.
+pub const PACKAGING_NAMES: &[&str] = &[PRODUCT, "preload"];
+
 /// Ask the package managers. Reading only; nothing is installed or removed.
 pub fn detect_distribution_packages() -> Vec<ForeignPackage> {
     let mut found = Vec::new();
-    for (manager, args) in [
-        ("dpkg", vec!["-s", PRODUCT]),
-        ("pacman", vec!["-Qi", PRODUCT]),
-    ] {
-        let Ok(output) = std::process::Command::new(manager).args(&args).output() else {
-            continue;
-        };
-        if output.status.success() {
-            found.push(ForeignPackage {
-                manager,
-                line: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            });
+    for name in PACKAGING_NAMES {
+        for (manager, args) in [
+            ("dpkg-query", vec!["-W", name]),
+            ("pacman", vec!["-Qi", name]),
+        ] {
+            let Ok(output) = std::process::Command::new(manager).args(&args).output() else {
+                continue;
+            };
+            if output.status.success() {
+                found.push(ForeignPackage {
+                    manager,
+                    line: format!("{name}: {}", String::from_utf8_lossy(&output.stdout).trim()),
+                });
+            }
         }
     }
     found
 }
-
 /// Does the config the service will read set `state_path`?
 /// `None` means no config file was found.
 pub fn config_sets_state_path(paths: &[PathBuf]) -> Option<bool> {
@@ -422,16 +429,16 @@ pub fn plan(options: &InstallOptions) -> Result<Plan> {
     // 4. Distribution packages: reported, never touched.
     let foreign = detect_distribution_packages();
     if foreign.is_empty() {
-        plan.note(format!(
-            "package managers: no `{PRODUCT}` package found (dpkg, pacman)"
-        ));
+        plan.note("package managers: no preload-ng / preload package found (dpkg-query, pacman)");
     }
     for package in &foreign {
         plan.note(format!(
-            "package manager `{}` already owns {PRODUCT}: {}. Nothing here touches it. Two \
-             daemons on one machine fight over the state database, so remove the packaged \
-             one (`sudo {} remove {PRODUCT}`) or install into a private --prefix.",
-            package.manager, package.line, package.manager
+            "package manager `{}` already owns a readahead daemon: {}. Nothing here touches \
+             it. Two daemons on one machine observe the same opens and prefetch the same \
+             files, and the packaged unit competes with this one for the service name. \
+             Remove the packaged one (`sudo apt remove <that package>`), or install with a \
+             private --prefix and --unit-dir.",
+            package.manager, package.line
         ));
     }
 
