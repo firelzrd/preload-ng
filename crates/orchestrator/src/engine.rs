@@ -586,6 +586,10 @@ impl PreloadEngine {
         Ok(())
     }
 
+    /// 再読み込みで入ってきたサービス群を差し替える。
+    ///
+    /// 設定・受け入れ・学習・計画・prefetch は状態を持たないのでそのまま差し替える。
+    /// モデルだけ別扱いで、**覚えていたものを移してから**差し替える。下記参照。
     fn apply_reload(&mut self, mut bundle: ReloadBundle) {
         if bundle.config.persistence.state_path != self.config.persistence.state_path {
             warn!(
@@ -602,10 +606,46 @@ impl PreloadEngine {
             self.residency = ResidencyCache::new(bundle.config.system.residency_ttl_cycles);
         }
 
+        // 学習状態を新しいモデルへ引き継ぐ。
+        //
+        // `build_reload_bundle` が組み立てるモデルは常に**空**である。だからここで
+        // 素直に差し替えると、そのあとの最初の保存で `model_state` が 0 行になる。
+        // 観測の記帳は `self.stores` が持っているため `exes` / `maps` / `exe_maps` は
+        // 無傷で、学習した辺だけが静かに消える。起動時 (`PreloadEngine::load`) がやる
+        // `load_state` をリロードがやっていない、という非対称が原因だった。
+        // SIGHUP 1 回が学習を全部捨てる。
+        //
+        // 順序が肝心で、読み込みは**差し替え前**にやる。`load_state` は成否を返さないので、
+        // 差し替えたあとでは失敗を判定しても旧モデルへ戻せない。旧モデルを戻せるうちに
+        // 確かめる。
+        let learned = self.services.model.save_state(&self.stores);
+        let handed = learned.rows.len();
+        let previous_name = self.services.model.name().to_string();
+        bundle.model.load_state(learned, &self.stores);
+
+        // 同じ `Stores` を渡して書き戻させ、受け取った行数を比べる。渡したものが
+        // 返ってこないなら、このモデルは状態を復元できない。
+        //
+        // 名前が違う場合は意図的なモデルの乗り換えで、行数が減るのは期待側である。
+        // 新しいモデルは自分の退避先として同じ行を受け取っているので、旧モデルを
+        // 引き継ぐのは「同じモデルなのに復元できなかった」場合だけに絞る。
+        let restored = bundle.model.save_state(&self.stores).rows.len();
+        let keep_previous = handed > 0 && bundle.model.name() == previous_name && restored < handed;
+        if keep_previous {
+            error!(
+                model = %previous_name,
+                handed,
+                restored,
+                "reload did not restore the model state; keeping the previous model"
+            );
+        }
+
         self.config = bundle.config;
         self.services.admission = bundle.admission;
         self.services.updater = bundle.updater;
-        self.services.model = bundle.model;
+        if !keep_previous {
+            self.services.model = bundle.model;
+        }
         self.services.planner = bundle.planner;
         self.services.prefetcher = bundle.prefetcher;
     }
@@ -751,7 +791,7 @@ mod tests {
     use crate::domain::{ExeKey, MapKey, MapSegment, MemStat};
     use crate::observation::{AdmissionDecision, AdmissionPolicy, CandidateExe, Completeness};
     use crate::observation::{ModelUpdater, Observation, ObservationEvent, Scanner};
-    use crate::persistence::NoopRepository;
+    use crate::persistence::{NoopRepository, SqliteRepository};
     use crate::prediction::{MarkovModel, ModelRow, ModelState, Prediction};
     use crate::prefetch::{
         PrefetchPlan, PrefetchPlanner, PrefetchReport, Prefetcher, ResidencyCache,
@@ -759,7 +799,7 @@ mod tests {
     use async_trait::async_trait;
     use proptest::prelude::*;
     use std::collections::{HashMap, HashSet};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
@@ -1561,5 +1601,126 @@ mod tests {
             elapsed >= Duration::from_millis(200),
             "失敗しても cycle ぶんは寝ること (elapsed={elapsed:?})"
         );
+    }
+
+    /// SIGHUP（`ControlEvent::Reload`）で学習が消える回帰テスト。
+    ///
+    /// 再読み込みで組み立てられるモデルは常に**空**である。以前はそれをそのまま
+    /// 差し替えていたので、SIGHUP を 1 回送ったあとの最初の保存で `model_state` が
+    /// 0 行になった。観測の記帳（`exes` / `maps` / `exe_maps`）は `Stores` が持つので
+    /// 無傷のまま、学習した辺だけが黙って消える。ログにも出ない。
+    ///
+    /// 実 DB を使うのは、壊れるのが「保存された行数」だから。内存のモデルだけを
+    /// 見ていてもこのバグは分からず、被害は次回起動時に「学習がゼロから」で出る。
+    #[tokio::test]
+    async fn a_reload_does_not_wipe_the_learned_model_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let mut config = Config::default();
+        config.persistence.state_path = Some(db.clone());
+
+        // 学習済みの DB を作る。辺は 3 本、指す exe は 4 つ実在させる。
+        // 復元側はモデルの行をパスで exe に引き当てるので、引けない行は捨てられる。
+        let seeded = 3usize;
+        let seed = {
+            // 空のモデルに名乗らせて、名前と版を借りる（テストから定数を触らない）。
+            let probe = MarkovModel::new(&config).save_state(&Stores::default());
+            let exes = (0..4)
+                .map(|i| ExeRecord {
+                    path: PathBuf::from(format!("/usr/bin/exe{i}")),
+                    total_running_time: 10 * i,
+                    last_seen_time: Some(1_000),
+                })
+                .collect();
+            // Markov の行は 21 値（time_to_leave 4 + 遷移確率 4x4 + both_running_time 1）。
+            // 形が違えばモデルが行を捨てるので、下の `before` の検査で分かる。
+            let rows = (0..seeded)
+                .map(|i| ModelRow {
+                    keys: vec![
+                        PathBuf::from(format!("/usr/bin/exe{i}")),
+                        PathBuf::from(format!("/usr/bin/exe{}", i + 1)),
+                    ],
+                    values: vec![0.5; 21],
+                })
+                .collect();
+            StoresSnapshot {
+                meta: SnapshotMeta {
+                    schema_version: SNAPSHOT_SCHEMA_VERSION,
+                    app_version: None,
+                    created_at: None,
+                },
+                state: StateSnapshot {
+                    model_time: 1_000,
+                    last_accounting_time: 1_000,
+                    exes,
+                    maps: Vec::new(),
+                    exe_maps: Vec::new(),
+                    model: ModelState {
+                        name: probe.name,
+                        version: probe.version,
+                        rows,
+                    },
+                },
+            }
+        };
+        {
+            let repo = SqliteRepository::new(db.clone()).await.expect("seed repo");
+            repo.save(&seed).await.expect("seed save");
+        }
+
+        let mut services = recording_services(
+            Box::new(StaticScanner),
+            Box::new(SqliteRepository::new(db.clone()).await.expect("repo")),
+        );
+        services.model = Box::new(MarkovModel::new(&config));
+        let mut engine = PreloadEngine::load(config.clone(), services)
+            .await
+            .expect("load");
+
+        engine.save().await.expect("save before reload");
+        let before = model_rows(&db).await;
+        assert_eq!(
+            before, seeded,
+            "シードした学習状態が DB から復元されていない（得られた行数={before}）"
+        );
+
+        // SIGHUP と同じ経路。`build_reload_bundle` は常に空のモデルを組み立てるので、
+        // ここでも空のモデルを渡す（`build_model` の代わり）。
+        let mut fresh = recording_services(Box::new(StaticScanner), Box::new(NoopRepository));
+        fresh.model = Box::new(MarkovModel::new(&config));
+        let bundle = ReloadBundle {
+            config: config.clone(),
+            admission: fresh.admission,
+            updater: fresh.updater,
+            model: fresh.model,
+            planner: fresh.planner,
+            prefetcher: fresh.prefetcher,
+        };
+        engine
+            .handle_control(ControlEvent::Reload(Box::new(bundle)))
+            .await
+            .expect("reload");
+        engine.save().await.expect("save after reload");
+
+        let after = model_rows(&db).await;
+        assert!(
+            after >= before,
+            "再読み込みで model_state が減った ({before} -> {after})。\
+             空のモデルに差し替えたまま保存されている"
+        );
+    }
+
+    /// DB に保存されたモデル状態の行数を数える。
+    async fn model_rows(db: &Path) -> usize {
+        let repo = SqliteRepository::new(db.to_path_buf())
+            .await
+            .expect("count repo");
+        repo.load()
+            .await
+            .expect("count load")
+            .state
+            .model
+            .rows
+            .len()
     }
 }
