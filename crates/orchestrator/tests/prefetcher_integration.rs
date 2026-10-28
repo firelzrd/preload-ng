@@ -21,6 +21,7 @@ async fn prefetcher_reports_failures_for_missing_file() {
         budget_bytes: 4096,
         skipped_resident: Vec::new(),
         memory_policy: None,
+        sort: Default::default(),
     };
 
     let prefetcher = ConcurrentPrefetcher::new(ReadStrategy, 1);

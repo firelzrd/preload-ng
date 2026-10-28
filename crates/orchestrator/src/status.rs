@@ -569,6 +569,7 @@ mod tests {
             budget_bytes: 0,
             skipped_resident: Vec::new(),
             memory_policy: None,
+            sort: Default::default(),
         };
         let report = PrefetchReport::default();
 
@@ -590,6 +591,7 @@ mod tests {
             budget_bytes: 8192,
             skipped_resident: Vec::new(),
             memory_policy: None,
+            sort: Default::default(),
         };
         let report = PrefetchReport::default();
 
@@ -636,6 +638,7 @@ mod tests {
             budget_bytes: 0,
             skipped_resident: Vec::new(),
             memory_policy: None,
+            sort: Default::default(),
         };
         let report = PrefetchReport::default();
         let snap = build_snapshot(base_input(&stores, &prediction, &plan, &report));
@@ -681,6 +684,7 @@ mod tests {
             budget_bytes: 0,
             skipped_resident: Vec::new(),
             memory_policy: None,
+            sort: Default::default(),
         };
         let report = PrefetchReport::default();
 
@@ -714,6 +718,7 @@ mod tests {
             budget_bytes: 0,
             skipped_resident: Vec::new(),
             memory_policy: None,
+            sort: Default::default(),
         };
         let report = PrefetchReport::default();
         let snap = build_snapshot(base_input(&stores, &prediction, &plan, &report));
@@ -757,6 +762,7 @@ mod scored_map_tests {
             budget_bytes: 4096,
             skipped_resident: Vec::new(),
             memory_policy: None,
+            sort: Default::default(),
         };
 
         let top = top_scored_maps(&stores, &prediction, &plan, 10);
@@ -847,6 +853,7 @@ mod scored_map_tests {
             budget_bytes: 1024,
             skipped_resident: vec![warm],
             memory_policy: None,
+            sort: Default::default(),
         };
         let report = PrefetchReport::default();
         let snap = build_snapshot(SnapshotInput {
@@ -927,6 +934,7 @@ mod metric_compat_tests {
             budget_bytes: 1 << 20,
             skipped_resident: Vec::new(),
             memory_policy: None,
+            sort: Default::default(),
         };
         let report = PrefetchReport {
             num_maps: 2,
@@ -978,6 +986,7 @@ mod metric_compat_tests {
             budget_bytes: 1 << 20,
             skipped_resident: Vec::new(),
             memory_policy: None,
+            sort: Default::default(),
         };
         let report = PrefetchReport {
             num_maps: 2,
@@ -1087,6 +1096,7 @@ mod metric_compat_tests {
             budget_bytes: 10000,
             skipped_resident: Vec::new(),
             memory_policy: None,
+            sort: Default::default(),
         };
         let report = PrefetchReport {
             num_maps: 0,

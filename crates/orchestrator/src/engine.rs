@@ -1073,6 +1073,7 @@ mod tests {
                 budget_bytes: 0,
                 skipped_resident: Vec::new(),
                 memory_policy: None,
+                sort: Default::default(),
             }
         }
 

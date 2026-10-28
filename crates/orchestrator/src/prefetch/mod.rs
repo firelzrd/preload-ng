@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod executor;
+mod layout;
 mod plan;
 mod planner;
 mod prefetcher;

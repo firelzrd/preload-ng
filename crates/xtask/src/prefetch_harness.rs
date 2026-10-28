@@ -71,6 +71,8 @@ impl Corpus {
                 skipped_resident: Vec::new(),
                 // The harness measures the backends on a fixed set; it must not stop early.
                 memory_policy: None,
+                // Nor reorder it: the backends are compared on the same reads in the same order.
+                sort: config::SortStrategy::None,
             },
             stores,
             paths: kept,

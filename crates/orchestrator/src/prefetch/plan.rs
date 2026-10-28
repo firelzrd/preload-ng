@@ -22,6 +22,11 @@ pub struct PrefetchPlan {
     /// How the budget was computed, so that the prefetcher can recompute it while it reads
     /// and stop if memory has run short since. `None` reads the plan without checking.
     pub memory_policy: Option<config::MemoryPolicy>,
+    /// How the prefetcher orders the maps of one segment (one share of the budget) for I/O
+    /// efficiency. `maps` itself stays in score order: the order between segments is the
+    /// score's, so a lower-scored map can only overtake a higher-scored one inside a segment,
+    /// which is read whole anyway.
+    pub sort: config::SortStrategy,
 }
 
 impl PrefetchPlan {
