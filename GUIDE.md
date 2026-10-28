@@ -229,7 +229,17 @@ Example: `memavailable = 90` means the planner can use 90% of available memory.
   unavailable name is reported at startup together with the list of names that
   do work — prefetching is then disabled rather than silently substituted, so
   what you configured is what runs or nothing does.
-- `sortstrategy`: `none | path | block | inode`.
+- `sortstrategy`: `none | path | block | inode` (default `block`). The order in
+  which the maps of one **segment** are read. The plan is read in score order,
+  one segment at a time, each segment being 1/16 of the memory budget as it
+  stands when the segment starts; within a segment every map is read before
+  memory is looked at again, so reordering it never lets a lower score displace
+  a higher one. `block` reads in physical disk order (`FIEMAP`) on a rotating
+  disk, falling back to inode order where a filesystem cannot report extents,
+  and keeps the score order on a disk without seek cost (SSD, NVMe), where the
+  order gains nothing. `inode` and `path` approximate disk order without the
+  lookup. Measured on a 2 TB HDD (btrfs), 3,000 files / 578 MiB read cold:
+  none 21–23 MiB/s, path 41 MiB/s, inode 46 MiB/s, block 49–50 MiB/s.
 - `prefetch_concurrency`: Number of parallel prefetch workers. The default is
   **1**, and omitting the field keeps that default — it does not mean "use all
   CPU cores". Write a number to go wider. `0` disables prefetch entirely.

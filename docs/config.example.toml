@@ -71,7 +71,10 @@ fanotify = true
 prefetch_backend = "auto"
 # Note: preload-ng automatically sets nice(19) and ionice IDLE class at
 # startup to minimize impact on foreground applications.
-# Prefetch sort strategy: none | path | block | inode.
+# Order in which the maps of one segment (1/16 of the remaining memory budget)
+# are read: none | path | block | inode. Segments themselves follow the score.
+# block: physical disk order on a rotating disk (FIEMAP; inode order where the
+#        filesystem cannot say), score order on SSD/NVMe where order gains nothing.
 sortstrategy = "block"
 # Prefetch worker concurrency. Default: 1 — and an omitted key keeps that
 # default too, it does not mean "use all CPU cores". 0 disables prefetch.
