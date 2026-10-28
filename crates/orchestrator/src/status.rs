@@ -46,6 +46,8 @@ pub struct StatusSnapshot {
     pub schema_version: u32,
     /// Daemon version (`CARGO_PKG_VERSION`).
     pub app_version: String,
+    /// Not the time elapsed since the last tick ended, but the sequence number
+    /// as of when the tick started.
     pub scan_id: u64,
     /// The model's internal logical time (seconds). Not wall-clock time but accumulated cycles.
     pub model_time: u64,
@@ -53,8 +55,6 @@ pub struct StatusSnapshot {
     pub cycle: Duration,
     /// Name of the prefetch backend actually selected.
     pub backend: String,
-    /// Not the time elapsed since the last tick ended, but the sequence number
-    /// as of when the tick started.
     pub counts: Counts,
     pub memory: Option<MemoryView>,
     pub timings: TickTimings,
