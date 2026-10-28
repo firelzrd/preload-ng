@@ -153,7 +153,10 @@ SystemCallArchitectures=native
 # @known. So a deny-list like `~@privileged @resources` deletes the daemon's
 # whole observation path and its ability to lower its own priority.
 SystemCallFilter=@system-service
-SystemCallFilter=mincore fanotify_init fanotify_mark
+# cachestat (Linux 6.5) checks residency in one call. systemd older than the syscall (249
+# here) does not know the name and logs "Failed to parse system call, ignoring"; the
+# daemon finds out in a child process whether it may call it, and uses mincore if not.
+SystemCallFilter=mincore fanotify_init fanotify_mark cachestat
 
 # Nice=19 unifies every thread. crates/cli/src/priority.rs calls nice(19), but
 # that only affects the main thread: measured 2026-10-27, the 16 tokio workers

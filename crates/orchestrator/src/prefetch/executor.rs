@@ -18,7 +18,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use tracing::{debug, info};
 
 /// Fraction of the remaining budget that may be read before it is checked again: 1/16.
@@ -402,8 +402,59 @@ fn fetch_range<S: FetchStrategy + ?Sized>(
 /// define it for x86_64 yet.
 const SYS_CACHESTAT: libc::c_long = 451;
 
-/// `cachestat(2)` is missing (an older kernel); stop asking.
-static CACHESTAT_MISSING: AtomicBool = AtomicBool::new(false);
+/// Whether `cachestat(2)` may be called: not yet known, usable, or not.
+static CACHESTAT: AtomicU8 = AtomicU8::new(CACHESTAT_UNKNOWN);
+const CACHESTAT_UNKNOWN: u8 = 0;
+const CACHESTAT_USABLE: u8 = 1;
+const CACHESTAT_UNUSABLE: u8 = 2;
+
+/// Decides, once, whether `cachestat(2)` can be used, before anything calls it.
+///
+/// **Calling it blind can kill the daemon.** Under a seccomp allow-list (the shipped unit has
+/// one) a system call the list does not name is not refused but answered with SIGSYS for the
+/// whole process, and systemd releases older than `cachestat` (249, say) cannot name it at
+/// all: 0.4.0-beta3 died this way on its first prefetch, five times in a row. So without a
+/// filter it is tried here directly, and under one `probe` decides: it should run the call in
+/// a child process, which inherits the filter, and say whether the child survived.
+pub fn decide_cachestat(probe: impl FnOnce() -> bool) {
+    let usable = if seccomp_filtered() {
+        probe()
+    } else {
+        cachestat_works()
+    };
+    let state = if usable {
+        CACHESTAT_USABLE
+    } else {
+        CACHESTAT_UNUSABLE
+    };
+    CACHESTAT.store(state, Ordering::Relaxed);
+    info!(usable, "cachestat(2) for residency checks");
+}
+
+/// For the probe child: call `cachestat(2)` once and return the process exit code, 0 if it
+/// worked. Under a filter that does not allow it the process dies of SIGSYS instead.
+pub fn cachestat_probe_exit_code() -> i32 {
+    if cachestat_works() { 0 } else { 1 }
+}
+
+/// Whether a seccomp filter is installed on this process (`Seccomp: 2` in
+/// `/proc/self/status`). Unreadable counts as filtered: the safe answer.
+fn seccomp_filtered() -> bool {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return true;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Seccomp:"))
+        .is_none_or(|mode| mode.trim() != "0")
+}
+
+/// Calls `cachestat(2)` on this program's own file. Only safe where no filter can forbid it.
+fn cachestat_works() -> bool {
+    std::env::current_exe()
+        .and_then(File::open)
+        .is_ok_and(|file| raw_cachestat(&file, 0, 4096).is_some())
+}
 
 #[repr(C)]
 struct CachestatRange {
@@ -424,10 +475,20 @@ struct Cachestat {
 /// Bytes of `[offset, offset + length)` in the page cache, counted in whole pages and capped
 /// at `length`; `None` if the kernel cannot say.
 fn cached_bytes(file: &File, offset: i64, length: i64) -> Option<u64> {
-    use std::os::fd::AsRawFd;
-    if CACHESTAT_MISSING.load(Ordering::Relaxed) || offset < 0 || length <= 0 {
+    if CACHESTAT.load(Ordering::Relaxed) == CACHESTAT_UNKNOWN {
+        // Nobody decided (tests, tools): decide without a child, which is safe because a
+        // filtered process then simply does not use it.
+        decide_cachestat(|| false);
+    }
+    if CACHESTAT.load(Ordering::Relaxed) != CACHESTAT_USABLE || offset < 0 || length <= 0 {
         return None;
     }
+    raw_cachestat(file, offset, length)
+}
+
+/// The system call itself. See [`decide_cachestat`] before calling it anywhere new.
+fn raw_cachestat(file: &File, offset: i64, length: i64) -> Option<u64> {
+    use std::os::fd::AsRawFd;
     let range = CachestatRange {
         off: offset as u64,
         len: length as u64,
@@ -447,7 +508,7 @@ fn cached_bytes(file: &File, offset: i64, length: i64) -> Option<u64> {
     };
     if ret != 0 {
         if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
-            CACHESTAT_MISSING.store(true, Ordering::Relaxed);
+            CACHESTAT.store(CACHESTAT_UNUSABLE, Ordering::Relaxed);
         }
         return None;
     }

@@ -9,6 +9,7 @@ mod residency;
 mod strategy;
 
 pub use executor::ConcurrentPrefetcher;
+pub use executor::{cachestat_probe_exit_code, decide_cachestat};
 pub use plan::{PrefetchPlan, PrefetchReport};
 pub use planner::{GreedyPrefetchPlanner, PrefetchPlanner};
 pub use prefetcher::{NoopPrefetcher, Prefetcher};

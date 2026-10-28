@@ -37,8 +37,16 @@ const NO_STATE_PATH_WARNING: &str = "no persistence path resolved (HOME not set?
     /var/lib/preload-ng/state.db), or export HOME / XDG_CACHE_HOME, \
     or set [persistence] state_path";
 
+/// The hidden argument that runs this program as the `cachestat(2)` probe child (see
+/// [`orchestrator::prefetch::decide_cachestat`]).
+const PROBE_CACHESTAT: &str = "--probe-cachestat";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Before anything else: the probe child does one system call and exits.
+    if std::env::args().nth(1).as_deref() == Some(PROBE_CACHESTAT) {
+        std::process::exit(orchestrator::prefetch::cachestat_probe_exit_code());
+    }
     let cli = Cli::parse();
 
     // `top` does not start the daemon. It neither lowers the priority nor reads the config.
@@ -54,6 +62,21 @@ async fn main() -> anyhow::Result<()> {
 
     priority::lower_process_priority();
     let config = load_config_from_cli(&cli)?;
+
+    // Whether residency checks may use cachestat(2). Under the unit's seccomp filter only a
+    // child can find out without the risk of the daemon itself being killed.
+    orchestrator::prefetch::decide_cachestat(|| {
+        std::env::current_exe()
+            .and_then(|exe| {
+                std::process::Command::new(exe)
+                    .arg(PROBE_CACHESTAT)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+            })
+            .is_ok_and(|status| status.success())
+    });
 
     // Single-instance guard. Saving the state is "DELETE everything, then rewrite", so if
     // two instances use the same state DB, only the learning of the one that saved last
