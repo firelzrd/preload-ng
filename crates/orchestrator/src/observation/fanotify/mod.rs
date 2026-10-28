@@ -29,6 +29,8 @@ use tracing::{info, warn};
 const FIRST_ENUMERATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct FanotifyWatcher {
+    /// The group, kept to clear its ignore marks at each drain.
+    fan: Arc<Fanotify>,
     buffer: Arc<Mutex<EventBuffer>>,
     counters: Arc<FanotifyCounters>,
     stop: Arc<AtomicBool>,
@@ -128,6 +130,7 @@ impl FanotifyWatcher {
 
         info!(marked_mounts = marked, "fanotify watcher started");
         Some(Arc::new(Self {
+            fan,
             buffer,
             counters,
             stop,
@@ -142,7 +145,14 @@ impl FanotifyWatcher {
                 Ok(b) => b,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            std::mem::take(&mut *guard)
+            // A new cycle: files seen in the last one must be reported again on their first
+            // open. Clearing the ignore marks under the buffer lock, which the reader holds
+            // while it adds them, means no mark from the last cycle survives into this one.
+            reader::clear_ignore_marks(&self.fan);
+            let generation = guard.generation.wrapping_add(1);
+            let buf = std::mem::take(&mut *guard);
+            guard.generation = generation;
+            buf
         };
 
         let mut events = Vec::with_capacity(buf.exes.len() + buf.maps.len());
@@ -276,5 +286,153 @@ impl std::fmt::Debug for FanotifySource {
         f.debug_struct("FanotifySource")
             .field("watcher", &self.watcher)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CPU time (user + system, clock ticks) of this process's thread named `name`.
+    fn thread_ticks(name: &str) -> Option<u64> {
+        for task in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+            let comm = std::fs::read_to_string(task.path().join("comm")).ok()?;
+            if comm.trim() == name {
+                let stat = std::fs::read_to_string(task.path().join("stat")).ok()?;
+                let after = stat.rsplit(')').next()?;
+                let fields: Vec<&str> = after.split_whitespace().collect();
+                // utime and stime are fields 14 and 15; `after` starts at field 3.
+                let utime: u64 = fields.get(11)?.parse().ok()?;
+                let stime: u64 = fields.get(12)?.parse().ok()?;
+                return Some(utime + stime);
+            }
+        }
+        None
+    }
+
+    /// Cost of handling one fanotify event: the reader thread's CPU time over the events it
+    /// saw, while another thread opens the same 2,000 small files over and over (the shape of
+    /// a compiler reading headers). Needs root:
+    ///
+    /// `sudo target/release/deps/orchestrator-* --ignored --nocapture --exact \
+    ///   observation::fanotify::tests::cost_per_event`
+    ///
+    /// Every other open on the machine is seen too, so compare runs under similar load.
+    #[test]
+    #[ignore]
+    fn cost_per_event() {
+        let Some(watcher) = FanotifyWatcher::try_new() else {
+            eprintln!("fanotify unavailable (root needed)");
+            return;
+        };
+        // Not under /tmp: a tmpfs is not marked.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let files: Vec<_> = (0..2000)
+            .map(|i| {
+                let path = dir.path().join(format!("header{i}.h"));
+                std::fs::write(&path, b"#define X 1\n").unwrap();
+                path
+            })
+            .collect();
+        let ticks_per_second = 100.0;
+
+        let mut drained = 0usize;
+        for round in 0..3 {
+            let before_events = watcher.stats().events_seen;
+            let before_cpu = thread_ticks("fanotify-reader").unwrap_or(0);
+            // From another process: the reader skips the daemon's own opens.
+            let output = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(
+                    "import sys, time\n\
+                     paths = sys.argv[1:]\n\
+                     end = time.monotonic() + 5\n\
+                     n = 0\n\
+                     while time.monotonic() < end:\n\
+                     \x20   for p in paths:\n\
+                     \x20       open(p).close()\n\
+                     \x20       n += 1\n\
+                     print(n)\n",
+                )
+                .args(&files)
+                .output()
+                .expect("python3");
+            let opens: u64 = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            // Let the reader catch up, then drain as a cycle would.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drained += watcher.drain(round).len();
+            let events = watcher.stats().events_seen - before_events;
+            let cpu = (thread_ticks("fanotify-reader").unwrap_or(0) - before_cpu) as f64
+                / ticks_per_second;
+            println!(
+                "  round {round}: {opens} opens here, {events} events seen, reader cpu {cpu:.2} s, \
+                 {:.2} us/event",
+                cpu * 1e6 / events.max(1) as f64
+            );
+        }
+        println!("  drained {drained} observations");
+        watcher.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Opens `path` from another process, `times` times.
+    fn open_elsewhere(path: &std::path::Path, times: u32) {
+        let status = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(format!(
+                "import sys\nfor _ in range({times}): open(sys.argv[1]).close()"
+            ))
+            .arg(path)
+            .status()
+            .expect("python3");
+        assert!(status.success());
+    }
+
+    fn reported(events: &[ObservationEvent], path: &std::path::Path) -> bool {
+        events.iter().any(|event| {
+            matches!(event, ObservationEvent::MapSeen { map, .. } if map.path.as_ref() == path)
+        })
+    }
+
+    /// A file that is not an executable is reported once per cycle: repeated opens within a
+    /// cycle are dropped in the kernel, and the next cycle reports it again. Needs root:
+    ///
+    /// `sudo target/release/deps/orchestrator-* --ignored --exact \
+    ///   observation::fanotify::tests::a_non_executable_file_is_reported_once_per_cycle`
+    #[test]
+    #[ignore]
+    fn a_non_executable_file_is_reported_once_per_cycle() {
+        let Some(watcher) = FanotifyWatcher::try_new() else {
+            eprintln!("fanotify unavailable (root needed)");
+            return;
+        };
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, b"hello\n").unwrap();
+        let settle = || std::thread::sleep(std::time::Duration::from_millis(300));
+
+        watcher.drain(0);
+        open_elsewhere(&path, 1);
+        settle();
+        let before = watcher.stats().events_seen;
+        open_elsewhere(&path, 500);
+        settle();
+        let repeated = watcher.stats().events_seen - before;
+        assert!(
+            reported(&watcher.drain(1), &path),
+            "the first open is reported"
+        );
+        // Other activity on the machine is counted too; 500 opens of this file must not be.
+        assert!(repeated < 100, "{repeated} events for 500 repeated opens");
+
+        open_elsewhere(&path, 1);
+        settle();
+        assert!(
+            reported(&watcher.drain(2), &path),
+            "the next cycle reports it again"
+        );
+        watcher.stop.store(true, Ordering::Relaxed);
     }
 }

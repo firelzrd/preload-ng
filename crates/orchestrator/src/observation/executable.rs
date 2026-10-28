@@ -50,12 +50,20 @@ const MAGICS: [&[u8]; 2] = [b"\x7fELF", b"MZ"];
 /// Extensions of the formats identified by name (case-insensitive).
 const EXTENSIONS: [&str; 2] = ["jar", "asar"];
 
-/// Whether the opened file `file` (path `path`) is an executable format. If it
-/// cannot be read, it is not judged by content.
+/// Whether the opened file `fd` (path `path`) is an executable format. If it cannot be read,
+/// it is not judged by content.
 ///
-/// This uses a positioned read, so the offset of `file` does not move.
-pub(crate) fn is_executable(file: &File, path: &Path) -> bool {
-    has_executable_extension(path) || starts_with_executable_magic(file)
+/// The first bytes are read with `pread` on the borrowed descriptor, so its offset does not
+/// move and the fanotify reader needs no duplicate descriptor.
+pub(crate) fn is_executable_fd(fd: std::os::fd::BorrowedFd<'_>, path: &Path) -> bool {
+    if has_executable_extension(path) {
+        return true;
+    }
+    let mut head = [0u8; 4];
+    let Ok(n) = nix::sys::uio::pread(fd, &mut head, 0) else {
+        return false;
+    };
+    MAGICS.iter().any(|magic| head[..n].starts_with(magic))
 }
 
 /// Opens the path and checks [`is_executable`]. If it cannot be opened, only the extension decides.
@@ -142,7 +150,10 @@ mod tests {
         use std::io::{Read, Seek};
         let mut file = File::open("/bin/sh").unwrap();
         file.seek(std::io::SeekFrom::Start(1)).unwrap();
-        assert!(is_executable(&file, Path::new("/bin/sh")));
+        assert!(is_executable_fd(
+            std::os::fd::AsFd::as_fd(&file),
+            Path::new("/bin/sh")
+        ));
         let mut next = [0u8; 3];
         file.read_exact(&mut next).unwrap();
         assert_eq!(&next, b"ELF");
