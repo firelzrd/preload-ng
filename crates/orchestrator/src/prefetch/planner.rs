@@ -49,6 +49,7 @@ pub trait PrefetchPlanner: Send + Sync {
 #[derive(Debug)]
 pub struct GreedyPrefetchPlanner {
     sort: SortStrategy,
+    segment_cap: u64,
     memtotal: i32,
     memavailable: i32,
 }
@@ -58,6 +59,7 @@ impl GreedyPrefetchPlanner {
         let policy = config.model.memory.clamp();
         Self {
             sort: config.system.sortstrategy,
+            segment_cap: config.system.prefetch_segment_mib.saturating_mul(1 << 20),
             memtotal: policy.memtotal,
             memavailable: policy.memavailable,
         }
@@ -172,6 +174,7 @@ impl PrefetchPlanner for GreedyPrefetchPlanner {
             }),
             skipped_resident,
             sort: self.sort,
+            segment_cap: self.segment_cap,
         }
     }
 

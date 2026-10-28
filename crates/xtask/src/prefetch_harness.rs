@@ -73,6 +73,7 @@ impl Corpus {
                 memory_policy: None,
                 // Nor reorder it: the backends are compared on the same reads in the same order.
                 sort: config::SortStrategy::None,
+                segment_cap: 0,
             },
             stores,
             paths: kept,

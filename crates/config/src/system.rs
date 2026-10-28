@@ -68,6 +68,15 @@ pub struct System {
     /// re-check every cycle.
     pub residency_ttl_cycles: u64,
 
+    /// The most one segment of the plan may hold, in MiB. Default 256; 0 removes the cap.
+    ///
+    /// The plan is read in segments of 1/16 of the memory budget, and memory is looked at
+    /// again only between segments. With a large budget (right after boot) a segment would
+    /// otherwise be gigabytes: half a minute of reading on a hard disk without checking
+    /// memory once. Within a segment the maps are put in disk order, so a larger cap sorts
+    /// over more files on a rotating disk at the price of checking memory less often.
+    pub prefetch_segment_mib: u64,
+
     /// External observation plugins, launched as child processes.
     ///
     /// Each speaks newline-delimited JSON over stdout; see
@@ -114,6 +123,7 @@ impl Default for System {
             fanotify: true,
             prefetch_backend: "auto".to_string(),
             residency_ttl_cycles: 5,
+            prefetch_segment_mib: 256,
             plugin: Vec::new(),
             predictor: None,
             status_socket: true,

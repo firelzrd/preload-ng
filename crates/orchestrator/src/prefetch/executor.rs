@@ -251,6 +251,15 @@ struct Ready {
 struct Schedule {
     items: Vec<Item>,
     sort: SortStrategy,
+    /// The most a segment may hold, in bytes, whatever the budget (`prefetch_segment_mib`).
+    ///
+    /// A share is proportional to the budget, so right after boot, with 25 GiB free, one share
+    /// would be 1.5 GiB: about the 5% of RAM kept free, and 30 seconds of reading on a disk
+    /// that moves 50 MiB/s, during which memory is not looked at once. The default 256 MiB
+    /// bounds that to about 5 seconds on such a disk and 0.2 seconds on NVMe. It only binds
+    /// while the budget is above 16 times the cap, and adds about one check per cap's worth
+    /// read there, some tens of microseconds in all.
+    cap: i64,
     /// The first map of the plan not yet placed in a segment.
     cursor: usize,
     /// The current segment, in reading order.
@@ -266,7 +275,8 @@ impl Schedule {
     }
 
     /// Cuts the next segment: looks at the budget once, takes maps in score order until their
-    /// uncached bytes fill [`CHECK_FRACTION`] of it, and puts them in reading order.
+    /// uncached bytes fill [`CHECK_FRACTION`] of it (at most [`Schedule::cap`]), and puts
+    /// them in reading order.
     ///
     /// The segment is cut now, not when the plan was made, because the distance left changes
     /// while the plan is read: another program may take memory between two segments, and the
@@ -281,7 +291,7 @@ impl Schedule {
                 self.cursor = self.items.len();
                 return;
             }
-            Room::Bytes(budget) => (budget, (budget / CHECK_FRACTION).max(1)),
+            Room::Bytes(budget) => (budget, (budget / CHECK_FRACTION).clamp(1, self.cap)),
         };
         let mut segment: Vec<(Place, Ready)> = Vec::new();
         let mut filled = 0i64;
@@ -353,6 +363,14 @@ impl WorkerReport {
         if fetched == 0 && planned > 0 {
             report.fully_resident.push(map_id);
         }
+    }
+}
+
+/// The plan's segment cap in the schedule's terms: 0 is no cap.
+fn segment_cap(planned: u64) -> i64 {
+    match planned {
+        0 => i64::MAX,
+        cap => i64::try_from(cap).unwrap_or(i64::MAX),
     }
 }
 
@@ -445,6 +463,7 @@ impl<S: FetchStrategy> Prefetcher for ConcurrentPrefetcher<S> {
         let schedule = Arc::new(Mutex::new(Schedule {
             items,
             sort: plan.sort,
+            cap: segment_cap(plan.segment_cap),
             cursor: 0,
             ready: std::collections::VecDeque::new(),
             budget: Budget::new(source, plan.budget_bytes as i64),
@@ -860,6 +879,7 @@ mod tests {
                 skipped_resident: Vec::new(),
                 memory_policy: None,
                 sort: Default::default(),
+                segment_cap: 0,
             },
         )
     }
@@ -1015,6 +1035,7 @@ mod tests {
         Schedule {
             items,
             sort: SortStrategy::None,
+            cap: 256 << 20,
             cursor: 0,
             ready: std::collections::VecDeque::new(),
             budget: Budget::new(source, planned),
@@ -1103,6 +1124,30 @@ mod tests {
             order.extend(schedule.ready.drain(..).map(|ready| ready.at));
         }
         assert_eq!(order, vec![3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8]);
+    }
+
+    /// A large budget is still read in segments of at most the cap, so memory is looked at
+    /// again every 256 MiB rather than every 1/16 of, say, 24 GiB.
+    #[test]
+    fn a_segment_never_exceeds_the_cap() {
+        let budget = 24i64 << 30;
+        let mut schedule = schedule(1000, budget, Some(Arc::new(move || Some(budget))));
+        schedule.cut(uncached(|_| 1 << 20, Place::Plan));
+        assert_eq!(
+            schedule.ready.len(),
+            256,
+            "256 MiB of 1 MiB maps, not 1.5 GiB"
+        );
+    }
+
+    /// A cap of 0 in the plan means none: the segment is 1/16 of the budget however large.
+    #[test]
+    fn a_plan_without_a_cap_cuts_by_share_alone() {
+        let budget = 24i64 << 30;
+        let mut schedule = schedule(2000, budget, Some(Arc::new(move || Some(budget))));
+        schedule.cap = segment_cap(0);
+        schedule.cut(uncached(|_| 1 << 20, Place::Plan));
+        assert_eq!(schedule.ready.len(), 1536, "1/16 of 24 GiB in 1 MiB maps");
     }
 
     /// A map larger than the whole budget is skipped without looking at the budget again; the

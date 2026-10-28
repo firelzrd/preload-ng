@@ -1074,6 +1074,7 @@ mod tests {
                 skipped_resident: Vec::new(),
                 memory_policy: None,
                 sort: Default::default(),
+                segment_cap: 0,
             }
         }
 

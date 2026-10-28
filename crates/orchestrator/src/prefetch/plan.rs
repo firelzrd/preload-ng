@@ -27,6 +27,8 @@ pub struct PrefetchPlan {
     /// score's, so a lower-scored map can only overtake a higher-scored one inside a segment,
     /// which is read whole anyway.
     pub sort: config::SortStrategy,
+    /// The most one segment may hold, in bytes (`system.prefetch_segment_mib`). 0: no cap.
+    pub segment_cap: u64,
 }
 
 impl PrefetchPlan {

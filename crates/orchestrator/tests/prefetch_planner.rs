@@ -118,3 +118,32 @@ fn the_plan_stays_in_score_order_and_carries_the_sort_strategy() {
         assert_eq!(plan.sort, sort);
     }
 }
+
+/// `system.prefetch_segment_mib` reaches the prefetcher through the plan, in bytes.
+#[test]
+fn the_plan_carries_the_segment_cap() {
+    let mem = MemStat {
+        total: 0,
+        available: 64,
+        free: 64,
+        cached: 0,
+        pagein: 0,
+        pageout: 0,
+    };
+    let plan_with = |mib: Option<u64>| {
+        let mut config = Config::default();
+        if let Some(mib) = mib {
+            config.system.prefetch_segment_mib = mib;
+        }
+        GreedyPrefetchPlanner::new(&config).plan(
+            &Prediction::default(),
+            &Stores::default(),
+            &mem,
+            &ResidencyCache::new(0),
+            0,
+        )
+    };
+    assert_eq!(plan_with(None).segment_cap, 256 << 20, "the default");
+    assert_eq!(plan_with(Some(64)).segment_cap, 64 << 20);
+    assert_eq!(plan_with(Some(0)).segment_cap, 0, "no cap");
+}
