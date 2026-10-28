@@ -175,8 +175,9 @@ whether each of the two is running. `delta` fits one linear map, by least
 squares, from the set of programs in use (running, or seen by any source this
 cycle) to the programs that come into use next cycle. It keeps how often
 programs were in use together and what followed, and each cycle solves for the
-map exactly (conjugate gradients on a sparse system, a few milliseconds for a
-thousand programs). An estimate is a probability and never climbs towards 1,
+map exactly, by keeping a Cholesky factor up to date (about 0.5 ms a cycle for
+750 programs; the matrices are dense, about 20 bytes × programs², 11 MB for
+750). An estimate is a probability and never climbs towards 1,
 and two programs that predict the same thing do not count the same evidence
 twice. Until a program has been seen a few times its estimates are held back by
 a prior worth one observation. It is linear, so "C follows only when A and B
