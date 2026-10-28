@@ -46,6 +46,15 @@ impl ExeStore {
         }
     }
 
+    /// Number of entries, without walking them.
+    pub fn len(&self) -> usize {
+        self.exes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exes.is_empty()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (ExeId, &Exe)> {
         self.exes.iter()
     }

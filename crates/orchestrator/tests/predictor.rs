@@ -83,12 +83,7 @@ fn the_model_scores_a_stopped_exe_from_an_edge_to_a_running_one() {
 
     // For a map tied to only one exe, `1 - (1 - s) = s`, so that exe's
     // score comes out as is.
-    let map_score = prediction
-        .map_scores
-        .get(&map_id)
-        .copied()
-        .unwrap()
-        .to_f32();
+    let map_score = prediction.map_scores.get(&stores, map_id).unwrap().to_f32();
     assert!((map_score - a_score).abs() < 1e-3);
 }
 
@@ -156,25 +151,26 @@ fn map_scores_combine_every_exe_that_uses_the_map() {
 
     // A map used by 2 exes gets "the probability that either one of them is needed".
     // 1 - (1 - 0.5)(1 - 0.5) = 0.75
-    let shared_score = map_scores.get(&shared).copied().unwrap().to_f32();
+    let shared_score = map_scores.get(&stores, shared).unwrap().to_f32();
     assert!((shared_score - 0.75).abs() < 1e-2, "got {shared_score}");
 
     // With only one, that exe's score as is.
-    let only_a_score = map_scores.get(&only_a).copied().unwrap().to_f32();
+    let only_a_score = map_scores.get(&stores, only_a).unwrap().to_f32();
     assert!((only_a_score - 0.5).abs() < 1e-2, "got {only_a_score}");
 }
 
-/// A map no exe refers to has score 0.
+/// A map no exe refers to gets no score.
 ///
-/// The planner filters on `> 0`, so if this were not 0, isolated maps would keep getting into the
-/// plan.
+/// The planner walks only maps with a score above zero, so if it got one, isolated maps would
+/// keep getting into the plan.
 #[test]
-fn an_unreferenced_map_scores_zero() {
+fn an_unreferenced_map_gets_no_score() {
     let mut stores = Stores::default();
     let orphan = stores.ensure_map(MapSegment::new("/usr/lib/orphan.so", 0, 4096, 0));
 
     let map_scores = derive_map_scores(&stores, &rustc_hash::FxHashMap::default());
-    assert_eq!(map_scores.get(&orphan).copied().unwrap().to_f32(), 0.0);
+    assert_eq!(map_scores.get(&stores, orphan), None);
+    assert_eq!(map_scores.ranked(&stores).count(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +311,7 @@ proptest! {
         for (id, score) in prediction.exe_scores {
             assert_bounded(&format!("exe {id:?}"), score)?;
         }
-        for (id, score) in prediction.map_scores {
+        for (id, score) in prediction.map_scores.ranked(&stores) {
             assert_bounded(&format!("map {id:?}"), score)?;
         }
     }
@@ -369,7 +365,7 @@ proptest! {
             stores.attach_map(id, map);
             exe_scores.insert(id, f16::from_f32(*score));
         }
-        for (id, score) in derive_map_scores(&stores, &exe_scores) {
+        for (id, score) in derive_map_scores(&stores, &exe_scores).ranked(&stores) {
             assert_bounded(&format!("map {id:?}"), score)?;
         }
     }

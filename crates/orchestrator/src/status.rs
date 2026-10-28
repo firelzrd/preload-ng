@@ -276,15 +276,11 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
     } = input;
 
     let counts = Counts {
-        exes: stores.exes.iter().count(),
-        maps: stores.maps.iter().count(),
+        exes: stores.exes.len(),
+        maps: stores.maps.len(),
         model_entries,
         active_exes: stores.active.exes().len(),
-        scored_maps: prediction
-            .map_scores
-            .values()
-            .filter(|score| **score > f16::ZERO)
-            .count(),
+        scored_maps: prediction.map_scores.positive(stores),
         new_exes,
         new_maps,
         gone_exes,
@@ -335,17 +331,17 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
 
 /// Returns the top `top_n` maps by score, together with whether each entered the plan.
 ///
-/// **Not everything is sorted.** The top `top_n` are selected first, and only
-/// those are sorted (O(n)). Previously every map with a positive score was
-/// sorted, comparing ties by path. When a recursive grep swelled the maps to
-/// 6 million, they all had the same score derived from the same exe, so most
-/// comparisons were path comparisons, and outside the tick it used up one
-/// core for about 17 seconds per cycle (measured: 2.65 seconds for 1 million
-/// ties).
+/// **Nothing per map is sorted.** Maps that share a set of exes share a score,
+/// so only their classes are sorted ([`crate::prediction::MapScores::ranked`])
+/// and the first `top_n` maps are read off them. Once every map with a
+/// positive score was sorted, comparing ties by path: when a recursive grep
+/// swelled the maps to 6 million, they all had the same score derived from the
+/// same exe, and outside the tick it used up one core for about 17 seconds per
+/// cycle (measured: 2.65 seconds for 1 million ties).
 ///
-/// Ties are broken by `MapId` order. If the order of ties varied per tick the
-/// TUI rows would flicker, so the order must be deterministic, but it does not
-/// have to be the path.
+/// Ties are broken by class, then by `MapId`. If the order of ties varied per
+/// tick the TUI rows would flicker, so the order must be deterministic, but it
+/// does not have to be the path.
 fn top_scored_maps(
     stores: &Stores,
     prediction: &Prediction,
@@ -353,22 +349,13 @@ fn top_scored_maps(
     top_n: usize,
 ) -> Vec<ScoredMap> {
     let planned: rustc_hash::FxHashSet<MapId> = plan.maps.iter().copied().collect();
-    let mut scored: Vec<(MapId, f32)> = prediction
+    // Already in rank order: descending score, ties by class, then by MapId.
+    let scored: Vec<(MapId, f32)> = prediction
         .map_scores
-        .iter()
-        .filter(|(_, score)| **score > f16::ZERO)
-        .map(|(id, score)| (*id, score.to_f32()))
+        .ranked(stores)
+        .take(top_n)
+        .map(|(id, score)| (id, score.to_f32()))
         .collect();
-    // Descending score, ties by ascending MapId.
-    let rank = |a: &(MapId, f32), b: &(MapId, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-    if top_n == 0 {
-        return Vec::new();
-    }
-    if scored.len() > top_n {
-        scored.select_nth_unstable_by(top_n - 1, rank);
-        scored.truncate(top_n);
-    }
-    scored.sort_unstable_by(rank);
     scored
         .into_iter()
         .filter_map(|(id, score)| {
@@ -747,8 +734,8 @@ mod scored_map_tests {
         stores.attach_map(exe, cold);
 
         let mut prediction = Prediction::default();
-        prediction.map_scores.insert(hot, f16::from_f32(0.9));
-        prediction.map_scores.insert(cold, f16::from_f32(0.1));
+        prediction.map_scores.pin(hot, f16::from_f32(0.9));
+        prediction.map_scores.pin(cold, f16::from_f32(0.1));
 
         // A situation where the budget let only hot into the plan.
         let plan = PrefetchPlan {
@@ -784,12 +771,12 @@ mod scored_map_tests {
         for i in 0..1000 {
             let id = stores.ensure_map(MapSegment::new(format!("/data/f{i:04}"), 0, 4096, 0));
             stores.attach_map(exe, id);
-            prediction.map_scores.insert(id, f16::from_f32(0.25));
+            prediction.map_scores.pin(id, f16::from_f32(0.25));
             tied.push(id);
         }
         let best = stores.ensure_map(MapSegment::new("/lib/best.so", 0, 4096, 0));
         stores.attach_map(exe, best);
-        prediction.map_scores.insert(best, f16::from_f32(0.9));
+        prediction.map_scores.pin(best, f16::from_f32(0.9));
 
         let top = top_scored_maps(&stores, &prediction, &PrefetchPlan::empty(), 3);
         tied.sort();
@@ -821,7 +808,7 @@ mod scored_map_tests {
         stores.attach_map(exe, map);
 
         let mut prediction = Prediction::default();
-        prediction.map_scores.insert(map, f16::ZERO);
+        prediction.map_scores.pin(map, f16::ZERO);
 
         assert!(top_scored_maps(&stores, &prediction, &PrefetchPlan::empty(), 10).is_empty());
     }

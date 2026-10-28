@@ -465,7 +465,7 @@ impl PreloadEngine {
         Ok(TickReport {
             scan_id: self.scan_id,
             model_delta,
-            prediction: prediction.summarize(),
+            prediction: prediction.summarize(&self.stores),
             prefetch,
             memstat,
         })
@@ -813,8 +813,8 @@ impl PreloadEngine {
     }
 
     fn dump_status(&self) {
-        let exe_count = self.stores.exes.iter().count();
-        let map_count = self.stores.maps.iter().count();
+        let exe_count = self.stores.exes.len();
+        let map_count = self.stores.maps.len();
         let model_entries = self.services.model.size();
         let active_count = self.stores.active.exes().len();
 
@@ -2019,5 +2019,118 @@ mod tests {
             .model
             .rows
             .len()
+    }
+
+    /// Cost of turning exe scores into a prefetch plan on a real state DB.
+    ///
+    /// `PRELOAD_BENCH_DB=/path/to/state.db cargo test --release -p orchestrator --lib \
+    ///   -- --ignored --nocapture plan_cost_on_a_real_db`
+    ///
+    /// The DB is copied first (opening it runs migrations). Exe scores are synthetic: about a
+    /// sixth of the exes running (score 0), the rest spread over (1e-6, 0.5), and every 70th
+    /// scored map remembered as resident. Timings move with whatever else the machine is doing;
+    /// compare runs pinned to one core (`taskset -c N`) on a quiet machine.
+    ///
+    /// On a production DB after the grep cleanup (300,817 maps in 928 classes) deriving took
+    /// 37.5 ms and planning 5.5 ms when scores were kept per map in hash tables; per class,
+    /// about 7 us and 0.2 ms.
+    #[tokio::test]
+    #[ignore]
+    async fn plan_cost_on_a_real_db() {
+        let Ok(source) = std::env::var("PRELOAD_BENCH_DB") else {
+            eprintln!("set PRELOAD_BENCH_DB");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        std::fs::copy(&source, &db).unwrap();
+        let repo = SqliteRepository::new(db).await.unwrap();
+        let started = std::time::Instant::now();
+        let snapshot = repo.load().await.unwrap();
+        let stores = PreloadEngine::stores_from_snapshot(snapshot.state, u64::MAX).expect("stores");
+        println!(
+            "loaded in {:?}: exes {}, maps {}",
+            started.elapsed(),
+            stores.exes.len(),
+            stores.maps.len()
+        );
+
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let exe_scores: rustc_hash::FxHashMap<crate::domain::ExeId, half::f16> = stores
+            .exes
+            .iter()
+            .map(|(id, _)| {
+                let r = next();
+                let score = if r < 1.0 / 6.0 {
+                    0.0
+                } else {
+                    (r * 0.5).max(1e-6)
+                };
+                (id, half::f16::from_f32(score as f32))
+            })
+            .collect();
+
+        let time = |label: &str, runs: u32, f: &mut dyn FnMut()| {
+            let mut best = Duration::MAX;
+            for _ in 0..runs {
+                let started = std::time::Instant::now();
+                f();
+                best = best.min(started.elapsed());
+            }
+            println!("  {label:24} {best:?} (best of {runs})");
+        };
+
+        let mut prediction = Prediction::default();
+        time("derive_map_scores", 20, &mut || {
+            prediction = Prediction {
+                map_scores: crate::prediction::derive_map_scores(&stores, &exe_scores),
+                exe_scores: exe_scores.clone(),
+            };
+        });
+        let planner = crate::prefetch::GreedyPrefetchPlanner::new(&Config::default());
+        let mem = MemStat {
+            total: 30 * 1024 * 1024,
+            available: 16 * 1024 * 1024,
+            free: 4 * 1024 * 1024,
+            cached: 12 * 1024 * 1024,
+            pagein: 0,
+            pageout: 0,
+        };
+        // About what production holds: a few thousand maps confirmed resident.
+        let mut residency = ResidencyCache::new(5);
+        let sample: Vec<crate::domain::MapId> =
+            crate::prediction::derive_map_scores(&stores, &exe_scores)
+                .ranked(&stores)
+                .step_by(70)
+                .map(|(id, _)| id)
+                .collect();
+        residency.record_resident(1, sample);
+        println!("  resident entries {}", residency.len());
+        let mut planned = 0;
+        time("plan", 20, &mut || {
+            planned = planner
+                .plan(&prediction, &stores, &mem, &residency, 2)
+                .maps
+                .len();
+        });
+        println!(
+            "  planned {planned} maps, scored {}",
+            prediction.map_scores.len(&stores)
+        );
+        let mut unsorted = Config::default();
+        unsorted.system.sortstrategy = config::SortStrategy::None;
+        let unsorted = crate::prefetch::GreedyPrefetchPlanner::new(&unsorted);
+        time("plan, no sort", 20, &mut || {
+            planned = unsorted
+                .plan(&prediction, &stores, &mem, &residency, 2)
+                .maps
+                .len();
+        });
     }
 }

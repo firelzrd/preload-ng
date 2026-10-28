@@ -13,5 +13,5 @@ pub use plan::{PrefetchPlan, PrefetchReport};
 pub use planner::{GreedyPrefetchPlanner, PrefetchPlanner};
 pub use prefetcher::{NoopPrefetcher, Prefetcher};
 pub use registry::{AUTO, PrefetchRegistry, RegistryError};
-pub use residency::ResidencyCache;
+pub use residency::{ResidencyCache, ResidentSlots};
 pub use strategy::{FetchStrategy, MadviseStrategy, ReadStrategy, ReadaheadStrategy};

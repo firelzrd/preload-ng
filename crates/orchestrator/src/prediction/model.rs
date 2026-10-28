@@ -19,10 +19,10 @@
 //! `learn` is always called regardless of the `dopredict` setting: the model is not left to go
 //! cold while prefetch is stopped.
 
-use crate::domain::{ExeId, MapId};
+use crate::domain::ExeId;
 use crate::observation::ModelDelta;
-use crate::prediction::{Prediction, PredictorStatus};
-use crate::stores::Stores;
+use crate::prediction::{MapScores, Prediction, PredictorStatus};
+use crate::stores::{Stores, slot};
 use half::f16;
 use rustc_hash::FxHashMap;
 use std::path::PathBuf;
@@ -196,33 +196,46 @@ impl ModelState {
 /// current [`crate::stores::ExeMapIndex`] cannot hold values on edges, so the weight is always
 /// 1, and under that assumption this formula is correct.
 ///
-/// It uses a 4-lane parallel accumulator so that the compiler can auto-vectorize it for maps
-/// tied to many exes.
-pub fn derive_map_scores(
-    stores: &Stores,
-    exe_scores: &FxHashMap<ExeId, f16>,
-) -> FxHashMap<MapId, f16> {
-    let mut map_scores =
-        FxHashMap::with_capacity_and_hasher(stores.maps.iter().count(), Default::default());
-
-    for (map_id, _map) in stores.maps.iter() {
-        let mut acc = [1.0f32; 4];
-        let mut lane = 0usize;
-        for exe_id in stores.exe_maps.exes_for_map(map_id) {
-            let exe_score = exe_scores
-                .get(&exe_id)
-                .copied()
-                .unwrap_or(f16::ZERO)
-                .to_f32();
-            acc[lane] *= 1.0 - exe_score;
-            lane = (lane + 1) & 3;
-        }
-        let not_needed = acc[0] * acc[1] * acc[2] * acc[3];
-        let needed = (1.0 - not_needed).clamp(0.0, 1.0);
-        map_scores.insert(map_id, f16::from_f32(needed));
+/// The formula is applied once per class of maps that share a set of exes
+/// ([`crate::stores::ExeMapIndex`]), not once per map: a production state DB had 300,817 maps
+/// in 928 classes, and deriving per map, through two hash lookups per edge and a fresh table
+/// of 300,000 entries, took 37 ms a cycle. The exe scores are first laid out as a dense array
+/// by slot number, so each class's product is a run of plain indexed loads.
+pub fn derive_map_scores(stores: &Stores, exe_scores: &FxHashMap<ExeId, f16>) -> MapScores {
+    // 1 - score, by exe slot. An exe the model did not score keeps 1 (score 0).
+    let width = exe_scores
+        .keys()
+        .map(|id| slot(*id) as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut keep = vec![1.0f32; width];
+    for (id, score) in exe_scores {
+        keep[slot(*id) as usize] = 1.0 - score.to_f32();
     }
 
-    map_scores
+    let mut by_class = vec![f16::ZERO; stores.exe_maps.class_capacity()];
+    for (id, class) in stores.exe_maps.classes() {
+        let not_needed = product(&class.exe_slots, &keep);
+        by_class[id as usize] = f16::from_f32((1.0 - not_needed).clamp(0.0, 1.0));
+    }
+    MapScores::from_classes(by_class)
+}
+
+/// `Π keep[slot]` over `slots`, with four independent partial products so that a long class
+/// does not serialize on one multiply chain.
+fn product(slots: &[u32], keep: &[f32]) -> f32 {
+    let mut acc = [1.0f32; 4];
+    let chunks = slots.chunks_exact(4);
+    let rest = chunks.remainder();
+    for chunk in chunks {
+        for (lane, slot) in chunk.iter().enumerate() {
+            acc[lane] *= keep.get(*slot as usize).copied().unwrap_or(1.0);
+        }
+    }
+    for slot in rest {
+        acc[0] *= keep.get(*slot as usize).copied().unwrap_or(1.0);
+    }
+    (acc[0] * acc[1]) * (acc[2] * acc[3])
 }
 
 #[cfg(test)]

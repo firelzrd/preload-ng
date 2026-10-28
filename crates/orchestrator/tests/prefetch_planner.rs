@@ -41,9 +41,9 @@ fn planner_selects_maps_within_budget() {
     let map_c = stores.ensure_map(MapSegment::new("/c", 0, 1024, 0));
 
     let mut prediction = Prediction::default();
-    prediction.map_scores.insert(map_a, f16::from_f32(0.9));
-    prediction.map_scores.insert(map_b, f16::from_f32(0.8));
-    prediction.map_scores.insert(map_c, f16::from_f32(0.7));
+    prediction.map_scores.pin(map_a, f16::from_f32(0.9));
+    prediction.map_scores.pin(map_b, f16::from_f32(0.8));
+    prediction.map_scores.pin(map_c, f16::from_f32(0.7));
 
     let mem = MemStat {
         total: 0,
@@ -89,9 +89,9 @@ fn planner_sorts_by_block_with_score_tiebreak() {
     let map_c = stores.ensure_map(segment_with_meta(&path, 4096, 1024, device, inode));
 
     let mut prediction = Prediction::default();
-    prediction.map_scores.insert(map_a, f16::ONE);
-    prediction.map_scores.insert(map_b, f16::ONE);
-    prediction.map_scores.insert(map_c, f16::ONE);
+    prediction.map_scores.pin(map_a, f16::ONE);
+    prediction.map_scores.pin(map_b, f16::ONE);
+    prediction.map_scores.pin(map_c, f16::ONE);
 
     let mem = MemStat {
         total: 0,
@@ -136,8 +136,8 @@ fn planner_sorts_by_inode_with_score_tiebreak() {
     let map_b = stores.ensure_map(segment_with_meta(&path_b, 0, 1024, device_b, inode_b));
 
     let mut prediction = Prediction::default();
-    prediction.map_scores.insert(map_a, f16::ONE);
-    prediction.map_scores.insert(map_b, f16::ONE);
+    prediction.map_scores.pin(map_a, f16::ONE);
+    prediction.map_scores.pin(map_b, f16::ONE);
 
     let mem = MemStat {
         total: 0,

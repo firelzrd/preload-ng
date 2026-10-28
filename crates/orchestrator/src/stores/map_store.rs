@@ -49,6 +49,15 @@ impl MapStore {
         }
     }
 
+    /// Number of entries, without walking them.
+    pub fn len(&self) -> usize {
+        self.maps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.maps.is_empty()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (MapId, &MapSegment)> {
         self.maps.iter()
     }

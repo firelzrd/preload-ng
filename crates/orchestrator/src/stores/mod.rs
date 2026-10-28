@@ -6,7 +6,7 @@ mod exe_store;
 mod map_store;
 
 pub use active_set::ActiveSet;
-pub use exe_map_index::ExeMapIndex;
+pub use exe_map_index::{ExeMapIndex, MapClass, slot};
 pub use exe_store::ExeStore;
 pub use map_store::MapStore;
 
@@ -56,7 +56,8 @@ impl Stores {
     }
 
     pub fn attach_map(&mut self, exe_id: ExeId, map_id: MapId) {
-        self.exe_maps.attach(exe_id, map_id);
+        let length = self.maps.get(map_id).map_or(0, |map| map.length);
+        self.exe_maps.attach(exe_id, map_id, length);
     }
 
     pub fn remove_map_by_key(&mut self, key: &crate::domain::MapKey) {

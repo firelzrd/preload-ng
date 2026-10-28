@@ -38,6 +38,7 @@
 //!    window is narrower than relying on expiry alone.
 
 use crate::domain::MapId;
+use crate::stores::slot;
 use rustc_hash::FxHashMap;
 
 /// When available memory drops by this fraction, drop everything remembered.
@@ -109,6 +110,34 @@ impl ResidencyCache {
         }
     }
 
+    /// The maps believed resident at `now`, as a bit per map slot, for testing every map of a
+    /// plan.
+    ///
+    /// The planner asks about every map with a score, hundreds of thousands a cycle, while
+    /// only a few thousand are remembered. A bit per slot is 37.5 KiB for 300,000 maps and
+    /// stays in cache; looking each map up in a table keyed by map, or in an array of
+    /// remembered entries by slot (4.8 MiB), missed the cache on almost every map (measured:
+    /// 0.56 ms of a 0.69 ms plan). `live` says whether a remembered map still exists, so a
+    /// bit never stands for another map that has taken the slot since.
+    pub fn resident_slots(&self, now: u64, live: impl Fn(MapId) -> bool) -> ResidentSlots {
+        let mut words = Vec::new();
+        let mut maps = Vec::new();
+        if self.is_enabled() {
+            for (&map_id, &at) in &self.confirmed {
+                if now.saturating_sub(at) < self.ttl_ticks && live(map_id) {
+                    let slot = slot(map_id) as usize;
+                    if slot / 64 >= words.len() {
+                        words.resize(slot / 64 + 1, 0u64);
+                    }
+                    words[slot / 64] |= 1 << (slot % 64);
+                    maps.push(map_id);
+                }
+            }
+        }
+        maps.sort_unstable();
+        ResidentSlots { words, maps }
+    }
+
     /// Drops expired entries.
     ///
     /// `believed_resident` checks the expiry, so leaving them gives no wrong
@@ -126,6 +155,29 @@ impl ResidencyCache {
 
     pub fn is_empty(&self) -> bool {
         self.confirmed.is_empty()
+    }
+}
+
+/// See [`ResidencyCache::resident_slots`].
+#[derive(Debug, Default)]
+pub struct ResidentSlots {
+    words: Vec<u64>,
+    /// The same maps as a list, in `MapId` order.
+    maps: Vec<MapId>,
+}
+
+impl ResidentSlots {
+    /// Whether `map` is believed resident.
+    #[inline(always)]
+    pub fn contains(&self, map: MapId) -> bool {
+        let slot = slot(map) as usize;
+        let word = self.words.get(slot / 64).copied().unwrap_or(0);
+        (word >> (slot % 64)) & 1 == 1
+    }
+
+    /// The maps believed resident, in `MapId` order.
+    pub fn maps(&self) -> &[MapId] {
+        &self.maps
     }
 }
 
