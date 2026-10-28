@@ -103,6 +103,11 @@ impl ExeMapIndex {
         }
     }
 
+    /// Number of maps used by at least one exe.
+    pub fn used_maps(&self) -> usize {
+        self.map_to_exes.len()
+    }
+
     /// The live classes with their numbers.
     pub fn classes(&self) -> impl Iterator<Item = (u32, &MapClass)> {
         self.classes

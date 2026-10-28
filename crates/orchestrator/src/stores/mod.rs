@@ -40,6 +40,10 @@ pub struct Stores {
     pub active: ActiveSet,
     pub model_time: u64,
     pub last_accounting_time: u64,
+    /// No exe or map kept by the last full pass of [`Self::forget_stale`] was last seen
+    /// before this time. Times only grow and new entries start at the present, so until the
+    /// cutoff passes it nothing can have gone stale.
+    pub stale_floor: u64,
 }
 
 impl Stores {
@@ -95,11 +99,21 @@ impl Stores {
     /// This is forgetting **per entity**, not per edge. Once exe E and map M have been
     /// observed together, the (E, M) edge stays as long as M keeps being used by other exes.
     /// Decaying edge weights is the prediction model's job.
+    ///
+    /// Most cycles have nothing to forget, and finding that out by walking every exe and map
+    /// took 9.4 ms a cycle with 300,000 maps. So the full pass runs only when something can be
+    /// due: when the cutoff has passed [`Self::stale_floor`], or when some map is used by no
+    /// exe (which only removing exes, or adding a map not yet attached, can cause, and which
+    /// shows as fewer used maps than maps).
     pub fn forget_stale(&mut self, now: u64, retention: u64) -> Forgotten {
         if retention == 0 {
             return Forgotten::default();
         }
         let cutoff = now.saturating_sub(retention);
+        // Stale means last seen before the cutoff, so a cutoff at or below the floor finds nothing.
+        if cutoff <= self.stale_floor && self.exe_maps.used_maps() == self.maps.len() {
+            return Forgotten::default();
+        }
 
         let active = self.active.exes();
         let stale_exes: Vec<ExeId> = self
@@ -130,9 +144,97 @@ impl Stores {
             self.maps.remove(*id);
         }
 
+        let exe_floor = self
+            .exes
+            .iter()
+            .map(|(_, exe)| exe.last_seen_time.unwrap_or(0))
+            .min();
+        let map_floor = self.maps.iter().map(|(_, map)| map.update_time).min();
+        self.stale_floor = exe_floor.into_iter().chain(map_floor).min().unwrap_or(now);
+
         Forgotten {
             exes: stale_exes.len(),
             maps: stale_maps.len(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::MapSegment;
+    use proptest::prelude::*;
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        /// An exe seen now, with a map it uses (either may already exist).
+        Seen(u8, u8),
+        /// A map added without any exe using it.
+        Orphan(u8),
+        /// Time passes.
+        Wait(u16),
+        Forget,
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (0u8..6, 0u8..12).prop_map(|(e, m)| Op::Seen(e, m)),
+            (0u8..12).prop_map(Op::Orphan),
+            (1u16..400).prop_map(Op::Wait),
+            Just(Op::Forget),
+        ]
+    }
+
+    fn contents(stores: &Stores) -> (Vec<String>, Vec<String>) {
+        let mut exes: Vec<String> = stores
+            .exes
+            .iter()
+            .map(|(_, exe)| exe.key.path().display().to_string())
+            .collect();
+        let mut maps: Vec<String> = stores
+            .maps
+            .iter()
+            .map(|(_, map)| map.path.display().to_string())
+            .collect();
+        exes.sort();
+        maps.sort();
+        (exes, maps)
+    }
+
+    proptest! {
+        /// Skipping the full pass when nothing can be due forgets exactly what the full pass
+        /// would have.
+        #[test]
+        fn skipping_the_pass_forgets_the_same_things(ops in prop::collection::vec(op(), 0..80)) {
+            const RETENTION: u64 = 1000;
+            let mut fast = Stores::default();
+            let mut full = Stores::default();
+            let mut now = 0u64;
+            for op in ops {
+                match op {
+                    Op::Seen(e, m) => {
+                        for stores in [&mut fast, &mut full] {
+                            let exe = stores.ensure_exe(ExeKey::new(format!("/bin/e{e}")));
+                            stores.exes.get_mut(exe).unwrap().last_seen_time = Some(now);
+                            let map = stores.ensure_map(MapSegment::new(format!("/lib/m{m}"), 0, 4096, now));
+                            stores.attach_map(exe, map);
+                        }
+                    }
+                    Op::Orphan(m) => {
+                        for stores in [&mut fast, &mut full] {
+                            stores.ensure_map(MapSegment::new(format!("/lib/o{m}"), 0, 4096, now));
+                        }
+                    }
+                    Op::Wait(dt) => now += u64::from(dt),
+                    Op::Forget => {
+                        full.stale_floor = 0;
+                        let a = fast.forget_stale(now, RETENTION);
+                        let b = full.forget_stale(now, RETENTION);
+                        prop_assert_eq!(a, b);
+                        prop_assert_eq!(contents(&fast), contents(&full));
+                    }
+                }
+            }
         }
     }
 }

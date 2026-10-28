@@ -2123,6 +2123,24 @@ mod tests {
             "  planned {planned} maps, scored {}",
             prediction.map_scores.len(&stores)
         );
+        {
+            let mut stores =
+                PreloadEngine::stores_from_snapshot(repo.load().await.unwrap().state, u64::MAX)
+                    .expect("stores");
+            let now = stores.model_time;
+            let retention = Config::default().model.retention.as_secs();
+            let mut forgotten = crate::stores::Forgotten::default();
+            time("forget_stale (nothing due)", 5, &mut || {
+                forgotten = stores.forget_stale(now, retention);
+            });
+            println!(
+                "  forgot {forgotten:?}; cutoff {} floor {} used {} maps {}",
+                now.saturating_sub(retention),
+                stores.stale_floor,
+                stores.exe_maps.used_maps(),
+                stores.maps.len()
+            );
+        }
         let mut unsorted = Config::default();
         unsorted.system.sortstrategy = config::SortStrategy::None;
         let unsorted = crate::prefetch::GreedyPrefetchPlanner::new(&unsorted);
@@ -2132,5 +2150,55 @@ mod tests {
                 .maps
                 .len();
         });
+    }
+
+    /// Cost of one cycle's observation bookkeeping on this machine's real `/proc`, applied to
+    /// stores loaded from a real state DB. Run as root to see every process:
+    ///
+    /// `sudo PRELOAD_BENCH_DB=... target/release/deps/orchestrator-* --ignored --nocapture \
+    ///   --exact engine::tests::update_cost_on_this_machine`
+    #[tokio::test]
+    #[ignore]
+    async fn update_cost_on_this_machine() {
+        let Ok(source) = std::env::var("PRELOAD_BENCH_DB") else {
+            eprintln!("set PRELOAD_BENCH_DB");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        std::fs::copy(&source, &db).unwrap();
+        let repo = SqliteRepository::new(db).await.unwrap();
+        let mut stores =
+            PreloadEngine::stores_from_snapshot(repo.load().await.unwrap().state, u64::MAX)
+                .expect("stores");
+        let config = Config::default();
+        let admission = crate::observation::DefaultAdmissionPolicy::new(&config);
+        let mut updater = crate::observation::DefaultModelUpdater::new(&config);
+        let mut scanner = crate::observation::CompositeScanner::procfs_only();
+
+        let mut now = stores.model_time;
+        for round in 0..6 {
+            now += 20;
+            let started = std::time::Instant::now();
+            let observation = scanner.scan(now, round).expect("scan");
+            let scanned = started.elapsed();
+            let (mut exes, mut maps) = (0usize, 0usize);
+            for event in &observation {
+                match event {
+                    ObservationEvent::ExeSeen { .. } => exes += 1,
+                    ObservationEvent::MapSeen { .. } => maps += 1,
+                    _ => {}
+                }
+            }
+            let started = std::time::Instant::now();
+            let delta = updater
+                .apply(&mut stores, &observation, &admission)
+                .expect("apply");
+            let applied = started.elapsed();
+            println!(
+                "  round {round}: scan {scanned:?}, apply {applied:?}; events: {exes} exe, {maps} map; new maps {}",
+                delta.new_maps.len()
+            );
+        }
     }
 }
