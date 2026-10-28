@@ -188,10 +188,13 @@ are both in use" is out of its reach (as it is of the pairwise chains).
   7 days). Each cycle the statistics are multiplied by `1 - cycle/memory`, a
   half-life of about 0.69 × `memory`. Nothing fades while the daemon is not
   running. For a program not in use, the evidence for and against what it
-  predicts fades together, so its estimate stays and only the confidence drops;
-  once that falls to about one observation the estimate returns to zero
-  (`memory × ln n` for a program seen `n` times: about a month for 100). `0`
-  never forgets, which stops the model following a change of habit.
+  predicts fades together, so its estimate stays and only the confidence drops.
+  Once the evidence that a program was used falls below one observation, the
+  program leaves the model (`memory × ln n` for a program in use for `n`
+  cycles: about a month for 100, two cycles for a program that ran once). This
+  is what keeps the hundreds of one-off programs of a build (cargo's
+  `build-script-build`) from piling up. `0` never forgets and never drops
+  anything, which also stops the model following a change of habit.
 
 ### `[model.memory]`
 

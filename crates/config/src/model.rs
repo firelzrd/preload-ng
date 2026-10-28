@@ -77,10 +77,12 @@ pub struct DeltaPolicy {
     /// only while the daemon runs, so nothing fades while the machine is off.
     /// For a program that is not in use, the evidence for and against what it
     /// predicts fades together: its estimate stays and only the confidence in
-    /// it drops, until that falls to about one observation (`memory × ln n`
-    /// for a program seen `n` times, a month for 100 with the default).
+    /// it drops. Once the evidence that a program was used falls below one
+    /// observation, the program leaves the model (`memory × ln n` for a
+    /// program in use for `n` cycles: a month for 100 with the default, two
+    /// cycles for a program that ran once).
     ///
-    /// `0` never forgets.
+    /// `0` never forgets and never drops anything.
     #[serde_as(as = "serde_with::DurationSeconds")]
     pub memory: Duration,
 }
