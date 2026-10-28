@@ -97,27 +97,98 @@ impl Plan {
     }
 }
 
-/// Version triple parsed out of a `--version` line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version(pub u64, pub u64, pub u64);
+/// A version parsed out of a `--version` line: the numeric triple and, after a `-`, the
+/// pre-release identifiers. Build metadata after a `+` is dropped, as semver says it does not
+/// affect precedence.
+///
+/// Ordered by semver precedence: the triple numerically (`0.3.10` > `0.3.9`), and for the
+/// same triple a pre-release below the release (`0.4.0-beta2` < `0.4.0`), pre-releases
+/// compared identifier by identifier (numeric ones numerically and below alphanumeric ones,
+/// alphanumeric ones in ASCII order, a shorter list below a longer one it begins).
+///
+/// The pre-release once was dropped, so `0.4.0-beta1` and `0.4.0-beta2` were "the same
+/// version, a different build", and installing beta2 over beta1 needed `--force`, which also
+/// overwrites the config.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Prerelease,
+}
+
+/// Pre-release identifiers; none for a release.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Prerelease(pub Vec<Identifier>);
+
+/// One dot-separated pre-release identifier. The variant order is the precedence: numeric
+/// identifiers rank below alphanumeric ones.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Identifier {
+    Numeric(u64),
+    Alphanumeric(String),
+}
+
+impl Ord for Prerelease {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.0.is_empty(), other.0.is_empty()) {
+            (true, true) => Ordering::Equal,
+            // A release ranks above any of its pre-releases.
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => self.0.cmp(&other.0),
+        }
+    }
+}
+
+impl PartialOrd for Prerelease {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Version {
+    /// A release (no pre-release).
+    pub fn new(major: u64, minor: u64, patch: u64) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+            pre: Prerelease::default(),
+        }
+    }
+}
 
 impl std::fmt::Display for Version {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        for (i, identifier) in self.pre.0.iter().enumerate() {
+            f.write_str(if i == 0 { "-" } else { "." })?;
+            match identifier {
+                Identifier::Numeric(n) => write!(f, "{n}")?,
+                Identifier::Alphanumeric(s) => f.write_str(s)?,
+            }
+        }
+        Ok(())
     }
 }
 
 /// Parse a version out of a `--version` line.
 ///
-/// Accepts `preload-ng 0.3.5`, `0.3.5`, `cli 0.3.4` and a suffix like
-/// `0.3.5-dirty`. Anything that is not three dot-separated numbers is `None`,
-/// and callers must treat `None` as "unknown", never as "old".
+/// Accepts `preload-ng 0.3.5`, `0.3.5`, `cli 0.3.4`, a pre-release like `0.4.0-beta2` or
+/// `0.3.5-dirty`, and build metadata like `0.3.5+abc`. Anything that is not three
+/// dot-separated numbers is `None`, and callers must treat `None` as "unknown", never as
+/// "old".
 pub fn parse_version(text: &str) -> Option<Version> {
     let token = text
         .split_whitespace()
         .rev()
         .find(|token| token.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
-    let core = token.split(['-', '+']).next().unwrap_or(token);
+    let token = token.split('+').next().unwrap_or(token);
+    let (core, pre) = match token.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (token, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
@@ -125,12 +196,33 @@ pub fn parse_version(text: &str) -> Option<Version> {
     if parts.next().is_some() {
         return None;
     }
-    Some(Version(major, minor, patch))
+    let pre = match pre {
+        None => Prerelease::default(),
+        Some(pre) => Prerelease(
+            pre.split('.')
+                .map(|identifier| {
+                    if identifier.is_empty() {
+                        None
+                    } else if identifier.bytes().all(|b| b.is_ascii_digit()) {
+                        identifier.parse().ok().map(Identifier::Numeric)
+                    } else {
+                        Some(Identifier::Alphanumeric(identifier.to_string()))
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?,
+        ),
+    };
+    Some(Version {
+        major,
+        minor,
+        patch,
+        pre,
+    })
 }
 
-/// Compare two version triples numerically (`0.3.10` is newer than `0.3.9`).
-pub fn compare_versions(a: Version, b: Version) -> Ordering {
-    a.cmp(&b)
+/// Compare two versions by semver precedence (see [`Version`]).
+pub fn compare_versions(a: &Version, b: &Version) -> Ordering {
+    a.cmp(b)
 }
 
 /// The binary part of an existing installation.
@@ -178,7 +270,7 @@ pub fn decide_binary(
         }
     };
 
-    let Some(existing_version) = existing.version else {
+    let Some(existing_version) = existing.version.clone() else {
         return refusal(format!(
             "cannot read a version from {} (`--version` printed no version); refusing to \
              overwrite a binary we cannot identify. Check it with `{PRODUCT} --version` \
@@ -187,7 +279,7 @@ pub fn decide_binary(
         ));
     };
 
-    match compare_versions(existing_version, new_version) {
+    match compare_versions(&existing_version, &new_version) {
         Ordering::Greater => refusal(format!(
             "{} is version {existing_version} and the build to install is {new_version}: \
              that is a downgrade, and the older binary cannot read the newer state \
@@ -372,7 +464,7 @@ pub fn plan(options: &InstallOptions) -> Result<Plan> {
     plan.note(format!("binary: {} (built)", built.display()));
 
     let (parsed, version_line) = read_version(&built)?;
-    let new_version = parsed.unwrap_or(Version(0, 0, 0));
+    let new_version = parsed.unwrap_or(Version::new(0, 0, 0));
     plan.note(format!("built version: {version_line}"));
 
     // 3. Existing installation, and the downgrade guard.
@@ -399,6 +491,7 @@ pub fn plan(options: &InstallOptions) -> Result<Plan> {
             existing.sha256,
             existing
                 .version
+                .as_ref()
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "unknown".to_string())
         ));
