@@ -69,6 +69,8 @@ impl Corpus {
                 // given set is warmed as is.
                 budget_bytes: total_bytes,
                 skipped_resident: Vec::new(),
+                // The harness measures the backends on a fixed set; it must not stop early.
+                memory_policy: None,
             },
             stores,
             paths: kept,

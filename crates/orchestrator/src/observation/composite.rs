@@ -50,7 +50,7 @@ impl CompositeScanner {
     /// precondition for `GreedyPrefetchPlanner` to produce a budget. As a source, the moment
     /// a fanotify-only setup was chosen the budget could not be computed and the plan would
     /// be empty. A precondition is not a replaceable component.
-    fn read_memstat() -> Result<MemStat, Error> {
+    pub fn read_memstat() -> Result<MemStat, Error> {
         let mem = Meminfo::current()?;
         let vm = vmstat()?;
         let page = page_size() as i64;

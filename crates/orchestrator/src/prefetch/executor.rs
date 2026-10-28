@@ -13,17 +13,34 @@ use crate::prefetch::strategy::FetchStrategy;
 use crate::prefetch::{PrefetchPlan, PrefetchReport, Prefetcher};
 use crate::stores::Stores;
 use async_trait::async_trait;
-use futures::stream::{self, StreamExt};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use tracing::{debug, info};
+
+/// Fraction of the remaining budget that may be read before it is checked again: 1/16.
+///
+/// Checking the budget before every map would cost more than many of the reads it guards,
+/// so the prefetcher reads on until it has used this share of what the last check found, and
+/// only then looks again (Achilles and the tortoise: each step covers a fixed share of the
+/// distance left). The share is small because a read from slow storage takes time, and a
+/// program that allocates quickly can fill memory meanwhile; a half would let one step
+/// prefetch into memory that is already needed. With 1/16 the checks number about
+/// `16 ln(budget / read size)`, a few hundred to drain 15 GiB in 4 KiB reads, however many
+/// maps the plan holds.
+const CHECK_FRACTION: i64 = 16;
+
+/// Reports the budget as it stands now, in bytes; `None` if it cannot be read.
+pub type BudgetSource = Arc<dyn Fn() -> Option<i64> + Send + Sync>;
 
 pub struct ConcurrentPrefetcher<S: FetchStrategy> {
     strategy: Arc<S>,
     concurrency: usize,
+    /// Overrides how the budget is read while prefetching (tests).
+    budget_source: Option<BudgetSource>,
 }
 
 impl<S: FetchStrategy> ConcurrentPrefetcher<S> {
@@ -31,7 +48,15 @@ impl<S: FetchStrategy> ConcurrentPrefetcher<S> {
         Self {
             strategy: Arc::new(strategy),
             concurrency: concurrency.max(1),
+            budget_source: None,
         }
+    }
+
+    /// Reads the budget from `source` instead of from memory statistics, for plans that carry
+    /// a memory policy.
+    pub fn with_budget_source(mut self, source: BudgetSource) -> Self {
+        self.budget_source = Some(source);
+        self
     }
 }
 
@@ -44,82 +69,263 @@ impl<S: FetchStrategy + std::fmt::Debug> std::fmt::Debug for ConcurrentPrefetche
     }
 }
 
-/// Result of processing one map.
-struct MapOutcome {
-    /// Bytes actually fetched.
-    fetched: u64,
-    /// Bytes in the plan.
-    planned: u64,
+/// The maps of one file, in plan order. A file is opened once for all of them.
+struct FileJob {
+    path: Arc<Path>,
+    maps: Vec<(MapId, MapKey, i64, i64)>,
+}
+
+/// Groups the plan by file. Files come in the order their first map appears, so they are
+/// started in score order.
+fn plan_files(plan: &PrefetchPlan, stores: &Stores) -> Vec<FileJob> {
+    let mut files: Vec<FileJob> = Vec::new();
+    let mut index: rustc_hash::FxHashMap<Arc<Path>, usize> = rustc_hash::FxHashMap::default();
+    for map_id in &plan.maps {
+        let Some(map) = stores.maps.get(*map_id) else {
+            continue;
+        };
+        let at = *index.entry(map.path.clone()).or_insert_with(|| {
+            files.push(FileJob {
+                path: map.path.clone(),
+                maps: Vec::new(),
+            });
+            files.len() - 1
+        });
+        files[at]
+            .maps
+            .push((*map_id, map.key(), map.offset as i64, map.length as i64));
+    }
+    files
+}
+
+/// The bytes the workers may still read before the budget is looked at again, shared by all
+/// of them. See [`CHECK_FRACTION`].
+struct Allowance {
+    left: Mutex<i64>,
+    stop: AtomicBool,
+    checks: AtomicU32,
+    source: Option<BudgetSource>,
+}
+
+impl Allowance {
+    fn new(source: Option<BudgetSource>, budget: i64) -> Self {
+        Self {
+            left: Mutex::new(budget / CHECK_FRACTION),
+            stop: AtomicBool::new(false),
+            checks: AtomicU32::new(0),
+            source,
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Takes `bytes` of allowance for a read. False if the read must not happen: memory has
+    /// run short (and everything after it stops too), or this read alone is larger than what
+    /// is left.
+    fn reserve(&self, bytes: i64) -> bool {
+        if self.stopped() {
+            return false;
+        }
+        let Some(source) = &self.source else {
+            return true;
+        };
+        if bytes <= 0 {
+            return true;
+        }
+        let mut left = self
+            .left
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *left >= bytes {
+            *left -= bytes;
+            return true;
+        }
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        match source() {
+            // Without memory statistics the plan's own budget is all there is to go by.
+            None => {
+                *left = i64::MAX;
+                true
+            }
+            Some(budget) if budget <= 0 => {
+                self.stop.store(true, Ordering::Relaxed);
+                false
+            }
+            Some(budget) => {
+                let share = budget / CHECK_FRACTION;
+                if bytes > budget {
+                    *left = share;
+                    return false;
+                }
+                *left = (share - bytes).max(0);
+                true
+            }
+        }
+    }
+}
+
+/// What one worker did.
+#[derive(Default)]
+struct WorkerReport {
+    report: PrefetchReport,
+}
+
+impl WorkerReport {
+    fn read(&mut self, map_id: MapId, path: &Arc<Path>, planned: u64, fetched: u64) {
+        let report = &mut self.report;
+        report.num_maps += 1;
+        report.fetched_bytes = report.fetched_bytes.saturating_add(fetched);
+        report.skipped_cached_bytes = report
+            .skipped_cached_bytes
+            .saturating_add(planned.saturating_sub(fetched));
+        // Actual reads are also recorded per path. Different segments of the same file can be
+        // in the plan, so they are summed.
+        if fetched > 0 {
+            let slot = report.fetched_per_path.entry(path.clone()).or_insert(0u64);
+            *slot = slot.saturating_add(fetched);
+        }
+        // Not a single byte fetched = all pages resident. Do not check it again on the next
+        // tick.
+        if fetched == 0 && planned > 0 {
+            report.fully_resident.push(map_id);
+        }
+    }
+}
+
+/// Takes files off the shared queue, in plan order, until it is empty.
+fn work<S: FetchStrategy + ?Sized>(
+    strategy: &S,
+    files: &[FileJob],
+    next: &AtomicUsize,
+    allowance: &Allowance,
+) -> PrefetchReport {
+    let mut out = WorkerReport::default();
+    loop {
+        let at = next.fetch_add(1, Ordering::Relaxed);
+        let Some(job) = files.get(at) else {
+            break;
+        };
+        fetch_file(strategy, job, allowance, &mut out);
+    }
+    out.report
+}
+
+/// Processes the maps of one file, opening it once.
+fn fetch_file<S: FetchStrategy + ?Sized>(
+    strategy: &S,
+    job: &FileJob,
+    allowance: &Allowance,
+    out: &mut WorkerReport,
+) {
+    if allowance.stopped() {
+        out.report
+            .not_reached
+            .extend(job.maps.iter().map(|(id, ..)| *id));
+        return;
+    }
+    let file = match open_for_prefetch(&job.path) {
+        Ok(file) => file,
+        Err(err) => {
+            for (_, key, ..) in &job.maps {
+                debug!(?key, %err, "prefetch failed");
+                out.report.failures.push(key.clone());
+            }
+            return;
+        }
+    };
+    for (map_id, key, offset, length) in &job.maps {
+        if allowance.stopped() {
+            out.report.not_reached.push(*map_id);
+            continue;
+        }
+        let planned = (*length).max(0) as u64;
+        if planned == 0 {
+            out.report.num_maps += 1;
+            continue;
+        }
+        // Resident already: nothing to read, nothing to reserve. `cachestat` answers this in
+        // one call, where `mincore` needs an mmap and an munmap around it.
+        let uncached = match cached_bytes(&file, *offset, *length) {
+            Some(cached) if cached >= planned => {
+                out.read(*map_id, &job.path, planned, 0);
+                continue;
+            }
+            Some(cached) => planned - cached,
+            None => planned,
+        };
+        if !allowance.reserve(uncached as i64) {
+            out.report.not_reached.push(*map_id);
+            continue;
+        }
+        match fetch_range(strategy, &file, *offset, *length) {
+            Ok(fetched) => out.read(*map_id, &job.path, planned, fetched),
+            Err(err) => {
+                debug!(?key, %err, "prefetch failed");
+                out.report.failures.push(key.clone());
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl<S: FetchStrategy> Prefetcher for ConcurrentPrefetcher<S> {
     async fn execute(&self, plan: &PrefetchPlan, stores: &Stores) -> PrefetchReport {
-        let mut report = PrefetchReport::default();
-        let tasks = plan_tasks(plan, stores);
+        let files = Arc::new(plan_files(plan, stores));
+        let source: Option<BudgetSource> = match (plan.memory_policy, &self.budget_source) {
+            (None, _) => None,
+            (Some(_), Some(source)) => Some(source.clone()),
+            (Some(policy), None) => {
+                let policy = policy.clamp();
+                Some(Arc::new(move || {
+                    let mem = crate::observation::CompositeScanner::read_memstat().ok()?;
+                    Some((crate::prefetch::planner::budget_kb(policy, &mem) * 1024) as i64)
+                }))
+            }
+        };
+        let allowance = Arc::new(Allowance::new(source, plan.budget_bytes as i64));
+        let next = Arc::new(AtomicUsize::new(0));
 
-        // Build `buffer_unordered` once, outside the loop.
-        //
-        // This used to put `stream.by_ref().buffer_unordered(n).next().await`
-        // in the while condition, which **rebuilds the adapter on every
-        // iteration**. Once one item was taken, the adapter was dropped, and
-        // the other futures running concurrently were thrown away with it.
-        // With concurrency = 1 only one is queued at a time, so it never
-        // surfaced, and since the default was 1 nobody noticed. At 2 or more,
-        // most of the plan silently does not run.
-        let mut stream = stream::iter(tasks)
-            .map(|(map_id, map_key, path, offset, length)| {
-                let strategy = Arc::clone(&self.strategy);
-                // Returning actual reads per path requires returning the path
-                // along with the spawn_blocking result. It is an `Arc` clone, so
-                // the cost is negligible.
-                let reported_path = Arc::clone(&path);
-                async move {
-                    let join = tokio::task::spawn_blocking(move || {
-                        fetch_one(strategy.as_ref(), &path, offset, length)
-                    })
-                    .await;
-                    match join {
-                        Ok(result) => (map_id, map_key, reported_path, result),
-                        Err(err) => (
-                            map_id,
-                            map_key,
-                            reported_path,
-                            Err(std::io::Error::other(err)),
-                        ),
-                    }
-                }
+        // One blocking task per worker for the whole plan, not one per map: handing each map
+        // to the thread pool cost more than checking a resident one.
+        let workers = self.concurrency.min(files.len());
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (strategy, files, next, allowance) = (
+                    Arc::clone(&self.strategy),
+                    Arc::clone(&files),
+                    Arc::clone(&next),
+                    Arc::clone(&allowance),
+                );
+                tokio::task::spawn_blocking(move || {
+                    work(strategy.as_ref(), &files, &next, &allowance)
+                })
             })
-            .buffer_unordered(self.concurrency);
+            .collect();
 
-        while let Some((map_id, map_key, path, result)) = stream.next().await {
-            match result {
-                Ok(outcome) => {
-                    report.num_maps += 1;
-                    report.fetched_bytes = report.fetched_bytes.saturating_add(outcome.fetched);
+        let mut report = PrefetchReport::default();
+        for handle in handles {
+            match handle.await {
+                Ok(part) => {
+                    report.num_maps += part.num_maps;
+                    report.fetched_bytes = report.fetched_bytes.saturating_add(part.fetched_bytes);
                     report.skipped_cached_bytes = report
                         .skipped_cached_bytes
-                        .saturating_add(outcome.planned.saturating_sub(outcome.fetched));
-                    // Actual reads are also recorded per path. Different segments
-                    // of the same file can be in the plan, so they are summed.
-                    if outcome.fetched > 0 {
+                        .saturating_add(part.skipped_cached_bytes);
+                    report.fully_resident.extend(part.fully_resident);
+                    report.failures.extend(part.failures);
+                    report.not_reached.extend(part.not_reached);
+                    for (path, bytes) in part.fetched_per_path {
                         let slot = report.fetched_per_path.entry(path).or_insert(0u64);
-                        *slot = slot.saturating_add(outcome.fetched);
-                    }
-                    // Not a single byte fetched = all pages resident. Do not check
-                    // it again on the next tick.
-                    if outcome.fetched == 0 && outcome.planned > 0 {
-                        report.fully_resident.push(map_id);
+                        *slot = slot.saturating_add(bytes);
                     }
                 }
-                Err(err) => {
-                    debug!(?map_key, %err, "prefetch failed");
-                    report.failures.push(map_key);
-                }
+                Err(err) => debug!(%err, "prefetch worker failed"),
             }
         }
-
         report.total_bytes = plan.total_bytes;
+        report.memory_checks = allowance.checks.load(Ordering::Relaxed);
         report
     }
 
@@ -174,57 +380,80 @@ fn open_for_prefetch(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-/// Processes one map.
-///
-/// The file is opened **only once** here. Previously `uncached_ranges` opened
-/// it once and the strategy opened it again for every uncached range, so a
-/// file with N ranges was opened N+1 times.
-fn fetch_one<S: FetchStrategy + ?Sized>(
+/// Fetches one map's range from an open file: only the uncached parts if the strategy wants
+/// them narrowed, else the whole range (the strategy checks residency itself).
+fn fetch_range<S: FetchStrategy + ?Sized>(
     strategy: &S,
-    path: &Path,
+    file: &File,
     offset: i64,
     length: i64,
-) -> std::io::Result<MapOutcome> {
-    let planned = length.max(0) as u64;
-    if planned == 0 {
-        return Ok(MapOutcome {
-            fetched: 0,
-            planned: 0,
-        });
-    }
-
-    let file = open_for_prefetch(path)?;
-
+) -> std::io::Result<u64> {
     if !strategy.wants_uncached_ranges() {
-        // The strategy does its own residency check (madvise). Pass the whole
-        // range and trust the returned byte count.
-        let fetched = strategy.fetch(&file, offset, length)?;
-        return Ok(MapOutcome { fetched, planned });
+        return strategy.fetch(file, offset, length);
     }
-
-    let ranges = uncached_ranges(&file, offset, length);
     let mut fetched = 0u64;
-    for (range_offset, range_length) in ranges {
-        fetched = fetched.saturating_add(strategy.fetch(&file, range_offset, range_length)?);
+    for (range_offset, range_length) in uncached_ranges(file, offset, length) {
+        fetched = fetched.saturating_add(strategy.fetch(file, range_offset, range_length)?);
     }
-    Ok(MapOutcome { fetched, planned })
+    Ok(fetched)
 }
 
-#[allow(clippy::type_complexity)]
-fn plan_tasks(plan: &PrefetchPlan, stores: &Stores) -> Vec<(MapId, MapKey, Arc<Path>, i64, i64)> {
-    plan.maps
-        .iter()
-        .filter_map(|map_id| {
-            let map = stores.maps.get(*map_id)?;
-            Some((
-                *map_id,
-                map.key(),
-                map.path.clone(),
-                map.offset as i64,
-                map.length as i64,
-            ))
-        })
-        .collect()
+/// `cachestat(2)`: Linux 6.5, the same number on every architecture. The `libc` crate does not
+/// define it for x86_64 yet.
+const SYS_CACHESTAT: libc::c_long = 451;
+
+/// `cachestat(2)` is missing (an older kernel); stop asking.
+static CACHESTAT_MISSING: AtomicBool = AtomicBool::new(false);
+
+#[repr(C)]
+struct CachestatRange {
+    off: u64,
+    len: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Cachestat {
+    nr_cache: u64,
+    nr_dirty: u64,
+    nr_writeback: u64,
+    nr_evicted: u64,
+    nr_recently_evicted: u64,
+}
+
+/// Bytes of `[offset, offset + length)` in the page cache, counted in whole pages and capped
+/// at `length`; `None` if the kernel cannot say.
+fn cached_bytes(file: &File, offset: i64, length: i64) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    if CACHESTAT_MISSING.load(Ordering::Relaxed) || offset < 0 || length <= 0 {
+        return None;
+    }
+    let range = CachestatRange {
+        off: offset as u64,
+        len: length as u64,
+    };
+    let mut stat = Cachestat::default();
+    // SAFETY: both pointers are to live, correctly laid out structs for the duration of the
+    // call, and the kernel writes only `stat`.
+    #[allow(unsafe_code)]
+    let ret = unsafe {
+        libc::syscall(
+            SYS_CACHESTAT,
+            file.as_raw_fd(),
+            &range as *const CachestatRange,
+            &mut stat as *mut Cachestat,
+            0u32,
+        )
+    };
+    if ret != 0 {
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+            CACHESTAT_MISSING.store(true, Ordering::Relaxed);
+        }
+        return None;
+    }
+    #[allow(unsafe_code)]
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+    Some(stat.nr_cache.saturating_mul(page).min(length as u64))
 }
 
 /// Queries the page cache with `mincore(2)` and returns the contiguous uncached ranges.
@@ -421,6 +650,7 @@ mod tests {
                 total_bytes: total,
                 budget_bytes: total,
                 skipped_resident: Vec::new(),
+                memory_policy: None,
             },
         )
     }
@@ -532,14 +762,79 @@ mod tests {
 
     #[tokio::test]
     async fn a_strategy_that_handles_its_own_ranges_gets_the_whole_span() {
+        // A freshly written file is fully resident and would be skipped before any strategy
+        // runs. The map reaches past the end of the file, so part of it is never cached.
         let (_dir, path) = temp_file(64 * 1024);
-        let (stores, plan) = plan_for(&[(path.as_path(), 64 * 1024)]);
+        let (stores, plan) = plan_for(&[(path.as_path(), 128 * 1024)]);
 
         let prefetcher = ConcurrentPrefetcher::new(RecordingStrategy::new(false), 1);
         let _ = prefetcher.execute(&plan, &stores).await;
 
         let calls = prefetcher.strategy.calls.lock().unwrap().clone();
-        assert_eq!(calls, vec![(0, 64 * 1024)], "once for the whole range");
+        assert_eq!(calls, vec![(0, 128 * 1024)], "once for the whole range");
+    }
+
+    /// A resident map costs no strategy call at all, whatever the strategy: the residency check
+    /// (`cachestat`) comes first.
+    #[tokio::test]
+    async fn a_resident_map_skips_even_a_strategy_that_checks_itself() {
+        let (_dir, path) = temp_file(64 * 1024);
+        let (stores, plan) = plan_for(&[(path.as_path(), 64 * 1024)]);
+
+        let prefetcher = ConcurrentPrefetcher::new(RecordingStrategy::new(false), 1);
+        let report = prefetcher.execute(&plan, &stores).await;
+
+        assert!(prefetcher.strategy.calls.lock().unwrap().is_empty());
+        assert_eq!(report.fully_resident.len(), 1);
+    }
+
+    /// The budget is looked at again about `16 ln(budget / read)` times while it drains, not
+    /// once per read.
+    #[test]
+    fn the_budget_is_checked_by_share_not_per_read() {
+        const READ: i64 = 4096;
+        let start: i64 = 1 << 30;
+        let consumed = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let seen = Arc::clone(&consumed);
+        let source: BudgetSource = Arc::new(move || Some(start - seen.load(Ordering::Relaxed)));
+        let allowance = Allowance::new(Some(source), start);
+
+        let mut reads = 0u64;
+        while allowance.reserve(READ) {
+            consumed.fetch_add(READ, Ordering::Relaxed);
+            reads += 1;
+        }
+        let checks = allowance.checks.load(Ordering::Relaxed);
+        assert!(reads > 250_000, "read nearly the whole budget: {reads}");
+        assert!(checks < 300, "checked {checks} times for {reads} reads");
+        assert!(allowance.stopped(), "stops once the budget is gone");
+    }
+
+    /// Memory gone while reading: the rest of the plan is reported as not reached, neither
+    /// fetched nor failed.
+    #[tokio::test]
+    async fn maps_after_the_budget_runs_out_are_not_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = Vec::new();
+        for i in 0..4 {
+            let path = dir.path().join(format!("f{i}"));
+            std::fs::write(&path, vec![0u8; 4096]).unwrap();
+            entries.push(path);
+        }
+        // Past the end of each file, so part of every map is uncached and must be reserved.
+        let refs: Vec<(&Path, u64)> = entries.iter().map(|p| (p.as_path(), 1 << 20)).collect();
+        let (stores, mut plan) = plan_for(&refs);
+        plan.memory_policy = Some(config::MemoryPolicy::default());
+        plan.budget_bytes = 0;
+
+        let prefetcher = ConcurrentPrefetcher::new(RecordingStrategy::new(true), 2)
+            .with_budget_source(Arc::new(|| Some(0)));
+        let report = prefetcher.execute(&plan, &stores).await;
+
+        assert_eq!(report.not_reached.len(), 4, "{report:?}");
+        assert_eq!(report.fetched_bytes, 0);
+        assert!(report.failures.is_empty());
+        assert!(prefetcher.strategy.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

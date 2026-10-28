@@ -5,10 +5,19 @@ use crate::prediction::{Prediction, RankedGroup};
 use crate::prefetch::PrefetchPlan;
 use crate::prefetch::residency::{ResidencyCache, ResidentSlots};
 use crate::stores::Stores;
-use config::{Config, SortStrategy};
+use config::{Config, MemoryPolicy, SortStrategy};
 use half::f16;
 use std::cmp::Ordering;
 use tracing::trace;
+
+/// The prefetch budget under `policy` (already clamped), in KiB: a weighted sum of total and
+/// available memory, never below zero. The planner sizes the plan with it, and the
+/// prefetcher checks it again while reading.
+pub fn budget_kb(policy: MemoryPolicy, mem: &MemStat) -> u64 {
+    let mut budget = policy.memtotal as i64 * mem.total as i64 / 100;
+    budget += policy.memavailable as i64 * mem.available as i64 / 100;
+    budget.max(0) as u64
+}
 
 /// Maps decided together in the planner's fast path: eight u64 lanes, one AVX-512 register.
 const LANES: usize = 8;
@@ -59,9 +68,13 @@ impl GreedyPrefetchPlanner {
     }
 
     fn available_kb(&self, mem: &MemStat) -> u64 {
-        let mut budget = self.memtotal as i64 * mem.total as i64 / 100;
-        budget += self.memavailable as i64 * mem.available as i64 / 100;
-        budget.max(0) as u64
+        budget_kb(
+            MemoryPolicy {
+                memtotal: self.memtotal,
+                memavailable: self.memavailable,
+            },
+            mem,
+        )
     }
 
     fn kb(bytes: u64) -> u64 {
@@ -224,6 +237,10 @@ impl PrefetchPlanner for GreedyPrefetchPlanner {
             maps: selected.into_iter().map(|item| item.id).collect(),
             total_bytes,
             budget_bytes: self.budget_bytes(memstat),
+            memory_policy: Some(MemoryPolicy {
+                memtotal: self.memtotal,
+                memavailable: self.memavailable,
+            }),
             skipped_resident,
         }
     }

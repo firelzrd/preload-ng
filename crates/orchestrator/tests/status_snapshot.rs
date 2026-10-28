@@ -69,6 +69,8 @@ impl Prefetcher for CountingPrefetcher {
             skipped_cached_bytes: 0,
             failures: Vec::new(),
             fetched_per_path,
+            not_reached: Vec::new(),
+            memory_checks: 0,
         }
     }
 

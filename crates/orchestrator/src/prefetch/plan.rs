@@ -19,6 +19,9 @@ pub struct PrefetchPlan {
     /// measurements the top misses became `libc.so.6` and `/etc/ld.so.cache`,
     /// and those had not failed to warm; they were confirmed resident.
     pub skipped_resident: Vec<MapId>,
+    /// How the budget was computed, so that the prefetcher can recompute it while it reads
+    /// and stop if memory has run short since. `None` reads the plan without checking.
+    pub memory_policy: Option<config::MemoryPolicy>,
 }
 
 impl PrefetchPlan {
@@ -64,4 +67,9 @@ pub struct PrefetchReport {
     /// overstates it by three orders of magnitude (measured: nominal wasted
     /// 31.16 GB / actual disk read 7.2 MiB).
     pub fetched_per_path: FxHashMap<Arc<Path>, u64>,
+    /// Maps of the plan not read because memory ran short while reading. They were neither
+    /// warmed nor failed, so accuracy measurement must not count them as prefetched.
+    pub not_reached: Vec<MapId>,
+    /// How many times the budget was checked again while reading.
+    pub memory_checks: u32,
 }

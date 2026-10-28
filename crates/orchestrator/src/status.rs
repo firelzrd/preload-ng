@@ -450,7 +450,8 @@ pub fn planned_records(
     let mut out = Vec::with_capacity(plan.maps.len());
     let mut claimed: rustc_hash::FxHashSet<std::sync::Arc<std::path::Path>> =
         rustc_hash::FxHashSet::default();
-    for map_id in &plan.maps {
+    let not_reached: rustc_hash::FxHashSet<MapId> = report.not_reached.iter().copied().collect();
+    for map_id in plan.maps.iter().filter(|id| !not_reached.contains(*id)) {
         let Some(map) = stores.maps.get(*map_id) else {
             continue;
         };
@@ -560,6 +561,7 @@ mod tests {
             total_bytes: 0,
             budget_bytes: 0,
             skipped_resident: Vec::new(),
+            memory_policy: None,
         };
         let report = PrefetchReport::default();
 
@@ -580,6 +582,7 @@ mod tests {
             total_bytes: 4096,
             budget_bytes: 8192,
             skipped_resident: Vec::new(),
+            memory_policy: None,
         };
         let report = PrefetchReport::default();
 
@@ -625,6 +628,7 @@ mod tests {
             total_bytes: 0,
             budget_bytes: 0,
             skipped_resident: Vec::new(),
+            memory_policy: None,
         };
         let report = PrefetchReport::default();
         let snap = build_snapshot(base_input(&stores, &prediction, &plan, &report));
@@ -669,6 +673,7 @@ mod tests {
             total_bytes: 0,
             budget_bytes: 0,
             skipped_resident: Vec::new(),
+            memory_policy: None,
         };
         let report = PrefetchReport::default();
 
@@ -701,6 +706,7 @@ mod tests {
             total_bytes: 0,
             budget_bytes: 0,
             skipped_resident: Vec::new(),
+            memory_policy: None,
         };
         let report = PrefetchReport::default();
         let snap = build_snapshot(base_input(&stores, &prediction, &plan, &report));
@@ -743,6 +749,7 @@ mod scored_map_tests {
             total_bytes: 4096,
             budget_bytes: 4096,
             skipped_resident: Vec::new(),
+            memory_policy: None,
         };
 
         let top = top_scored_maps(&stores, &prediction, &plan, 10);
@@ -832,6 +839,7 @@ mod scored_map_tests {
             total_bytes: 0,
             budget_bytes: 1024,
             skipped_resident: vec![warm],
+            memory_policy: None,
         };
         let report = PrefetchReport::default();
         let snap = build_snapshot(SnapshotInput {
@@ -911,6 +919,7 @@ mod metric_compat_tests {
             total_bytes: 12288,
             budget_bytes: 1 << 20,
             skipped_resident: Vec::new(),
+            memory_policy: None,
         };
         let report = PrefetchReport {
             num_maps: 2,
@@ -920,6 +929,8 @@ mod metric_compat_tests {
             fully_resident: Vec::new(),
             failures: Vec::new(),
             fetched_per_path: [(arc_path("/lib/cold.so"), 4096)].into_iter().collect(),
+            not_reached: Vec::new(),
+            memory_checks: 0,
         };
 
         let records = planned_records(&plan, &stores, &report);
@@ -959,6 +970,7 @@ mod metric_compat_tests {
             total_bytes: 3000,
             budget_bytes: 1 << 20,
             skipped_resident: Vec::new(),
+            memory_policy: None,
         };
         let report = PrefetchReport {
             num_maps: 2,
@@ -968,6 +980,8 @@ mod metric_compat_tests {
             fully_resident: Vec::new(),
             failures: Vec::new(),
             fetched_per_path: [(arc_path("/lib/two.so"), 1500)].into_iter().collect(),
+            not_reached: Vec::new(),
+            memory_checks: 0,
         };
 
         let records = planned_records(&plan, &stores, &report);
@@ -1065,6 +1079,7 @@ mod metric_compat_tests {
             total_bytes: 9000,
             budget_bytes: 10000,
             skipped_resident: Vec::new(),
+            memory_policy: None,
         };
         let report = PrefetchReport {
             num_maps: 0,
@@ -1074,6 +1089,8 @@ mod metric_compat_tests {
             fully_resident: Vec::new(),
             failures: Vec::new(),
             fetched_per_path: Default::default(),
+            not_reached: Vec::new(),
+            memory_checks: 0,
         };
         let snapshot = build_snapshot(SnapshotInput {
             scan_id: 1,

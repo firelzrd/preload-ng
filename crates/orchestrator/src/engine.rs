@@ -1072,6 +1072,7 @@ mod tests {
                 total_bytes: 0,
                 budget_bytes: 0,
                 skipped_resident: Vec::new(),
+                memory_policy: None,
             }
         }
 
@@ -2200,5 +2201,84 @@ mod tests {
                 delta.new_maps.len()
             );
         }
+    }
+
+    /// Cost of executing a plan whose files are already resident, on a real state DB.
+    #[tokio::test]
+    #[ignore]
+    async fn prefetch_cost_on_a_real_db() {
+        let Ok(source) = std::env::var("PRELOAD_BENCH_DB") else {
+            eprintln!("set PRELOAD_BENCH_DB");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        std::fs::copy(&source, &db).unwrap();
+        let repo = SqliteRepository::new(db).await.unwrap();
+        let stores =
+            PreloadEngine::stores_from_snapshot(repo.load().await.unwrap().state, u64::MAX)
+                .expect("stores");
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let exe_scores: rustc_hash::FxHashMap<crate::domain::ExeId, half::f16> = stores
+            .exes
+            .iter()
+            .map(|(id, _)| {
+                let r = next();
+                let score = if r < 1.0 / 6.0 {
+                    0.0
+                } else {
+                    (r * 0.5).max(1e-6)
+                };
+                (id, half::f16::from_f32(score as f32))
+            })
+            .collect();
+        let prediction = Prediction {
+            map_scores: crate::prediction::derive_map_scores(&stores, &exe_scores),
+            exe_scores,
+        };
+        // A budget of about 1 GiB: 95% of 2.7 GiB available minus 5% of 30 GiB.
+        let mem = MemStat {
+            total: 30 * 1024 * 1024,
+            available: 2_700 * 1024,
+            free: 2_000 * 1024,
+            cached: 12 * 1024 * 1024,
+            pagein: 0,
+            pageout: 0,
+        };
+        let planner = crate::prefetch::GreedyPrefetchPlanner::new(&Config::default());
+        let plan = planner.plan(&prediction, &stores, &mem, &ResidencyCache::new(0), 1);
+        println!(
+            "  plan: {} maps, {} bytes",
+            plan.maps.len(),
+            plan.total_bytes
+        );
+        let prefetcher =
+            crate::prefetch::ConcurrentPrefetcher::new(crate::prefetch::ReadaheadStrategy, 4);
+        let started = std::time::Instant::now();
+        let first = prefetcher.execute(&plan, &stores).await;
+        println!(
+            "  first run {:?}: fetched {} bytes, failures {}",
+            started.elapsed(),
+            first.fetched_bytes,
+            first.failures.len()
+        );
+        let mut best = Duration::MAX;
+        let mut last = PrefetchReport::default();
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            last = prefetcher.execute(&plan, &stores).await;
+            best = best.min(started.elapsed());
+        }
+        println!(
+            "  resident run {best:?} (best of 5): fetched {} bytes, resident maps {}",
+            last.fetched_bytes,
+            last.fully_resident.len()
+        );
     }
 }
