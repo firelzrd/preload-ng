@@ -44,8 +44,19 @@
 //! only while the daemon is running, so nothing is forgotten while the machine is off.
 //!
 //! A prior worth one observation ([`RIDGE`]) is added to the diagonal of `G`. Estimates for
-//! columns seen only a few times are correspondingly conservative, and columns left unused so
-//! long that their shrunken information falls below the prior drift back toward 0.
+//! columns seen only a few times are correspondingly conservative.
+//!
+//! # Leaving the model
+//!
+//! An exe whose evidence of use (its diagonal of `G`) has shrunk below the prior's one
+//! observation leaves the model: its column, and its place among the targets of every other
+//! column. Its estimates are by then held back by the prior more than they are supported by
+//! data. Without this the statistics only grow: a build runs hundreds of programs that never
+//! run again (cargo's `build-script-build`, under hashed paths; 362 of the 918 exes in one
+//! production state DB), and each adds an entry for every program in use at the time, kept
+//! until retention drops the exe after 30 days. A program in use for a single tick leaves two
+//! ticks later; one in use for n ticks leaves after about `memory × ln n` of running time
+//! without use. With `memory = 0` nothing shrinks and nothing leaves.
 //!
 //! # What it cannot represent
 //!
@@ -90,10 +101,10 @@ const FLOOR: f32 = 1e-6;
 /// estimates above 10,000. With 1 the exact solution takes 221 iterations, and stopping at the
 /// cap leaves an error of about 1e-6.
 ///
-/// For a column that is no longer used, the estimate starts moving toward 0 once the information
-/// shrunk by `λ` falls below one observation's worth. For a column holding n observations' worth
-/// of information that happens after `memory × ln n` of running time; for 100 observations with
-/// a 7-day setting, about one month. The same order as retention (default 30 days).
+/// It is also the threshold for leaving the model (see the module docs): an exe whose evidence of
+/// use has shrunk below one observation's worth is dropped. For an exe in use for 100 ticks that
+/// happens after about one month of running time with a 7-day `memory`, the same order as
+/// retention (default 30 days).
 const RIDGE: f64 = 1.0;
 
 /// Cutoff for the conjugate gradient method: stop when the residual has dropped to this fraction.
@@ -111,14 +122,36 @@ const MAX_ITERATIONS: usize = 100;
 /// within the range of f64.
 const RENORMALIZE_BELOW: f64 = 1e-100;
 
-/// A column: the bias, or a given exe being in use.
+/// A column: the bias, or a given exe being in use. Used as a key in saved rows.
 type Column = Option<ExeId>;
+
+/// What a column number holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Bias,
+    Exe(ExeId),
+    /// Left by an exe that left the model; reused by the next new exe. Its row of `G` and its
+    /// column of `B` are empty, so it contributes nothing to the solve.
+    Free,
+}
+
+impl Slot {
+    fn column(self) -> Option<Column> {
+        match self {
+            Slot::Bias => Some(None),
+            Slot::Exe(id) => Some(Some(id)),
+            Slot::Free => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct DeltaModel {
     /// From column number to column. Column 0 is always the bias.
-    columns: Vec<Column>,
+    columns: Vec<Slot>,
     index: FxHashMap<ExeId, usize>,
+    /// Free column numbers ([`Slot::Free`]).
+    free: Vec<usize>,
     /// Rows of `G`. Symmetric, so both sides are stored (including the diagonal). Values are
     /// read multiplied by `scale`.
     gram: Vec<FxHashMap<usize, f64>>,
@@ -154,7 +187,8 @@ impl DeltaModel {
 
     fn empty() -> Self {
         Self {
-            columns: vec![None],
+            columns: vec![Slot::Bias],
+            free: Vec::new(),
             gram: vec![FxHashMap::default()],
             follow: vec![FxHashMap::default()],
             index: FxHashMap::default(),
@@ -171,12 +205,70 @@ impl DeltaModel {
         if let Some(&i) = self.index.get(&exe) {
             return i;
         }
-        let i = self.columns.len();
-        self.columns.push(Some(exe));
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.columns[i] = Slot::Exe(exe);
+                i
+            }
+            None => {
+                self.columns.push(Slot::Exe(exe));
+                self.gram.push(FxHashMap::default());
+                self.follow.push(FxHashMap::default());
+                self.columns.len() - 1
+            }
+        };
         self.index.insert(exe, i);
-        self.gram.push(FxHashMap::default());
-        self.follow.push(FxHashMap::default());
         i
+    }
+
+    /// Takes an exe out of the model: its column, and its place among the targets of every
+    /// column.
+    fn remove_exe(&mut self, exe: ExeId) {
+        if let Some(i) = self.index.remove(&exe) {
+            let row = std::mem::take(&mut self.gram[i]);
+            for j in row.keys() {
+                if *j != i {
+                    self.gram[*j].remove(&i);
+                }
+            }
+            self.follow[i].clear();
+            self.columns[i] = Slot::Free;
+            self.free.push(i);
+            if let Some(x) = self.warm.get_mut(i) {
+                *x = 0.0;
+            }
+            if let Some(pending) = &mut self.pending {
+                pending.retain(|j| *j != i);
+            }
+        }
+        for column in &mut self.follow {
+            column.remove(&exe);
+        }
+        self.previous.remove(&exe);
+    }
+
+    /// Removes the exes whose evidence of use has shrunk below the prior (see the module docs).
+    /// Columns in `keep` (in use this tick or the last) stay whatever their weight.
+    fn prune(&mut self, keep: &[usize]) {
+        if self.lambda >= 1.0 {
+            return;
+        }
+        let threshold = RIDGE / self.scale;
+        let faded: Vec<ExeId> = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| match slot {
+                Slot::Exe(id) if !keep.contains(&i) => {
+                    let diagonal = self.gram[i].get(&i).copied().unwrap_or(0.0);
+                    (diagonal < threshold).then_some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        for exe in faded {
+            self.remove_exe(exe);
+        }
     }
 
     /// Exes in use in this tick: those running and those seen by any source. Short-lived
@@ -317,49 +409,21 @@ impl DeltaModel {
         out
     }
 
-    /// Drops the columns and rows of exes that are gone and renumbers the rest contiguously.
+    /// Drops the exes that are no longer in the observation stores.
     fn retain_known(&mut self, stores: &Stores) {
-        let known = |id: &ExeId| stores.exes.get(*id).is_some();
-        let keep: Vec<usize> = (0..self.columns.len())
-            .filter(|&i| self.columns[i].is_none_or(|id| known(&id)))
+        let gone: Vec<ExeId> = self
+            .index
+            .keys()
+            .copied()
+            .filter(|id| stores.exes.get(*id).is_none())
             .collect();
-        if keep.len() < self.columns.len() {
-            let renumber: FxHashMap<usize, usize> = keep
-                .iter()
-                .enumerate()
-                .map(|(new, &old)| (old, new))
-                .collect();
-            let gram = std::mem::take(&mut self.gram);
-            let follow = std::mem::take(&mut self.follow);
-            let columns = std::mem::take(&mut self.columns);
-            for &old in &keep {
-                self.columns.push(columns[old]);
-                self.gram.push(
-                    gram[old]
-                        .iter()
-                        .filter_map(|(j, g)| Some((*renumber.get(j)?, *g)))
-                        .collect(),
-                );
-                self.follow.push(follow[old].clone());
-            }
-            self.index = self
-                .columns
-                .iter()
-                .enumerate()
-                .filter_map(|(i, column)| Some(((*column)?, i)))
-                .collect();
-            self.pending = self.pending.take().map(|active| {
-                active
-                    .iter()
-                    .filter_map(|i| renumber.get(i).copied())
-                    .collect()
-            });
-            self.warm.clear();
+        for exe in gone {
+            self.remove_exe(exe);
         }
         for column in &mut self.follow {
-            column.retain(|id, _| known(id));
+            column.retain(|id, _| stores.exes.get(*id).is_some());
         }
-        self.previous.retain(known);
+        self.previous.retain(|id| stores.exes.get(*id).is_some());
     }
 
     fn key(&self, column: Column, stores: &Stores) -> Option<PathBuf> {
@@ -376,13 +440,15 @@ impl DeltaModel {
     /// `G` is symmetric, so it is written in both orders, and reading either gives the same value.
     fn snapshot(&self, stores: &Stores) -> Vec<ModelRow> {
         let mut rows = Vec::new();
-        for (i, column) in self.columns.iter().enumerate() {
-            let Some(column_key) = self.key(*column, stores) else {
+        for (i, slot) in self.columns.iter().enumerate() {
+            let Some(column_key) = slot.column().and_then(|column| self.key(column, stores)) else {
                 continue;
             };
             let mut pairs: FxHashMap<Column, [f64; 2]> = FxHashMap::default();
             for (&j, &g) in &self.gram[i] {
-                pairs.entry(self.columns[j]).or_default()[0] = g * self.scale;
+                if let Some(other) = self.columns[j].column() {
+                    pairs.entry(other).or_default()[0] = g * self.scale;
+                }
             }
             for (&target, &b) in &self.follow[i] {
                 pairs.entry(Some(target)).or_default()[1] = b * self.scale;
@@ -454,17 +520,26 @@ impl PredictionModel for DeltaModel {
         }
         let using = Self::in_use(&ctx);
 
-        if let Some(active) = self.pending.take() {
+        let last = self.pending.take();
+        if let Some(last) = &last {
             let targets: FxHashSet<ExeId> = using.difference(&self.previous).copied().collect();
-            self.add(&active, &targets);
+            self.add(last, &targets);
         }
 
         let mut active: Vec<usize> = std::iter::once(0)
             .chain(using.iter().map(|id| self.column_of(*id)))
             .collect();
         active.sort_unstable();
+        // Columns in use now are waiting for their target, and those in use last tick have just
+        // received theirs; neither has had a chance to shrink yet.
+        let keep: Vec<usize> = active
+            .iter()
+            .chain(last.iter().flatten())
+            .copied()
+            .collect();
         self.pending = Some(active);
         self.previous = using;
+        self.prune(&keep);
     }
 
     fn predict(&mut self, ctx: ModelContext<'_>) -> Prediction {
@@ -720,13 +795,13 @@ mod tests {
         });
 
         assert!(!model.index.contains_key(&b));
-        assert!(model.columns.iter().all(|column| *column != Some(b)));
+        assert!(model.columns.iter().all(|column| *column != Slot::Exe(b)));
         assert!(model.follow.iter().all(|column| !column.contains_key(&b)));
         let a = id(&stores, A);
         assert_eq!(
             model.columns[model.index[&a]],
-            Some(a),
-            "the renumbered indices are consistent"
+            Slot::Exe(a),
+            "the index still points at the right column"
         );
         let rows = model.save_state(&stores).rows;
         assert!(
@@ -768,6 +843,76 @@ mod tests {
                 "{path}: {score}"
             );
         }
+    }
+
+    /// Programs that run once and never again leave the model, so a build does not leave
+    /// hundreds of columns behind for 30 days.
+    #[test]
+    fn programs_that_run_once_leave_the_model() {
+        let paths: Vec<String> = (0..300).map(|i| format!("/tmp/build/script-{i}")).collect();
+        let mut all: Vec<&str> = vec![A, B];
+        all.extend(paths.iter().map(String::as_str));
+        let mut stores = stores_with(&all);
+        let mut model = model(30240);
+        for path in &paths {
+            tick(&mut model, &mut stores, &[A, B], &[path.as_str()]);
+        }
+        tick(&mut model, &mut stores, &[A, B], &[]);
+        tick(&mut model, &mut stores, &[A, B], &[]);
+
+        let live = model
+            .columns
+            .iter()
+            .filter(|slot| matches!(slot, Slot::Exe(_)))
+            .count();
+        assert_eq!(live, 2, "only a and b stay");
+        assert!(
+            model.columns.len() < 10,
+            "freed columns are reused: {}",
+            model.columns.len()
+        );
+        assert!(
+            model
+                .follow
+                .iter()
+                .all(|column| column.keys().all(|id| model.index.contains_key(id))),
+            "no column still predicts a program that left"
+        );
+        let size = model.size().unwrap();
+        assert!(size < 20, "the statistics stay small: {size}");
+    }
+
+    /// A program with real use stays long after it was last used.
+    #[test]
+    fn a_program_with_some_use_stays_while_unused() {
+        let mut stores = stores_with(&[A, B]);
+        let mut model = model(1000);
+        // b in use for 20 ticks, then not for 1000 (one `memory`): 20 / e is above one
+        // observation.
+        for _ in 0..20 {
+            tick(&mut model, &mut stores, &[A, B], &[]);
+        }
+        for _ in 0..1000 {
+            tick(&mut model, &mut stores, &[A], &[]);
+        }
+        assert!(model.index.contains_key(&id(&stores, B)));
+        // Another 2000 ticks bring it below one observation (20 / e^3 < 1).
+        for _ in 0..2000 {
+            tick(&mut model, &mut stores, &[A], &[]);
+        }
+        assert!(!model.index.contains_key(&id(&stores, B)));
+    }
+
+    /// Without forgetting nothing shrinks, so nothing leaves.
+    #[test]
+    fn nothing_leaves_without_forgetting() {
+        let mut stores = stores_with(&[A, B]);
+        let mut model = model(0);
+        tick(&mut model, &mut stores, &[A], &[B]);
+        for _ in 0..100 {
+            tick(&mut model, &mut stores, &[A], &[]);
+        }
+        assert!(model.index.contains_key(&id(&stores, B)));
     }
 
     /// Rough cost at production scale. `cargo test -- --ignored --nocapture cost_at_scale`
