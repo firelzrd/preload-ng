@@ -165,7 +165,7 @@ All values are in seconds unless noted.
   executables).
 - `half_life`: Optional decay half-life. If set, it overrides `decay`.
 - `decay`: Decay factor for exponential smoothing (ignored if `half_life` is set).
-- `kind`: Which built-in model predicts: `markov` (default) or `delta`. It is
+- `kind`: Which built-in model predicts: `delta` (default) or `markov`. It is
   also the fallback of a `[system.predictor]` plugin. The models store their
   state under their own names, so switching starts the new one from nothing;
   the other model's rows are moved aside at startup, not read as its own.
@@ -303,7 +303,7 @@ When no answer arrives in time the built-in predictor is used for that cycle,
 and `preload-ng top` shows the substitution in its header:
 
 ```
-backend readahead  predictor recency.py->markov (12 fallbacks)
+backend readahead  predictor recency.py->delta (12 fallbacks)
 ```
 
 Check that before reading benchmark results: numbers gathered while the daemon

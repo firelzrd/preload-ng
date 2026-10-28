@@ -2,7 +2,7 @@
 
 The [preload-rs](https://github.com/arunanshub/preload-rs)-fork that I wanted.
 
-preload-ng is a daemon that monitors running processes, predicts which applications will be launched next using a Markov chain, and prefetches their binaries and shared libraries into the page cache.  
+preload-ng is a daemon that monitors running processes, predicts which applications will be launched next, and prefetches their binaries and shared libraries into the page cache.  
 This fork refines memory accounting, improves the prediction model, adds fanotify-based file monitoring, and makes prefetching reliable out of the box. It also adds the instrumentation to tell whether any of that is working: a terminal UI, a status socket, hit-rate metrics, and a `drop_caches`-based benchmark harness.
 
 ## Changes from upstream
@@ -14,6 +14,7 @@ This fork refines memory accounting, improves the prediction model, adds fanotif
 
 ### Improved prediction model
 
+- **A least-squares model, now the default** (`model.kind = "delta"`): Upstream's pairwise Markov chains combine each pair's evidence on its own, so two programs that predict the same thing count it twice, and nothing is learned from programs fanotify sees for only a few milliseconds. The `delta` model fits one linear map from the set of programs in use (running or seen this cycle) to the programs that come into use next cycle, by exact least squares with forgetting (`model.delta.memory`, 7 days of running time) and a prior worth one observation. Programs whose evidence of use fades below that prior leave the model, so the hundreds of one-off programs of a build do not pile up. It keeps a Cholesky factor up to date instead of solving from scratch, about 0.4 ms a cycle for 750 programs. `kind = "markov"` restores the chains; the fixes below apply to them.
 - **Conservative fallback for insufficient correlation data**: The original returned `corr=0.0` when statistical data was sparse, which zeroed out prediction scores for newly observed executables. Now defaults to `f32::MIN_POSITIVE` so that Markov predictions are not over-weighted without evidence, while the base-probability floor (`1e-6`) and usage-frequency score still keep every observed executable as a prefetch candidate.
 - **Score all observed exes by usage frequency**: Executables without Markov edges previously scored zero and were never prefetched. Added a base probability from `total_running_time / model_time` with a minimum floor, so every observed executable becomes a candidate.
 - **Filter out zero-score maps**: Running executables receive score=0, which propagated to their maps. These zero-score maps were still included in the prefetch plan, wasting budget. Now filtered out before sorting so only positive-score candidates enter the plan.

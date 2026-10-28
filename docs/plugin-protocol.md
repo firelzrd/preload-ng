@@ -3,7 +3,7 @@
 preload-ng can take observations *and predictions* from external processes.
 An observation plugin reports what programs are running and what files they
 use, which preload-ng folds into the same model it builds from `/proc` and
-fanotify. A predictor plugin replaces the built-in Markov model entirely.
+fanotify. A predictor plugin replaces the built-in model (`model.kind`) entirely.
 
 Plugins are ordinary programs in any language. They run as child processes of
 the daemon and speak newline-delimited JSON.
@@ -332,7 +332,7 @@ the predictor may consume; it is not a target for how fast a plugin should be.
 
 ```
 backend readahead  predictor recency.py                          <- plugin is answering
-backend readahead  predictor recency.py->markov (12 fallbacks)   <- substituted
+backend readahead  predictor recency.py->delta (12 fallbacks)    <- substituted
 ```
 
 The status snapshot carries the same under `predictor`, along with counts of
@@ -350,7 +350,7 @@ daemon start unless it writes its own file.
 
 What the daemon *does* persist while a plugin is configured is the **built-in
 fallback's** state, under the fallback's own name. So removing the plugin from
-the config leaves a warm Markov model rather than an empty one.
+the config leaves a warm built-in model rather than an empty one.
 
 The daemon's own model state lives in a model-agnostic table:
 
@@ -366,7 +366,7 @@ reading another model's rows would silently produce wrong numbers.
 
 `examples/plugins/recency.py` scores by how recently a program last ran,
 halving every 30 minutes of model time. It is deliberately weak: it exists as a
-floor to measure the Markov chain against.
+floor to measure the built-in models against.
 
 `examples/plugins/delta.py` learns, with the delta rule, which programs come
 into use next from the set in use now (numpy). `--record PATH` saves the tick

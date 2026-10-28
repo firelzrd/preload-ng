@@ -25,13 +25,13 @@ retention = 2592000
 # half_life = 3600
 # Exponential decay factor.
 decay = 0.01
-# Built-in prediction model: markov | delta. Also the fallback of
+# Built-in prediction model: delta (default) | markov. Also the fallback of
 # [system.predictor]. Switching starts the new model from nothing.
 #
 # markov: pairwise Markov chains over whether two programs are running.
 # delta: a least-squares linear map from the programs in use to the programs
 #        that come into use next cycle.
-kind = "markov"
+kind = "delta"
 
 [model.delta]
 # How long evidence lasts, in daemon running time (7 days; half-life about
