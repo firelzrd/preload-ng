@@ -240,19 +240,19 @@ mod tests {
         let path = dir.path().join("a.toml");
         std::fs::write(
             &path,
-            "[model]\nkind = \"delta\"\n[model.delta]\nmemory = 3600\n",
+            "[model]\nkind = \"markov\"\n[model.delta]\nmemory = 3600\n",
         )
         .unwrap();
 
         let cfg = Config::load(&path).unwrap();
-        assert_eq!(cfg.model.kind, ModelKind::Delta);
+        assert_eq!(cfg.model.kind, ModelKind::Markov);
         assert_eq!(cfg.model.delta.memory, Duration::from_secs(3600));
 
         let defaults = Config::default();
         assert_eq!(
             defaults.model.kind,
-            ModelKind::Markov,
-            "the default is unchanged"
+            ModelKind::Delta,
+            "delta is the default"
         );
         assert_eq!(
             defaults.model.delta.memory,

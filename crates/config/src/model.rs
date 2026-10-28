@@ -59,10 +59,10 @@ pub struct Model {
 #[serde(rename_all = "lowercase")]
 pub enum ModelKind {
     /// Pairwise Markov chains over the running state of two programs.
-    #[default]
     Markov,
-    /// The delta rule from the set of programs in use to the set that comes
-    /// into use next cycle.
+    /// A least-squares linear map from the set of programs in use to the set
+    /// that comes into use next cycle.
+    #[default]
     Delta,
 }
 

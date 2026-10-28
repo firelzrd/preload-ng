@@ -24,13 +24,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Disables both autosave and the save on stop. A save happens only on SIGUSR2. A value that marks
-/// the learned state. Relearning never produces it, so whether it vanished is visible.
+/// A value that marks the learned state. Relearning never produces it, so whether it vanished is
+/// visible.
 const MARKER: f64 = 7.0;
 
+/// Disables both autosave and the save on stop. A save happens only on SIGUSR2. The test seeds
+/// Markov rows, so it runs the Markov model rather than the default.
 const CONFIG: &str = "\
 [model]
 cycle = 1
+kind = \"markov\"
 
 [system]
 doscan = false
