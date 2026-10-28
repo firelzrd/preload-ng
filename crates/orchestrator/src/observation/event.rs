@@ -31,6 +31,18 @@ pub enum ObservationEvent {
         map: MapSegment,
         origin: ObservationOrigin,
     },
+    /// Every file-backed mapping of one process, from `/proc/[pid]/maps` (origin `ProcMaps`).
+    ///
+    /// One event per process rather than one `MapSeen` per mapping: a cycle sees about
+    /// 100,000 mappings in a few hundred processes, nearly all unchanged since the last
+    /// cycle. The list is shared, and the source hands out the same list while the
+    /// mappings do not change, so a consumer can recognise an unchanged process by pointer
+    /// and skip it as a whole. `update_time` inside is the time the list was read, not now.
+    ProcessMaps {
+        exe_path: Arc<Path>,
+        pid: u32,
+        maps: Arc<[MapSegment]>,
+    },
     MemStat {
         mem: MemStat,
     },

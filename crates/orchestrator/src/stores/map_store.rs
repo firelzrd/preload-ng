@@ -36,6 +36,18 @@ impl MapStore {
         self.maps.get(id)
     }
 
+    /// Marks a map as seen at `time` (its `update_time`). False if it is no longer stored.
+    /// Only the freshness can change here; the key fields stay as indexed.
+    pub fn touch(&mut self, id: MapId, time: u64) -> bool {
+        match self.maps.get_mut(id) {
+            Some(map) => {
+                map.update_time = time;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn id_by_key(&self, key: &MapKey) -> Option<MapId> {
         self.by_key.get(key).copied()
     }

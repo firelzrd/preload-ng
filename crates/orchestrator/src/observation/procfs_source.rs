@@ -2,8 +2,9 @@
 
 //! A source that scans `/proc` to observe processes and maps.
 //!
-//! It only produces `ExeSeen` and `MapSeen{origin: ProcMaps}`. The observation frame and the
-//! system memory state are added by [`CompositeScanner`](super::CompositeScanner).
+//! It only produces `ExeSeen` and `ProcessMaps` (one event per process, all its mappings). The
+//! observation frame and the system memory state are added by
+//! [`CompositeScanner`](super::CompositeScanner).
 //!
 //! `ProcMaps` means "mapped now", not "opened now". The distinction matters for accuracy
 //! measurement, so it is kept as `origin`.
@@ -37,17 +38,19 @@ const PF_KTHREAD: u32 = 0x0020_0000;
 struct CachedProcess {
     starttime: u64,
     exe_path: Arc<Path>,
-    maps: Vec<CachedMap>,
+    /// The process's mappings, handed out as is in every `ProcessMaps` while they do not
+    /// change, so that consumers can recognise an unchanged list by pointer.
+    maps: Arc<[MapSegment]>,
     last_map_scan: u64,
 }
 
-#[derive(Debug, Clone)]
-struct CachedMap {
-    path: Arc<Path>,
-    offset: u64,
-    length: u64,
-    device: u64,
-    inode: u64,
+/// Same file, range and identity: what makes two mappings the same for the model.
+fn same_mapping(a: &MapSegment, b: &MapSegment) -> bool {
+    a.offset == b.offset
+        && a.length == b.length
+        && a.device == b.device
+        && a.inode == b.inode
+        && a.path == b.path
 }
 
 #[derive(Debug)]
@@ -55,7 +58,7 @@ pub struct ProcfsSource {
     cache: FxHashMap<u32, CachedProcess>,
     scan_count: u64,
     map_rescan_interval: u64,
-    /// Cumulative events emitted. For statistics.
+    /// Cumulative mappings reported. For statistics.
     emitted: u64,
     /// Number of userspace processes seen in the latest scan.
     userspace_pids: u64,
@@ -98,17 +101,16 @@ impl ProcfsSource {
         Some(Arc::from(Path::new(trimmed)))
     }
 
-    /// Read maps for a process and produce events, caching the results.
+    /// Read a process's mappings. If they are the same as `previous`, `previous` itself is
+    /// returned, so the list keeps its identity across rescans that find nothing new.
     fn scan_maps(
         process: &procfs::process::Process,
-        exe_path: &Arc<Path>,
         time: u64,
-        events: &mut Vec<ObservationEvent>,
+        previous: Option<&Arc<[MapSegment]>>,
         warnings: &mut Vec<ScanWarning>,
-    ) -> Vec<CachedMap> {
-        let mut cached_maps = Vec::new();
+    ) -> Arc<[MapSegment]> {
         let pid = process.pid as u32;
-
+        let mut segments = Vec::new();
         match process.maps() {
             Ok(maps) => {
                 for map in maps {
@@ -119,24 +121,11 @@ impl ProcfsSource {
                         continue;
                     };
                     let (start, end) = map.address;
-                    let length = end.saturating_sub(start);
-                    let device = ((map.dev.0 as u64) << 20) | (map.dev.1 as u64);
-                    let inode = map.inode;
-                    cached_maps.push(CachedMap {
-                        path: path.clone(),
-                        offset: map.offset,
-                        length,
-                        device,
-                        inode,
-                    });
-                    let mut segment = MapSegment::from_arc(path, map.offset, length, time);
-                    segment.device = device;
-                    segment.inode = inode;
-                    events.push(ObservationEvent::MapSeen {
-                        exe_path: exe_path.clone(),
-                        map: segment,
-                        origin: ObservationOrigin::ProcMaps,
-                    });
+                    let mut segment =
+                        MapSegment::from_arc(path, map.offset, end.saturating_sub(start), time);
+                    segment.device = ((map.dev.0 as u64) << 20) | (map.dev.1 as u64);
+                    segment.inode = map.inode;
+                    segments.push(segment);
                 }
             }
             Err(err) => {
@@ -146,27 +135,16 @@ impl ProcfsSource {
                 });
             }
         }
-
-        cached_maps
-    }
-
-    /// Emit cached map events without re-reading /proc/PID/maps.
-    fn emit_cached_maps(
-        exe_path: &Arc<Path>,
-        cached_maps: &[CachedMap],
-        time: u64,
-        events: &mut Vec<ObservationEvent>,
-    ) {
-        for cm in cached_maps {
-            let mut segment = MapSegment::from_arc(cm.path.clone(), cm.offset, cm.length, time);
-            segment.device = cm.device;
-            segment.inode = cm.inode;
-            events.push(ObservationEvent::MapSeen {
-                exe_path: exe_path.clone(),
-                map: segment,
-                origin: ObservationOrigin::ProcMaps,
-            });
+        if let Some(previous) = previous
+            && previous.len() == segments.len()
+            && previous
+                .iter()
+                .zip(&segments)
+                .all(|(a, b)| same_mapping(a, b))
+        {
+            return previous.clone();
         }
+        segments.into()
     }
 }
 
@@ -185,6 +163,8 @@ impl ObservationSource for ProcfsSource {
         // non-root could never work out why "this app never gets into the model".
         let mut userspace = 0u64;
         let mut unreadable = 0u64;
+        // Mappings reported, for the statistics (one `ProcessMaps` carries many).
+        let mut mappings = 0u64;
 
         for process in procfs::process::all_processes()? {
             let process = match process {
@@ -224,22 +204,24 @@ impl ObservationSource for ProcfsSource {
 
                 // Rescan maps periodically.
                 let cycles_since = self.scan_count.saturating_sub(cached.last_map_scan);
-                if cycles_since >= self.map_rescan_interval {
-                    let maps =
-                        Self::scan_maps(&process, &exe_path, time, &mut events, &mut warnings);
-                    seen_pids.insert(
-                        pid,
-                        CachedProcess {
-                            starttime,
-                            exe_path,
-                            maps,
-                            last_map_scan: self.scan_count,
-                        },
-                    );
+                let entry = if cycles_since >= self.map_rescan_interval {
+                    let maps = Self::scan_maps(&process, time, Some(&cached.maps), &mut warnings);
+                    CachedProcess {
+                        starttime,
+                        exe_path: exe_path.clone(),
+                        maps,
+                        last_map_scan: self.scan_count,
+                    }
                 } else {
-                    Self::emit_cached_maps(&exe_path, &cached.maps, time, &mut events);
-                    seen_pids.insert(pid, cached.clone());
-                }
+                    cached.clone()
+                };
+                mappings += entry.maps.len() as u64;
+                events.push(ObservationEvent::ProcessMaps {
+                    exe_path,
+                    pid,
+                    maps: entry.maps.clone(),
+                });
+                seen_pids.insert(pid, entry);
             } else {
                 // New PID or PID reuse: full scan.
                 let exe_path = match process.exe() {
@@ -264,7 +246,13 @@ impl ObservationSource for ProcfsSource {
                     origin: ObservationOrigin::ProcMaps,
                 });
 
-                let maps = Self::scan_maps(&process, &exe_path, time, &mut events, &mut warnings);
+                let maps = Self::scan_maps(&process, time, None, &mut warnings);
+                mappings += maps.len() as u64;
+                events.push(ObservationEvent::ProcessMaps {
+                    exe_path: exe_path.clone(),
+                    pid,
+                    maps: maps.clone(),
+                });
                 seen_pids.insert(
                     pid,
                     CachedProcess {
@@ -279,7 +267,7 @@ impl ObservationSource for ProcfsSource {
 
         // Replace cache with current PIDs only (prunes dead PIDs).
         self.cache = seen_pids;
-        self.emitted = self.emitted.saturating_add(events.len() as u64);
+        self.emitted = self.emitted.saturating_add(mappings);
         self.userspace_pids = userspace;
         self.unreadable_pids = unreadable;
 
