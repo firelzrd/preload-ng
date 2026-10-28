@@ -367,7 +367,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "cli"
-version = "0.4.0-beta1"
+version = "0.4.0-beta2"
 dependencies = [
  "anyhow",
  "clap",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "config"
-version = "0.4.0-beta1"
+version = "0.4.0-beta2"
 dependencies = [
  "proptest",
  "serde",
@@ -1717,7 +1717,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "orchestrator"
-version = "0.4.0-beta1"
+version = "0.4.0-beta2"
 dependencies = [
  "async-trait",
  "config",
@@ -3325,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "tui"
-version = "0.4.0-beta1"
+version = "0.4.0-beta2"
 dependencies = [
  "crossterm",
  "futures",
@@ -3805,7 +3805,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.4.0-beta1"
+version = "0.4.0-beta2"
 dependencies = [
  "anyhow",
  "clap",
