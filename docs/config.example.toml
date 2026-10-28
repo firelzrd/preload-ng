@@ -40,9 +40,14 @@ kind = "delta"
 memory = 604800
 
 [model.memory]
-# Memory budget policy (percentages, clamped to -100..=100).
+# Memory budget policy (percentages, clamped to -100..=100):
+#   budget = memavailable% of available + memtotal% of total.
+# "available" is free memory (MemFree + half of SReclaimable, less a small
+# reserve), not the kernel's MemAvailable: the page cache is not counted, so
+# prefetching never evicts what is already cached. The default fills free
+# memory and keeps 5% of RAM free; below that nothing is prefetched.
 memtotal = -5
-memavailable = 95
+memavailable = 100
 
 [system]
 # Include /proc scanning as an observation source.

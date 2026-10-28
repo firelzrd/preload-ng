@@ -206,11 +206,18 @@ are both in use" is out of its reach (as it is of the pairwise chains).
 Controls the prefetch budget as a weighted sum of memory stats. Each value is a
 percentage clamped to `-100..=100`.
 
-- `memtotal`: Percent of total memory to include in budget.
-- `memavailable`: Percent of available memory (MemAvailable from `/proc/meminfo`)
-  to include.
+- `memtotal`: Percent of total memory to include in budget. Default `-5`.
+- `memavailable`: Percent of available memory to include. Default `100`.
 
-Example: `memavailable = 90` means the planner can use 90% of available memory.
+"Available" here is **free** memory: `MemFree` plus half of `SReclaimable`,
+less a small reserve (0.5% of RAM, at least 64 MiB). It is not the kernel's
+`MemAvailable`, which counts the page cache as available; spending that would
+make prefetching evict what is already cached. The defaults therefore read:
+fill free memory, but keep 5% of RAM free. When free memory is below 5% of RAM
+the budget is zero and nothing is prefetched, which is intended: the memory is
+in use, by programs or by cache, and preload does not compete with either.
+The budget is computed again for every segment while the plan is read, so it
+follows memory taken by other programs meanwhile.
 
 ### `[system]`
 

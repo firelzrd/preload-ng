@@ -15,7 +15,7 @@ impl Default for MemoryPolicy {
     fn default() -> Self {
         Self {
             memtotal: -5,
-            memavailable: 95,
+            memavailable: 100,
         }
     }
 }

@@ -2243,7 +2243,7 @@ mod tests {
             map_scores: crate::prediction::derive_map_scores(&stores, &exe_scores),
             exe_scores,
         };
-        // A budget of about 1 GiB: 95% of 2.7 GiB available minus 5% of 30 GiB.
+        // A budget of about 1.2 GiB: 2.7 GiB available minus 5% of 30 GiB.
         let mem = MemStat {
             total: 30 * 1024 * 1024,
             available: 2_700 * 1024,
