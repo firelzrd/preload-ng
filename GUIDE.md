@@ -83,6 +83,10 @@ Keys: `q` quit, `p` pause the display, `s` save state now, `r` reload config.
   of it actually had to come off disk, and how much was in the page cache
   already. A large "already cached" share means the page cache is doing the work
   and preload-ng has little to add right now.
+- **unread N/M (K chk)** — memory ran short while the plan was being read, so N
+  of its M maps were left unread. preload-ng reads in score order and checks
+  the budget again each time it has read 1/16 of what the last check found; K
+  is how many checks that took. Shown only when it happens.
 - **cand N→M** — how many maps scored above zero, and how many of those made it
   into the plan. If the two are equal while the budget still has room, the
   predictor is what limits the plan, not the memory budget.
