@@ -71,6 +71,7 @@ counters.
 
 ### Performance optimizations
 
+- **Score classes of maps, not maps**: A map's score depends only on the set of programs that use it, and few such sets exist (300,817 maps in 928 classes on a production state DB, most of them files one recursive grep had read). The exe-map index keeps the classes up to date as maps are attached and removed, each class holding its members and their lengths as parallel arrays. Scores are derived once per class from exe scores laid out as a dense array, the planner sorts the classes and walks their arrays, deciding blocks of eight maps at once from their sum and minimum, and residency is tested against a bit per slot rather than a hash table. Deriving fell from 37.5 ms to 7 µs a cycle and planning from 5.5 ms to 0.2 ms.
 - **Differential procfs scanning**: Only re-reads `/proc/[pid]/maps` when the process set changes, reducing read syscalls by ~80%.
 - **FxHashMap/FxHashSet**: Replaced standard HashMap/HashSet with FxHash variants for 2–5x faster hashing on integer keys.
 - **Arc\<Path\> interning**: Shared path references use `Arc<Path>` for O(1) clone instead of copying `PathBuf`.
