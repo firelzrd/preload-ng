@@ -1,15 +1,18 @@
--- 予測モデルの状態を、モデル非依存の 1 テーブルにまとめる。
+-- Keep the prediction model's state in one model-independent table.
 --
--- 以前は Markov 専用の `markovs` テーブルがあり、別のモデルを持ち込むと状態の
--- 置き場が無かった。行の形はモデルが決め、ここは保管だけをする。
+-- There used to be a Markov-only `markovs` table, which left no place for the
+-- state of any other model. The model decides the shape of a row; this table
+-- only stores it.
 --
--- `values_json` は数値の JSON 配列。BLOB にしないのは `sqlite3` で開いて中身が
--- 読めるようにするため（`markovs` は rkyv の BLOB で、開いても読めなかった）。
--- 並びの意味はモデルの中にしかないので、`version` で照合する。版が違えば
--- 読み込み時に捨てられる。
+-- `values_json` is a JSON array of numbers. It is not a BLOB so that the
+-- contents can be read when the database is opened with `sqlite3` (`markovs`
+-- held rkyv BLOBs, unreadable when opened). What the positions mean is known
+-- only to the model, so rows are matched by `version`; rows of a different
+-- version are discarded on load.
 --
--- `key_b` は単項のモデルでは空文字。NULL にしないのは、SQLite の UNIQUE 索引が
--- NULL を互いに異なるものとして扱い、主キーの重複を防げなくなるため。
+-- `key_b` is the empty string for models with a single key. It is not NULL
+-- because SQLite's UNIQUE index treats NULLs as distinct from each other, so
+-- the primary key could no longer prevent duplicates.
 CREATE TABLE IF NOT EXISTS model_state (
     model_name  TEXT NOT NULL,
     version     INTEGER NOT NULL,
@@ -21,6 +24,7 @@ CREATE TABLE IF NOT EXISTS model_state (
 
 DROP TABLE IF EXISTS markovs;
 
--- `prob` は常に 1.0 が書かれ、読み戻しても `ExeMapIndex` が保持できずに
--- 捨てられていた。重みはモデルの持ち物なので `model_state` 側で表現する。
+-- `prob` was always written as 1.0, and on reading it back `ExeMapIndex` had
+-- nowhere to keep it, so it was dropped. Weights belong to the model, so they
+-- are expressed in `model_state`.
 ALTER TABLE exe_maps DROP COLUMN prob;

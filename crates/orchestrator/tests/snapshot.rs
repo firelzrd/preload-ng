@@ -424,3 +424,69 @@ async fn a_wholly_corrupt_model_state_still_loads() {
     assert!(loaded.state.model.rows.is_empty());
     assert_eq!(loaded.state.model.name, "demo");
 }
+
+/// A database migrated by a build whose `model_state` migration still had
+/// Japanese comments recorded the checksum of that text. It must still open,
+/// and a checksum that matches neither text must still be refused.
+#[tokio::test]
+async fn a_database_migrated_before_the_comment_translation_still_opens() {
+    const VERSION: i64 = 20260820000000;
+    const OLD: &str = "9ba31fcfc7290cab4c892f88b5f4db1c15ece24ed41061db06b1a52a25de9c1ba4bae35ca879c41de89c4c2f1ba42fa4";
+    let old: Vec<u8> = (0..OLD.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&OLD[i..i + 2], 16).unwrap())
+        .collect();
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    drop(SqliteRepository::new(db_path.clone()).await.unwrap());
+
+    let url = format!("sqlite://{}", db_path.display());
+    let set_checksum = |checksum: Vec<u8>| {
+        let url = url.clone();
+        async move {
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+                .bind(checksum)
+                .bind(VERSION)
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+    };
+    let checksum = || {
+        let url = url.clone();
+        async move {
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            let value: Vec<u8> =
+                sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
+                    .bind(VERSION)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            pool.close().await;
+            value
+        }
+    };
+    let current = checksum().await;
+    assert_ne!(current, old, "the migration text did change");
+
+    set_checksum(old).await;
+    drop(
+        SqliteRepository::new(db_path.clone())
+            .await
+            .expect("the old checksum is adopted"),
+    );
+    assert_eq!(
+        checksum().await,
+        current,
+        "the recorded checksum now matches the file"
+    );
+
+    set_checksum(vec![0; 48]).await;
+    assert!(
+        SqliteRepository::new(db_path).await.is_err(),
+        "a checksum that matches neither text is still refused"
+    );
+}

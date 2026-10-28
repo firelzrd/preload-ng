@@ -13,7 +13,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 #[async_trait]
 pub trait StateRepository: Send + Sync {
@@ -44,6 +44,58 @@ impl StateRepository for NoopRepository {
     }
 }
 
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Migrations whose text changed after builds had applied them, with the
+/// SHA-384 checksum of the text those builds applied.
+///
+/// sqlx checksums the whole migration file, comments included, and refuses
+/// to open a database whose recorded checksum differs. The comments of
+/// `20260820000000_model_state.sql` were translated from Japanese after dev
+/// builds (0.3.5) had applied it; the SQL itself is unchanged. A database
+/// that recorded exactly the old checksum is moved to the new one before
+/// migrating ([`adopt_rewritten_migrations`]); any other checksum is left
+/// alone, so a migration that really differs still fails.
+const REWRITTEN_MIGRATIONS: &[(i64, &str)] = &[(
+    20260820000000,
+    "9ba31fcfc7290cab4c892f88b5f4db1c15ece24ed41061db06b1a52a25de9c1ba4bae35ca879c41de89c4c2f1ba42fa4",
+)];
+
+/// Point the recorded checksums of [`REWRITTEN_MIGRATIONS`] at the current
+/// text, but only where they still match the old text exactly.
+async fn adopt_rewritten_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let recorded: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if recorded.is_none() {
+        return Ok(());
+    }
+    for (version, old_hex) in REWRITTEN_MIGRATIONS {
+        let Some(migration) = MIGRATOR.iter().find(|m| m.version == *version) else {
+            continue;
+        };
+        let old: Vec<u8> = (0..old_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&old_hex[i..i + 2], 16).expect("hex literal"))
+            .collect();
+        let adopted = sqlx::query(
+            "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum = ?",
+        )
+        .bind(&*migration.checksum)
+        .bind(version)
+        .bind(old)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if adopted > 0 {
+            info!(version, "adopted a migration whose comments were rewritten");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct SqliteRepository {
     path: PathBuf,
@@ -70,10 +122,8 @@ impl SqliteRepository {
             .connect_with(options)
             .await?;
 
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .map_err(sqlx::Error::from)?;
+        adopt_rewritten_migrations(&pool).await?;
+        MIGRATOR.run(&pool).await.map_err(sqlx::Error::from)?;
 
         Ok(Self { path, pool })
     }
