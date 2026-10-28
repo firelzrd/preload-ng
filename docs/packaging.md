@@ -157,12 +157,15 @@ process is a startup failure or a panic, since the release profile is
 `panic = "abort"`. `Restart=on-failure`, `RestartSec=30`, `StartLimitIntervalSec=3600`,
 `StartLimitBurst=5`: it comes back, and a crash loop stops after 5 per hour.
 
-**`Group=preload-ng` and the status socket.** The daemon binds
-`/run/preload-ng/status.sock` at `0600 root:root`
-(`crates/cli/src/status_server.rs`), so `preload-ng top` is blind. systemd 249
-has no `RuntimeDirectoryGroup=`, so `ExecStartPost` sets group and `0660`
-after the bind. World-readable is deliberately not used: the snapshot contains
-the list of running paths, process counts and memory.
+**`Group=preload-ng` and the status socket.** A root daemon binds
+`/run/preload-ng/status.sock` at `0600`, unless it runs with a group other than
+root: then the socket is `0660` for that group (`crates/cli/src/status_server.rs`).
+`Group=preload-ng` is how the unit asks for that, so members of the group can run
+`preload-ng top`. The daemon does it at bind time because a fix-up after start
+cannot know when the bind happens: an `ExecStartPost` that retried for 5 seconds
+gave up while loading the state database delayed the bind by 15, and the socket
+stayed `0600`. World-readable is deliberately not used: the snapshot contains the
+list of running paths, process counts and memory.
 
 ## User service
 

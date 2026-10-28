@@ -68,12 +68,11 @@ KillSignal=SIGTERM
 TimeoutStopSec=30
 
 User=root
-# The group exists only for the status socket. The daemon creates the socket
-# 0600 root:root (crates/cli/src/status_server.rs), so `preload-ng top` cannot
-# reach it. RuntimeDirectoryGroup= does not exist in systemd 249 and SocketGroup=
-# only applies to Socket= units, so the group and mode are fixed up after start
-# (see ExecStartPost). 0666/0777 are deliberately not used: the snapshot carries
-# the list of running paths, process counts and memory.
+# The group exists only for the status socket. A root daemon running with a
+# group other than root gives that group the socket, 0660 root:preload-ng, when
+# it binds it (crates/cli/src/status_server.rs), so members of the group can run
+# `preload-ng top`. 0666/0777 are deliberately not used: the snapshot carries the
+# list of running paths, process counts and memory.
 Group=preload-ng
 
 # /var/lib/preload-ng is created by systemd and owned by root with mode 0750,
@@ -92,10 +91,6 @@ RuntimeDirectory=preload-ng
 # The group may traverse the directory but not list it; the socket's own 0660 is
 # the real boundary.
 RuntimeDirectoryMode=0750
-
-# The socket's group and mode are set after the daemon binds it, retrying for
-# 5 s because binding happens concurrently with service start.
-ExecStartPost=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do if [ -S /run/preload-ng/status.sock ]; then chgrp preload-ng /run/preload-ng/status.sock && chmod 0660 /run/preload-ng/status.sock && exit 0; fi; sleep 0.25; done; exit 0'
 
 # Capabilities, justified by the fanotify calls in the code:
 #   CAP_SYS_ADMIN    fanotify_init(FAN_CLOEXEC|FAN_CLASS_NOTIF|FAN_NONBLOCK|

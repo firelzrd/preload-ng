@@ -51,8 +51,34 @@ pub async fn bind(path: &Path) -> io::Result<UnixListener> {
 
     let listener = UnixListener::bind(path)?;
     // Set after bind, because the file does not exist before bind.
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let egid = nix::unistd::getegid();
+    let mode = socket_mode(nix::unistd::geteuid(), egid);
+    if mode & 0o060 != 0 {
+        // The group a file gets can be the directory's (setgid), so name it.
+        std::os::unix::fs::chown(path, None, Some(egid.as_raw()))?;
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(listener)
+}
+
+/// The socket's mode: 0600, or 0660 for a root daemon whose group was set to something else.
+///
+/// The snapshot lists the paths of running executables, so it is never world-readable. A
+/// root process runs with group root unless it was told otherwise, and the only way it is
+/// told otherwise is on purpose: `Group=preload-ng` in the shipped unit, which exists so
+/// that members of that group can run `preload-ng top`. That intent is honoured here, at
+/// bind time. It used to be left to an `ExecStartPost` in the unit, which gave up after
+/// 5 seconds while loading the state database delays the bind by 15, so the socket stayed
+/// 0600 and `top` was refused to the group it was meant for.
+///
+/// A daemon run as an ordinary user keeps 0600: its group is often shared (`users`), and
+/// nobody asked for it to be opened.
+fn socket_mode(euid: nix::unistd::Uid, egid: nix::unistd::Gid) -> u32 {
+    if euid.is_root() && egid.as_raw() != 0 {
+        0o660
+    } else {
+        0o600
+    }
 }
 
 /// Prepares the directory that holds the socket.
@@ -310,6 +336,32 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(dir_mode, 0o700, "dir mode {dir_mode:o}");
+    }
+
+    /// Only a root daemon given another group opens the socket to that group.
+    #[test]
+    fn the_group_may_read_only_when_a_root_daemon_was_given_one() {
+        use nix::unistd::{Gid, Uid};
+        assert_eq!(
+            socket_mode(Uid::from_raw(0), Gid::from_raw(0)),
+            0o600,
+            "root:root"
+        );
+        assert_eq!(
+            socket_mode(Uid::from_raw(0), Gid::from_raw(963)),
+            0o660,
+            "Group="
+        );
+        assert_eq!(
+            socket_mode(Uid::from_raw(1000), Gid::from_raw(1000)),
+            0o600,
+            "a user"
+        );
+        assert_eq!(
+            socket_mode(Uid::from_raw(1000), Gid::from_raw(100)),
+            0o600,
+            "users"
+        );
     }
 
     #[tokio::test]

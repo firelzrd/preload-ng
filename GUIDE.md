@@ -110,17 +110,18 @@ Keys: `q` quit, `p` pause the display, `s` save state now, `r` reload config.
 `top` reads a Unix socket that the daemon opens at
 `/run/preload-ng/status.sock` (as root) or
 `$XDG_RUNTIME_DIR/preload-ng/status.sock`. It carries the paths of running
-executables, so the daemon chmods the socket 0600 right after binding it
-(`crates/cli/src/status_server.rs:54`), and it sets 0700 only on a directory it
+executables, so the daemon chmods the socket 0600 right after binding it, or
+0660 for its group when it runs as root with a group other than root (as under
+the shipped unit's `Group=preload-ng`; `crates/cli/src/status_server.rs`), and
+it sets 0700 only on a directory it
 created itself — an existing directory keeps the permissions it has
 (`crates/cli/src/status_server.rs:76-87`). Disable it with `status_socket = false`.
 
 Under systemd the directory is pre-created by the unit, so what you measure is the
 unit's mode, not the daemon's: on the install these numbers were taken from,
 `/run/preload-ng` is `drwxr-x---` 0750 root:preload-ng and the socket is
-`srw-rw----` 0660 root:preload-ng, widened to that group by `Group=preload-ng`,
-`RuntimeDirectoryMode=0750` and an `ExecStartPost` that chgrps and chmods the
-socket once it appears. Run `top` as the daemon's user, or as a member of the
+`srw-rw----` 0660 root:preload-ng, widened to that group by `Group=preload-ng`
+and `RuntimeDirectoryMode=0750`. Run `top` as the daemon's user, or as a member of the
 group the socket was granted to.
 
 The protocol is newline-delimited JSON, one snapshot per cycle, so anything that
