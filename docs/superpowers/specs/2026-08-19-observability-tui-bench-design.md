@@ -1,104 +1,105 @@
-# 観測可能性・TUI・drop_caches ベンチハーネス
+# Observability, TUI and drop_caches Bench Harness
 
 Date: 2026-08-19
 Status: Implemented (2026-08-19)
 Related: `docs/superpowers/specs/2026-08-18-fanotify-mount-monitoring-design.md`
 
-## 背景
+## Background
 
-preload-ng は「予測してページキャッシュを温める」デーモンだが、現状は**自分が役に立っているかを一切測れない**。
+preload-ng is a daemon that "predicts and warms the page cache", but at present it **has no way at all to measure whether it is helping**.
 
-- `PreloadEngine::tick()` は `TickReport` を返すが、`main.rs:66` で `--once` のときに 1 度ログへ吐かれるだけで、常駐運転中は捨てられている。
-- 常駐中に状態を知る手段は SIGUSR1 の `dump_status()`（`engine.rs:298`）だけで、出力は tracing のログ 2 行。カウント（exe/map/edge/active）と model_time しかない。
-- prefetch した結果が実際に使われたかを追う仕組みが存在しない。`PrefetchReport` は「何本・何バイト投げたか」と失敗一覧のみで、**当たったかどうかを知らない**。
+- `PreloadEngine::tick()` returns a `TickReport`, but `main.rs:66` only logs it once with `--once`; in resident operation it is discarded.
+- The only way to see state while resident is SIGUSR1's `dump_status()` (`engine.rs:298`), whose output is two tracing log lines. It has only counts (exe/map/edge/active) and model_time.
+- There is no mechanism to track whether prefetched data was actually used. `PrefetchReport` only says "how many maps and bytes were issued" plus a list of failures; **it does not know whether they hit**.
 
-つまり、モデルやプランナに手を入れても、良くなったか悪くなったかを判定する根拠がない。この状態で「改良」を続けるのは推測の積み上げにしかならない。
+So when the model or planner is changed, there is no basis for judging whether things got better or worse. Continuing to "improve" in this state only piles guess on guess.
 
-本設計は、まず**物差し**を作り、次にそれを人間が読める形（TUI）と機械が回せる形（ベンチハーネス）で露出させる。
+This design first builds a **yardstick**, then exposes it in a human-readable form (TUI) and a machine-runnable form (bench harness).
 
-## 検証済みの事実
+## Verified facts
 
-実装判断の根拠。すべて本リポジトリまたは実機（Linux 6.12.74-cachyos, 16 コア, 31 GiB RAM）で確認済み。
+The basis for implementation decisions. All confirmed in this repository or on real hardware (Linux 6.12.74-cachyos, 16 cores, 31 GiB RAM).
 
-1. `cargo clippy --workspace --all-targets` は**失敗する**。`crates/orchestrator/src/math.rs:22` の `const LOG2E: f32 = 1.442_695_04;` が deny-by-default の `clippy::approx_constant` に触れる。DEVELOPING.md が定めるゲート（`cargo clippy --all-targets -- -D warnings`）は現状通らない。
-2. `crates/orchestrator/src/observation/fanotify/marks.rs` の `marker_loop` / `mark_one` / `MarkState` と `mountinfo.rs` の `select_mark_targets` / `NodevSet` / `base_fs_type` は完全に実装されテストもあるが、**どこからも呼ばれていない**。`fanotify/mod.rs:42` は依然として `/` に 1 回 `FAN_MARK_FILESYSTEM` を張るだけ。dead_code 警告 22 件はこれが原因。前回設計の目的（別デバイス上のマウントを監視対象に含める）は**実行時には達成されていない**。
-3. `reader.rs:11` の `SKIP_PREFIXES` は前回設計で「ADR 違反なので除去する」と決めたものだが残っている。
-4. `reader.rs:69` の `let Some(fd) = event.fd() else { continue };` はキュー溢れを無言で捨てる。カウンタもログもない（前回設計の事実 9 と同じ状態）。
-5. `mod.rs:26` の `Fanotify::init` に `InitFlags::FAN_UNLIMITED_QUEUE` がない。キュー長は既定の 16384 に制限されている。
-6. `reader_loop(fan: Fanotify, ...)` は `Fanotify` を値で受け取る（`reader.rs:33`）。`marker_loop(fan: Arc<Fanotify>, ...)` は `Arc` を要求する（`marks.rs:176`）。両者を同居させるには `Arc<Fanotify>` への統一が要る。`nix 0.31.1` の `Fanotify` は `OwnedFd` 1 本の構造体で `Send + Sync` を自動導出し、`mark(&self, ..)` と `read_events(&self)` はどちらも `&self` を取るので、`Arc` 共有は追加のロックなしに成立する。
-7. `GreedyPrefetchPlanner::plan()`（`planner.rs:57`）は**ページキャッシュの現在の中身を見ずに**予算を割り当てる。すでに常駐しているマップも予算を消費する。実際の I/O 抑止は `prefetcher.rs` の `uncached_ranges()` が prefetch 時に行うため、**予算だけが無駄に食われる**。予算が尽きた時点で、まだ常駐していない有用なマップが計画から漏れうる。
-8. `sudo -n true` が通る。`drop_caches` を無人で叩ける。
-9. `MemStat`（`domain/memstat.rs`）は `total / available / free / cached / pagein / pageout` を持つ。TUI のメモリ表示に必要な情報は既に揃っている。
-10. crates.io に到達可能。`ratatui 0.30.2` / `crossterm 0.29.0` / `serde_json 1.0.151` が利用可能。
+1. `cargo clippy --workspace --all-targets` **fails**. `const LOG2E: f32 = 1.442_695_04;` in `crates/orchestrator/src/math.rs:22` trips the deny-by-default `clippy::approx_constant`. The gate defined in DEVELOPING.md (`cargo clippy --all-targets -- -D warnings`) does not currently pass.
+2. `marker_loop` / `mark_one` / `MarkState` in `crates/orchestrator/src/observation/fanotify/marks.rs` and `select_mark_targets` / `NodevSet` / `base_fs_type` in `mountinfo.rs` are fully implemented and tested, but **are not called from anywhere**. `fanotify/mod.rs:42` still sets a single `FAN_MARK_FILESYSTEM` on `/`. The 22 dead_code warnings come from this. The goal of the previous design (include mounts on other devices in monitoring) **is not achieved at run time**.
+3. `SKIP_PREFIXES` in `reader.rs:11` was slated for removal in the previous design as "an ADR violation", but it is still there.
+4. `let Some(fd) = event.fd() else { continue };` in `reader.rs:69` silently drops queue overflows. There is no counter and no log (same state as fact 9 of the previous design).
+5. `Fanotify::init` in `mod.rs:26` lacks `InitFlags::FAN_UNLIMITED_QUEUE`. The queue length is limited to the default 16384.
+6. `reader_loop(fan: Fanotify, ...)` takes `Fanotify` by value (`reader.rs:33`). `marker_loop(fan: Arc<Fanotify>, ...)` requires an `Arc` (`marks.rs:176`). For both to coexist they must be unified on `Arc<Fanotify>`. In `nix 0.31.1`, `Fanotify` is a struct holding one `OwnedFd` and auto-derives `Send + Sync`, and both `mark(&self, ..)` and `read_events(&self)` take `&self`, so sharing via `Arc` works without extra locking.
+7. `GreedyPrefetchPlanner::plan()` (`planner.rs:57`) allocates the budget **without looking at the current contents of the page cache**. Maps that are already resident also consume budget. The actual I/O suppression is done by `uncached_ranges()` in `prefetcher.rs` at prefetch time, so **only the budget is wasted**. Once the budget runs out, useful maps that are not yet resident can be left out of the plan.
+8. `sudo -n true` succeeds. `drop_caches` can be triggered unattended.
+9. `MemStat` (`domain/memstat.rs`) has `total / available / free / cached / pagein / pageout`. The information the TUI needs for its memory display is already available.
+10. crates.io is reachable. `ratatui 0.30.2` / `crossterm 0.29.0` / `serde_json 1.0.151` are available.
 
-## 目的
+## Goals
 
-- エンジンの内部状態を、プロセス内・プロセス外の両方から一様に観測できるようにする。
-- prefetch の**的中率**を数値化し、モデル変更の良否を判定できるようにする。
-- 人間がリアルタイムに状態を把握できる TUI を提供する。
-- `drop_caches` を用いた再現性のある自動ベンチを、通常のテストとは隔離した形で提供する。
-- 上記が揃った上で、測定に基づいてモデル／プランナを詰める。
+- Make the engine's internal state observable uniformly, both in-process and out-of-process.
+- Quantify prefetch **accuracy** so that the merit of model changes can be judged.
+- Provide a TUI that lets a human follow the state in real time.
+- Provide a reproducible automated bench using `drop_caches`, isolated from the normal tests.
+- With the above in place, tune the model/planner based on measurements.
 
-## 非スコープ
+## Non-scope
 
-- Prometheus / OpenTelemetry などの外部メトリクス系への輸出。まず内製の物差しを固める。`StatusSnapshot` が serde 対応なので後付けは容易。
-- TUI からの設定編集。読み取りと既存シグナル相当の操作（保存・リロード・一時停止）に留める。
-- GUI アプリの「体感起動時間」の厳密計測。ウィンドウ表示までの計測は X11/Wayland への依存が大きい。本設計は I/O コストの代理指標（wall time と major fault 数）を採る。
-- Linux 以外のプラットフォーム対応。
+- Export to external metrics systems such as Prometheus / OpenTelemetry. First solidify the in-house yardstick. `StatusSnapshot` supports serde, so adding this later is easy.
+- Editing configuration from the TUI. Limited to reading and to operations equivalent to the existing signals (save, reload, pause).
+- Rigorous measurement of the "perceived launch time" of GUI apps. Measuring until the window appears depends heavily on X11/Wayland. This design uses proxy metrics for I/O cost (wall time and major fault count).
+- Support for platforms other than Linux.
 
-## 設計
+## Design
 
-### 全体構造
+### Overall structure
 
-TUI・IPC・ベンチの三者はいずれも「エンジンの内部状態を読む」ことを必要とする。三者それぞれに専用の口を生やすと状態の定義が三重化するので、**単一のスナップショット型を一箇所で作り、供給経路だけを分ける**。
+The TUI, IPC and bench all need to "read the engine's internal state". Giving each its own dedicated interface would triplicate the definition of state, so **a single snapshot type is built in one place and only the delivery paths differ**.
 
 ```
                     ┌──────────────────────────────┐
                     │  PreloadEngine::tick()       │
-                    │  scan→update→predict→plan→   │
-                    │  prefetch  (各段の所要時間)   │
+                    │  scan->update->predict->plan │
+                    │  -> prefetch (time per stage)│
                     └───────────┬──────────────────┘
-                                │ publish (毎 tick)
+                                │ publish (every tick)
                     ┌───────────▼──────────────────┐
-                    │ watch::Sender<StatusSnapshot>│  ← 単一の真実
+                    │ watch::Sender<StatusSnapshot>│  <- single source of truth
                     └───┬───────────┬──────────────┘
           ┌─────────────┘           └──────────────┐
    ┌──────▼───────┐            ┌───────────────────▼────┐
-   │ 内蔵 TUI     │            │ Unix socket (NDJSON)   │
+   │ embedded TUI │            │ Unix socket (NDJSON)   │
    │ --tui        │            │ status.sock            │
    └──────────────┘            └───────────┬────────────┘
                                 ┌──────────▼───────────┐
                                 │ preload-ng top       │
-                                │ (別プロセス／同じ描画)│
+                                │ (separate process,   │
+                                │  same rendering)     │
                                 └──────────────────────┘
 ```
 
-`watch` チャネルを選ぶ理由: 消費者は「最新の状態」だけを必要とし、履歴の取りこぼしを気にしない。`watch` は遅い消費者がエンジンを詰まらせない（送信は常に非ブロッキングで、古い値は上書きされる）。消費者ゼロでも送信は成功するので、TUI を使わない通常運転にペナルティがない。
+Why a `watch` channel: consumers need only "the latest state" and do not care about missing history. With `watch`, slow consumers cannot stall the engine (sending is always non-blocking and old values are overwritten). Sending succeeds even with zero consumers, so normal operation without the TUI pays no penalty.
 
-TUI の描画コードは 1 本だけ書き、供給元が `watch::Receiver<StatusSnapshot>` かソケットからの NDJSON かの違いを `StatusSource` trait で吸収する。
+The TUI rendering code is written once, and the `StatusSource` trait hides whether the source is a `watch::Receiver<StatusSnapshot>` or NDJSON from the socket.
 
-### Phase 0 — 地ならし
+### Phase 0 — Groundwork
 
-以降の自動テストが門番として機能するための前提を整える。
+Set up the preconditions for the automated tests that follow to act as gatekeepers.
 
-1. `math.rs:22` を `std::f32::consts::LOG2_E` に置き換える（事実 1）。
-2. `marker_loop` を結線して fanotify マウント監視を実際に動かす（事実 2）。
-   - `reader_loop` の署名を `Arc<Fanotify>` に変更（事実 6）。
-   - `FanotifyWatcher::try_new()` で `Arc<Fanotify>` を作り、reader スレッドと marker スレッドの 2 本を spawn する。
-   - `/` への初回マークは `marker_loop` 側の「ルート superblock は無条件でマーク」規則に任せ、`try_new` からは除去する。ただし `marker_loop` の初回列挙が完了する前にイベントを取りこぼさないよう、**`try_new` は初回列挙の完了を待ってから返す**（`std::sync::mpsc` の同期チャネルで 1 回だけ通知）。待ち時間には上限を設け、超えたら警告を出して先へ進む。
-   - `Drop` で両スレッドを停止・join する。
-3. `InitFlags::FAN_UNLIMITED_QUEUE` を追加（事実 5）。
-4. `reader.rs` の `SKIP_PREFIXES` を除去し、フィルタを `AdmissionPolicy` に一本化する（事実 3、ADR-0001 の決定）。
-   - 除去に伴い reader が扱うイベント数が増える。`AdmissionPolicy` は `policy_cache_ttl` / `policy_cache_capacity` による棄却キャッシュを持つので、拒否パスは O(1) に落ちる。
-   - `(deleted)` サフィックスの除去を reader 側でも行う（ADR の Observation 契約）。
-5. キュー溢れカウンタを追加（事実 4）。`FanotifyStats { overflow: u64, marked_mounts: usize, buffered_exes: usize, buffered_maps: usize }` として `StatusSnapshot` に載せる。
-6. 残る clippy 警告を潰し、`cargo clippy --workspace --all-targets -- -D warnings` を通す。
+1. Replace `math.rs:22` with `std::f32::consts::LOG2_E` (fact 1).
+2. Wire up `marker_loop` so that fanotify mount monitoring actually runs (fact 2).
+   - Change the signature of `reader_loop` to `Arc<Fanotify>` (fact 6).
+   - Create an `Arc<Fanotify>` in `FanotifyWatcher::try_new()` and spawn two threads, reader and marker.
+   - Leave the initial mark on `/` to the `marker_loop` rule "always mark the root superblock" and remove it from `try_new`. However, to avoid missing events before `marker_loop` finishes its initial enumeration, **`try_new` waits for the initial enumeration to complete before returning** (notified once over a `std::sync::mpsc` synchronous channel). The wait has an upper bound; if it is exceeded, a warning is emitted and startup continues.
+   - Stop and join both threads in `Drop`.
+3. Add `InitFlags::FAN_UNLIMITED_QUEUE` (fact 5).
+4. Remove `SKIP_PREFIXES` from `reader.rs` and make `AdmissionPolicy` the single filter (fact 3, the ADR-0001 decision).
+   - With the removal, the number of events the reader handles increases. `AdmissionPolicy` has a rejection cache governed by `policy_cache_ttl` / `policy_cache_capacity`, so the reject path drops to O(1).
+   - Strip the `(deleted)` suffix on the reader side as well (the ADR's Observation contract).
+5. Add a queue overflow counter (fact 4). Carry it in `StatusSnapshot` as `FanotifyStats { overflow: u64, marked_mounts: usize, buffered_exes: usize, buffered_maps: usize }`.
+6. Fix the remaining clippy warnings so that `cargo clippy --workspace --all-targets -- -D warnings` passes.
 
-**テスト**: 3〜6 は既存の単体テストで担保できない部分が多い。`FanotifyWatcher` の生成は `CAP_SYS_ADMIN` を要するので、結線の検証は Phase 5 の `xtask verify fanotify`（root 実行）に置く。純粋な部分（`(deleted)` 除去）は単体テストにする。
+**Tests**: much of 3-6 cannot be covered by the existing unit tests. Creating a `FanotifyWatcher` requires `CAP_SYS_ADMIN`, so verification of the wiring goes into Phase 5's `xtask verify fanotify` (run as root). The pure parts (`(deleted)` stripping) get unit tests.
 
-### Phase 1 — 観測可能性
+### Phase 1 — Observability
 
-`crates/orchestrator/src/status.rs` を新設する。
+Add a new `crates/orchestrator/src/status.rs`.
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -111,53 +112,53 @@ pub struct StatusSnapshot {
 
     pub counts: Counts,            // exes, maps, edges, active
     pub memory: Option<MemoryView>, // MemStat + budget_bytes + planned_bytes
-    pub timings: TickTimings,      // 各段の所要時間 (マイクロ秒)
+    pub timings: TickTimings,      // time per stage (microseconds)
     pub prefetch: PrefetchView,    // num_maps, total_bytes, failures, skipped_cached
     pub accuracy: AccuracyView,    // Phase 2
-    pub top_exes: Vec<ScoredExe>,  // 上位 N 件 (path, score, map_count, bytes)
+    pub top_exes: Vec<ScoredExe>,  // top N entries (path, score, map_count, bytes)
     pub admission: Option<AdmissionPolicyStats>,
     pub fanotify: Option<FanotifyStats>,
-    pub backend: &'static str,     // 実際に選ばれた prefetch バックエンド
+    pub backend: &'static str,     // prefetch backend actually selected
 }
 ```
 
-`schema_version` を持たせるのは、`preload-ng top` が別バージョンのデーモンに接続しうるため。不一致なら TUI 側で明示的に警告する。
+`schema_version` exists because `preload-ng top` may connect to a daemon of a different version. On mismatch the TUI warns explicitly.
 
-`TickTimings` は `tick()` 内で各段を `Instant` で挟んで採取する。既存の `tick()` は 5 段が直列に並んでいるので、計測の挿入は局所的で済む。
+`TickTimings` is collected in `tick()` by bracketing each stage with `Instant`. The existing `tick()` runs its 5 stages in sequence, so inserting the measurements is a local change.
 
-`PreloadEngine` に `status_tx: watch::Sender<StatusSnapshot>` を持たせ、`tick()` の末尾で publish する。`pub fn status_rx(&self) -> watch::Receiver<StatusSnapshot>` を公開する。
+Give `PreloadEngine` a `status_tx: watch::Sender<StatusSnapshot>` and publish at the end of `tick()`. Expose `pub fn status_rx(&self) -> watch::Receiver<StatusSnapshot>`.
 
-`top_exes` の N は `StatusConfig { top_n: usize }` で設定可能にし、既定 20。TUI が表示できる件数を超えて送っても無駄なため。
+N for `top_exes` is configurable via `StatusConfig { top_n: usize }`, default 20. Sending more than the TUI can display is wasted.
 
-**設計上の注意**: `StatusSnapshot` の生成は `Stores` と `Prediction` からの純粋な変換にする。`fn build_snapshot(...) -> StatusSnapshot` を自由関数として切り出し、単体テストで固定入力から期待出力を検証する。エンジンは publish するだけ。
+**Design note**: building a `StatusSnapshot` is a pure transformation from `Stores` and `Prediction`. Factor it out as a free function `fn build_snapshot(...) -> StatusSnapshot` and verify expected output from fixed input in unit tests. The engine only publishes.
 
-**テスト**: `build_snapshot` の単体テスト（カウント・上位 N の順序・予算計算）。`engine_pipeline.rs` に「tick 後に status_rx が更新されている」ことの検証を追加。
+**Tests**: unit tests for `build_snapshot` (counts, ordering of the top N, budget calculation). Add a check to `engine_pipeline.rs` that "status_rx is updated after a tick".
 
-### Phase 2 — 予測精度メトリクス
+### Phase 2 — Prediction accuracy metrics
 
-**これが本設計の中核**。「prefetch したものが実際に使われたか」を測る。
+**This is the core of the design**. It measures "whether what was prefetched was actually used".
 
-#### 測り方
+#### How to measure
 
-fanotify が `FAN_OPEN` を拾っているので、「実際に開かれたファイル」は既に観測できている。これを prefetch 済み集合と突き合わせる。
+fanotify picks up `FAN_OPEN`, so "files actually opened" are already observable. Match these against the set of prefetched files.
 
-- tick *t* で prefetch したマップのパス集合を **P(t)**。
-- tick *t+1* 以降 *t+W* までに fanotify が報告した open のパス集合を **O**。
-- **precision** = |P(t) ∩ O| / |P(t)| — 温めたもののうち実際に使われた割合。低いと I/O と予算の無駄。
-- **recall** = |P(t) ∩ O| / |O ∩ E| — 使われたもののうち温められていた割合。E は admission policy が受理する（=そもそも prefetch 対象になりうる）パス集合。
+- Let **P(t)** be the set of paths of maps prefetched at tick *t*.
+- Let **O** be the set of paths of opens reported by fanotify from tick *t+1* through *t+W*.
+- **precision** = |P(t) ∩ O| / |P(t)| — the fraction of what was warmed that was actually used. Low precision means wasted I/O and budget.
+- **recall** = |P(t) ∩ O| / |O ∩ E| — the fraction of what was used that had been warmed. E is the set of paths the admission policy accepts (= paths that could be prefetch targets at all).
 
-`O ∩ E` に絞るのは、`/proc` や設定ファイルなど最初から対象外のものを分母に入れると recall が構造的に頭打ちになり、指標として動かなくなるため。
+The restriction to `O ∩ E` is because putting things that are out of scope from the start, such as `/proc` or config files, into the denominator would cap recall structurally, and the metric would stop moving.
 
-#### 実装
+#### Implementation
 
-`crates/orchestrator/src/metrics/accuracy.rs`。
+`crates/orchestrator/src/metrics/accuracy.rs`.
 
 ```rust
 pub struct AccuracyTracker {
-    window: VecDeque<PrefetchedBatch>, // tick ごとの P(t) と発行時刻
-    horizon_ticks: usize,              // W。既定 5
-    outcomes: VecDeque<TickOutcome>,   // 直近 N tick の (hits, prefetched, used, eligible_used)
-    history_len: usize,                // 既定 120
+    window: VecDeque<PrefetchedBatch>, // P(t) per tick and its issue time
+    horizon_ticks: usize,              // W. Default 5
+    outcomes: VecDeque<TickOutcome>,   // (hits, prefetched, used, eligible_used) for the last N ticks
+    history_len: usize,                // Default 120
 }
 
 impl AccuracyTracker {
@@ -167,53 +168,53 @@ impl AccuracyTracker {
 }
 ```
 
-`P(t)` は `Arc<Path>` の集合として保持する。パスは既に interning されているのでコピーは安い。窓を `horizon_ticks` で切るのは、「10 分前に温めたものが今使われた」を的中と数えると精度が実態より甘く出るため。
+`P(t)` is held as a set of `Arc<Path>`. Paths are already interned, so copies are cheap. The window is cut at `horizon_ticks` because counting "something warmed 10 minutes ago was used now" as a hit makes precision look better than it really is.
 
-`AccuracyView` は瞬間値ではなく**ローリング集計**を出す:
+`AccuracyView` reports a **rolling aggregate** rather than an instantaneous value:
 
 ```rust
 pub struct AccuracyView {
-    pub precision: f32,        // 直近 history_len tick の集計
+    pub precision: f32,        // aggregate over the last history_len ticks
     pub recall: f32,
     pub hits: u64,
     pub prefetched: u64,
-    pub wasted_bytes: u64,     // 温めたが使われなかったバイト数
-    pub sparkline: Vec<f32>,   // tick ごとの precision（TUI 用）
+    pub wasted_bytes: u64,     // bytes warmed but not used
+    pub sparkline: Vec<f32>,   // precision per tick (for the TUI)
 }
 ```
 
-`wasted_bytes` を出すのは、precision が同じでも「小さいファイルを外した」のと「巨大なファイルを外した」のではコストが違うため。
+`wasted_bytes` is reported because, at the same precision, "missed a small file" and "missed a huge file" have different costs.
 
-#### 突き合わせのキー
+#### Matching key
 
-prefetch は `MapKey`（path + offset + length）単位、fanotify の open は path 単位。**パスで突き合わせる**。同一ファイルの別セグメントを複数 prefetch した場合、1 回の open で全セグメントが的中扱いになる。これは意図的で、「そのファイルを温めた判断が正しかったか」を測りたいため。
+Prefetch works per `MapKey` (path + offset + length); fanotify opens are per path. **Match by path**. If several segments of the same file were prefetched, one open counts all of them as hits. This is intentional: what we want to measure is "whether the decision to warm that file was right".
 
-#### fanotify が無い場合
+#### Without fanotify
 
-`CAP_SYS_ADMIN` が無いと fanotify が動かず、O が空になる。この場合 `AccuracyView` は `available: false` を立て、TUI とベンチは「測定不能」と表示する。**0% とは表示しない** — 測れないことと精度が 0 であることは違う。
+Without `CAP_SYS_ADMIN`, fanotify does not run and O is empty. In that case `AccuracyView` sets `available: false`, and the TUI and bench display "not measurable". **It is not displayed as 0%** — being unable to measure is not the same as an accuracy of 0.
 
-**テスト**: `AccuracyTracker` は時刻とパスを注入する純粋な構造体なので、単体テストで完全に検証できる。窓からの脱落、eligible フィルタ、ローリング集計の境界を押さえる。
+**Tests**: `AccuracyTracker` is a pure struct into which time and paths are injected, so it can be fully verified with unit tests. Cover dropping out of the window, the eligible filter, and the boundaries of the rolling aggregate.
 
 ### Phase 3 — TUI
 
-`crates/tui` を新設。`ratatui 0.30` + `crossterm 0.29`。
+Add a new `crates/tui`. `ratatui 0.30` + `crossterm 0.29`.
 
-#### 供給元の抽象化
+#### Abstracting the source
 
 ```rust
 #[async_trait]
 pub trait StatusSource: Send {
     async fn next(&mut self) -> Option<StatusSnapshot>;
-    fn control(&self) -> Option<&ControlHandle>; // 内蔵時のみ Some
+    fn control(&self) -> Option<&ControlHandle>; // Some only when embedded
 }
 ```
 
-- `EmbeddedSource` — `watch::Receiver<StatusSnapshot>` を包む。`ControlHandle` 経由で保存・リロード・一時停止を送れる。
-- `SocketSource` — Unix ソケットから NDJSON を 1 行ずつ読む。`control()` は `None`（読み取り専用）。
+- `EmbeddedSource` — wraps a `watch::Receiver<StatusSnapshot>`. Can send save, reload and pause via `ControlHandle`.
+- `SocketSource` — reads NDJSON from the Unix socket one line at a time. `control()` is `None` (read-only).
 
-将来ソケット越しに制御コマンドを送りたくなったら `SocketSource::control()` を実装するだけで済む。
+If we later want to send control commands over the socket, implementing `SocketSource::control()` is all that is needed.
 
-#### 画面構成
+#### Screen layout
 
 ```
 ┌─ preload-ng ──────────── uptime 02:14:07 ─ cycle 20s ─ backend readahead ─┐
@@ -237,91 +238,91 @@ pub trait StatusSource: Send {
 └─ q quit  p pause  s save  r reload  1-4 focus  ? help ────────────────────┘
 ```
 
-キーバインド: `q` 終了 / `p` 一時停止（描画のみ、エンジンは止めない）/ `s` 即保存 / `r` 設定リロード / `?` ヘルプ。`s` と `r` は `ControlHandle` があるときのみ有効で、無いときはキー入力を無視してステータス行に理由を出す。
+Key bindings: `q` quit / `p` pause (rendering only; the engine keeps running) / `s` save now / `r` reload config / `?` help. `s` and `r` are active only when there is a `ControlHandle`; otherwise the key is ignored and the reason is shown on the status line.
 
-#### ログ pane
+#### Log pane
 
-tracing の出力を TUI が奪う必要がある。`tracing_subscriber` の custom `Layer` で直近 N 行をリングバッファに溜め、TUI がそれを読む。TUI モードでは stdout への `fmt` レイヤを外す（端末を ratatui が占有するため）。
+The TUI has to take over tracing output. A custom `tracing_subscriber` `Layer` keeps the last N lines in a ring buffer, and the TUI reads from it. In TUI mode the `fmt` layer to stdout is removed (ratatui owns the terminal).
 
-#### 端末復帰
+#### Terminal restore
 
-パニック時に端末が壊れたまま残るのを避けるため、`std::panic::set_hook` で raw mode 解除と alternate screen 退出を行う。`panic = "abort"` が release プロファイルに設定されているが、hook は abort 前に走る。
+To avoid leaving the terminal broken after a panic, `std::panic::set_hook` disables raw mode and leaves the alternate screen. The release profile sets `panic = "abort"`, but the hook runs before the abort.
 
-**テスト**: 描画関数は `ratatui::backend::TestBackend` に対して固定の `StatusSnapshot` を描き、バッファをスナップショット比較する。数値整形（バイト・パーセント・duration）は純関数として単体テスト。
+**Tests**: render functions draw a fixed `StatusSnapshot` onto `ratatui::backend::TestBackend` and the buffer is compared against a snapshot. Number formatting (bytes, percentages, durations) is unit-tested as pure functions.
 
-### Phase 4 — status ソケット
+### Phase 4 — Status socket
 
-`crates/cli/src/status_server.rs`。
+`crates/cli/src/status_server.rs`.
 
-- パス解決: root なら `/run/preload-ng/status.sock`、非 root なら `$XDG_RUNTIME_DIR/preload-ng/status.sock`。どちらも取れなければソケットを開かず警告のみ（デーモン本体は動く）。
-- パーミッション: 0600。ディレクトリも 0700 で作る。状態には実行中プロセスのパス一覧が含まれるため、他ユーザに読ませない。
-- 起動時に stale なソケットファイルがあれば、接続を試して死んでいれば削除する。生きていればエラーで停止（二重起動の検出）。
-- プロトコル: 接続ごとに 1 タスク。`watch::Receiver` を購読し、更新のたびに `serde_json` で 1 行書く（NDJSON）。書き込みが詰まったクライアントは切断する。
-- `[system] status_socket = true/false`（既定 true）で無効化可能。
+- Path resolution: `/run/preload-ng/status.sock` as root, `$XDG_RUNTIME_DIR/preload-ng/status.sock` otherwise. If neither is available, the socket is not opened and only a warning is emitted (the daemon itself keeps running).
+- Permissions: 0600. The directory is created as 0700. The state includes the list of paths of running processes, so other users must not read it.
+- At startup, if a stale socket file exists, try to connect; if the peer is dead, delete the file. If it is alive, stop with an error (detects a duplicate instance).
+- Protocol: one task per connection. Subscribe to a `watch::Receiver` and write one line with `serde_json` on every update (NDJSON). Clients whose writes stall are disconnected.
+- Can be disabled with `[system] status_socket = true/false` (default true).
 
-`preload-ng top` はこのソケットに接続し、`SocketSource` として TUI を回す。接続失敗時は理由（ソケット無し／権限無し／バージョン不一致）を明示して終了する。
+`preload-ng top` connects to this socket and runs the TUI with a `SocketSource`. On connection failure it exits stating the reason (no socket / no permission / version mismatch).
 
-**テスト**: `tempfile` でソケットパスを差し替え、サーバ起動 → クライアント接続 → スナップショット受信 → JSON パースの往復を統合テストにする。root 不要。
+**Tests**: substitute the socket path with `tempfile` and make the round trip server start -> client connect -> snapshot received -> JSON parsed an integration test. No root needed.
 
-### Phase 5 — ベンチ／テストハーネス
+### Phase 5 — Bench/test harness
 
-`crates/xtask` を新設し、**ワークスペースの `default-members` からは外す**。`cargo test --workspace` に混ざると root を要求し、システム全体のページキャッシュを破壊するため。
+Add a new `crates/xtask` and **exclude it from the workspace `default-members`**. If it were mixed into `cargo test --workspace`, it would require root and destroy the system-wide page cache.
 
-#### drop_caches の扱い
+#### Handling drop_caches
 
 ```rust
 fn drop_caches() -> Result<()> {
-    sync();                                   // dirty page を書き出す
+    sync();                                   // write out dirty pages
     run("sudo", ["-n", "sysctl", "-w", "vm.drop_caches=3"])?;
     Ok(())
 }
 ```
 
-`sync()` を先に呼ぶのは、dirty page が drop_caches で落ちないため。落ちないと「冷えている」前提が崩れる。
+`sync()` is called first because dirty pages are not dropped by drop_caches. If they are not dropped, the "cold" assumption breaks.
 
-`sudo -n` が失敗したら**明示的にエラーで停止する**。黙って warm 測定にフォールバックすると、意味のない数値が「測定結果」として記録される。
+If `sudo -n` fails, **stop with an explicit error**. Silently falling back to a warm measurement would record meaningless numbers as "measurement results".
 
 #### `xtask bench startup`
 
-実アプリの起動 I/O コストを測る。
+Measures the startup I/O cost of real apps.
 
-対象アプリは `bench/targets.toml` で指定（既定はシステムに存在するものを自動検出）。各アプリを「素早く終了するモード」で起動する（`--version` が最も広く通る）。これでもバイナリと全共有ライブラリはページフォルトで読み込まれるので、コールドスタートの I/O コストの代理として妥当。
+Target apps are specified in `bench/targets.toml` (by default, those present on the system are detected automatically). Each app is launched in a "quick exit mode" (`--version` is the most widely supported). Even so, the binary and all shared libraries are loaded via page faults, so this is a reasonable proxy for cold-start I/O cost.
 
-1 アプリ・1 条件あたりの手順:
+Procedure per app per condition:
 
 ```
 for trial in 1..=N:
     drop_caches()
-    [warm 条件のみ] preload-ng の予測集合を prefetch
+    [warm condition only] prefetch preload-ng's predicted set
     t0 = now(); status = spawn(app, ["--version"]).wait(); t1 = now()
-    rusage = getrusage(RUSAGE_CHILDREN)   // ru_majflt を採る
+    rusage = getrusage(RUSAGE_CHILDREN)   // take ru_majflt
     record(t1 - t0, majflt_delta)
 ```
 
-`ru_majflt`（major page fault 数）を wall time と併せて採るのは、wall time が他プロセスの I/O やスケジューリングに揺さぶられるのに対し、major fault 数は「ディスクまで取りに行った回数」を直接数えるため、指標として安定するから。
+`ru_majflt` (number of major page faults) is collected alongside wall time because wall time is perturbed by other processes' I/O and by scheduling, while the major fault count directly counts "how many times data was fetched from disk", which makes it a stable metric.
 
-出力は中央値と MAD（median absolute deviation）。平均と標準偏差ではなく中央値を使うのは、コールドスタート計測は稀に大きく外れる値を含み、平均が引きずられるため。
+Output is the median and MAD (median absolute deviation). The median is used instead of mean and standard deviation because cold-start measurements occasionally include large outliers that drag the mean.
 
 #### `xtask verify residency`
 
-prefetch の正当性検証。root 必須、CI では skip。
+Verifies prefetch correctness. Requires root; skipped in CI.
 
 ```
 for backend in [readahead, madvise, read, fadvise]:
     drop_caches()
-    assert 対象ファイルの常駐率 ≈ 0        // drop_caches が効いたことの確認
-    prefetch(backend, 対象ファイル)
-    residency = mincore(対象ファイル)
+    assert residency of target files ≈ 0   // confirm drop_caches took effect
+    prefetch(backend, target files)
+    residency = mincore(target files)
     assert residency >= threshold
 ```
 
-前段の「常駐率 ≈ 0」アサートが重要。これが無いと、drop_caches が失敗していても「常駐率 100%」で成功と誤判定する。
+The preceding "residency ≈ 0" assertion is important. Without it, even if drop_caches failed, "100% residency" would be misjudged as success.
 
-`fadvise` は `ReadPrefetcher` の別名（`PosixFadvisePrefetcher`）だが、実装は read ループなので実質 3 バックエンド。ここは実装の重複として Phase 6 で整理する。
+`fadvise` is an alias of `ReadPrefetcher` (`PosixFadvisePrefetcher`), but its implementation is a read loop, so there are effectively 3 backends. This duplication in the implementation is cleaned up in Phase 6.
 
 #### `xtask bench backends`
 
-同一コーパスに対する各バックエンドの充填スループットと CPU 時間を比較する。
+Compares fill throughput and CPU time of each backend on the same corpus.
 
 ```
 for backend in backends:
@@ -333,130 +334,137 @@ for backend in backends:
     record(MB/s = corpus_bytes / (t1-t0), cpu = cpu1-cpu0, residency)
 ```
 
-常駐率を併記するのが要点。`readahead(2)` は非同期ヒントなので「速いが実は埋まっていない」ことがありうる。スループットだけ見ると誤った勝者を選ぶ。`main.rs:build_prefetcher` の `auto` は現在 `readahead` を無条件に第一候補にしているので、この計測でその妥当性を検証する。
+Reporting residency alongside is the key point. `readahead(2)` is an asynchronous hint, so it can be "fast but not actually filled". Looking only at throughput picks the wrong winner. `auto` in `main.rs:build_prefetcher` currently puts `readahead` first unconditionally, so this measurement verifies whether that is justified.
 
 #### `xtask bench accuracy`
 
-合成ワークロードで Phase 2 の指標を採る。
+Collects the Phase 2 metrics on a synthetic workload.
 
-1. 一時ディレクトリに state DB を作り、`--no-persist` ではなく専用パスでデーモンを起動。
-2. アプリ列（例: `A B C A B C ...`）を決まった順で繰り返し起動する。Markov モデルが学習できるだけの周回数を回す。
-3. status ソケットから `AccuracyView` を採取し、周回ごとの precision / recall の推移を記録する。
+1. Create a state DB in a temporary directory and start the daemon with a dedicated path rather than `--no-persist`.
+2. Launch a sequence of apps (e.g. `A B C A B C ...`) repeatedly in a fixed order. Run enough rounds for the Markov model to learn.
+3. Collect `AccuracyView` from the status socket and record the trend of precision / recall per round.
 
-学習曲線が出るので、「モデル変更で立ち上がりが速くなったか」「最終的な精度が上がったか」を分離して見られる。
+This yields a learning curve, so "did the model change speed up the ramp-up" and "did the final accuracy go up" can be looked at separately.
 
-#### 結果の保存と比較
+#### Storing and comparing results
 
-- `bench/results/<ISO8601>-<git-describe>.json` に保存。
-- ホスト情報（カーネル、CPU、メモリ量、ルートの fs 種別、ストレージが回転体か否か）を併記する。異なるマシンの結果を誤って比較しないため。
-- `xtask bench compare <A> <B>` で差分を出す。回帰判定の閾値は指標ごとに設定し、ノイズ幅（MAD）を超えた変化のみ「有意」と表示する。
+- Save to `bench/results/<ISO8601>-<git-describe>.json`.
+- Record host information alongside (kernel, CPU, amount of memory, fs type of root, whether storage is rotational). This prevents mistakenly comparing results from different machines.
+- `xtask bench compare <A> <B>` outputs the difference. Regression thresholds are set per metric, and only changes larger than the noise width (MAD) are shown as "significant".
 
 #### `xtask gate`
 
-`cargo fmt --check` → `cargo clippy -D warnings` → `cargo test --workspace` を順に回す。Phase 0 で通した状態を維持するための門番。root 不要なのでいつでも回せる。
+Runs `cargo fmt --check` -> `cargo clippy -D warnings` -> `cargo test --workspace` in order. The gatekeeper for keeping the state achieved in Phase 0. Needs no root, so it can be run at any time.
 
-### Phase 6 — 測定に基づく改良
+### Phase 6 — Measurement-driven improvements
 
-Phase 1〜5 が揃って初めて着手する。着手時点で候補として見えているもの:
+Started only once Phases 1-5 are in place. Candidates visible at that point:
 
-1. **プランナが常駐済みマップに予算を食われる**（事実 7）。`GreedyPrefetchPlanner` が mincore を参照して「まだ常駐していないバイト数」で予算を消費するようにすれば、同じ予算でより多くの未常駐マップを拾える。ただし plan 段で mincore を叩くと計画コストが上がるので、Phase 1 の `TickTimings` で plan 段の所要時間を見ながら判断する。
-2. **`auto` バックエンド選択の妥当性**。`xtask bench backends` の結果次第。
-3. **`ReadPrefetcher` と `PosixFadvisePrefetcher` の重複**。後者は前者の型エイリアスで、名前が実装を偽っている。
-4. **予測精度そのもの**。`xtask bench accuracy` で計測しながら詰める。
+1. **The planner's budget is eaten by already-resident maps** (fact 7). If `GreedyPrefetchPlanner` consults mincore and consumes budget by "bytes not yet resident", the same budget picks up more non-resident maps. However, calling mincore in the plan stage raises planning cost, so decide while watching the plan stage time in Phase 1's `TickTimings`.
+2. **Whether the `auto` backend selection is justified**. Depends on the results of `xtask bench backends`.
+3. **Duplication between `ReadPrefetcher` and `PosixFadvisePrefetcher`**. The latter is a type alias of the former, and its name misrepresents the implementation.
+4. **Prediction accuracy itself**. Tune while measuring with `xtask bench accuracy`.
 
-改良の各項目は「変更前後で `xtask bench` の数値がどう動いたか」を根拠として提示する。数値が動かない変更は入れない。
+Each improvement is presented with "how the `xtask bench` numbers moved before and after the change" as evidence. Changes that do not move the numbers are not merged.
 
-## 依存の追加
+## Added dependencies
 
-| クレート | 版 | 用途 | 追加先 |
+| Crate | Version | Purpose | Added to |
 |---|---|---|---|
-| `ratatui` | 0.30 | TUI 描画 | `crates/tui` |
-| `crossterm` | 0.29 | 端末制御・入力 | `crates/tui` |
+| `ratatui` | 0.30 | TUI rendering | `crates/tui` |
+| `crossterm` | 0.29 | Terminal control and input | `crates/tui` |
 | `serde_json` | 1.0 | NDJSON | `crates/cli`, `crates/tui`, `crates/xtask` |
 
-`ratatui` / `crossterm` は `crates/tui` にのみ入れ、`orchestrator` は依存しない。オーケストレータが端末ライブラリに依存すると、デーモンとしての依存が不必要に重くなる。
+`ratatui` / `crossterm` go only into `crates/tui`; `orchestrator` does not depend on them. If the orchestrator depended on a terminal library, the daemon's dependencies would become unnecessarily heavy.
 
-## 段階と検証
+## Stages and verification
 
-各フェーズの完了条件:
+Completion criteria per phase:
 
-| Phase | 完了条件 |
+| Phase | Completion criteria |
 |---|---|
-| 0 | `cargo clippy --workspace --all-targets -- -D warnings` が通り、dead_code 警告 0、fanotify が実際に複数マウントをマークする |
-| 1 | `build_snapshot` の単体テストが通り、`engine_pipeline.rs` で tick 後に status が更新されることを検証 |
-| 2 | `AccuracyTracker` の単体テストが通る（窓の脱落・eligible フィルタ・集計境界） |
-| 3 | `TestBackend` に対する描画スナップショットテストが通る |
-| 4 | ソケット往復の統合テストが通る（root 不要） |
-| 5 | `xtask gate` が通り、`xtask verify residency` が実機で通る |
-| 6 | 変更ごとに `xtask bench compare` で有意な改善を示せる |
+| 0 | `cargo clippy --workspace --all-targets -- -D warnings` passes, 0 dead_code warnings, fanotify actually marks multiple mounts |
+| 1 | `build_snapshot` unit tests pass, and `engine_pipeline.rs` verifies that status is updated after a tick |
+| 2 | `AccuracyTracker` unit tests pass (window drop-out, eligible filter, aggregate boundaries) |
+| 3 | Render snapshot tests against `TestBackend` pass |
+| 4 | Socket round-trip integration test passes (no root needed) |
+| 5 | `xtask gate` passes, and `xtask verify residency` passes on real hardware |
+| 6 | Each change can show a significant improvement with `xtask bench compare` |
 
-## 実装後の記録
+## Post-implementation record
 
-すべてのフェーズを実装した。設計時の想定と実測が食い違った点を残す。
+All phases were implemented. This records where the design-time assumptions and the measurements disagreed.
 
-### 前提が誤っていたもの
+### Premises that were wrong
 
-**事実 7（プランナが常駐済みマップに予算を食われる）は、想定した形では問題に
-ならなかった。** 実測では候補 6448 に対し計画も 6448、予算は 10.88 GiB 中
-0.29 GiB しか使われていない。予算は制約になっておらず、計画の大きさを決めて
-いたのは予測器のほうだった。residency を予算配分に反映するだけの修正では何も
-変わらなかったことになる。
+**Fact 7 (the planner's budget is eaten by already-resident maps) did not turn
+out to be a problem in the form assumed.** Measured: 6448 candidates and 6448
+planned, with only 0.29 GiB of a 10.88 GiB budget used. The budget was not a
+constraint; what determined the size of the plan was the predictor. A fix that
+only reflected residency in budget allocation would have changed nothing.
 
-一方、同じ観測から別の問題が見えた。計画の 100% が既に常駐しており、prefetch 段
-は 129.6 ms の tick のうち 90.2 ms を「もう載っている」の再確認だけに使っていた
-（1 マップあたり mmap+mincore+munmap で約 14 us）。実際に直したのはこちらで、
-常駐の記憶（`ResidencyCache`）を入れて tick を 29.2 ms に落とした。
+The same observation, however, revealed a different problem. 100% of the plan
+was already resident, and the prefetch stage spent 90.2 ms of a 129.6 ms tick
+just re-confirming "already loaded" (about 14 us per map for
+mmap+mincore+munmap). This is what was actually fixed: a memory of residency
+(`ResidencyCache`) brought the tick down to 29.2 ms.
 
-判別のために `Counts::scored_maps`（正のスコアが付いた map 数）を追加した。
-候補数と計画数を並べないと、制約が予測器か予算かが区別できない。
+`Counts::scored_maps` (the number of maps with a positive score) was added to
+tell these apart. Without candidate and plan counts side by side, one cannot
+distinguish whether the constraint is the predictor or the budget.
 
-### 設計時に把握していなかった問題
+### Problems not known at design time
 
-**`readahead(2)` と `madvise(MADV_WILLNEED)` がページキャッシュをほぼ埋めて
-いなかった。** `verify residency` が最初の実行で検出した。カーネルは要求範囲を
-`max(bdi->io_pages, ra->ra_pages)` にクランプする（`mm/readahead.c` の
-`force_page_cache_ra`）ため、1 回の呼び出しでは先頭の窓しか読まない。本機の
-実測で 128 KiB。`auto` が readahead を第一候補にしているので、既定設定では
-prefetch がほぼ機能していなかった。呼び出し側で窓サイズに刻む形に修正し、
-3 バックエンドとも常駐率 100% に到達した。
+**`readahead(2)` and `madvise(MADV_WILLNEED)` were barely filling the page
+cache.** `verify residency` caught this on its first run. The kernel clamps the
+requested range to `max(bdi->io_pages, ra->ra_pages)` (`force_page_cache_ra` in
+`mm/readahead.c`), so a single call reads only the first window. Measured on
+this machine: 128 KiB. Because `auto` puts readahead first, prefetch was barely
+working with the default configuration. The fix splits calls into window-sized
+chunks on the caller side, and all 3 backends reached 100% residency.
 
-**`fanotify_mark(2)` は O_PATH の fd を拒否する。** 前回設計の前提 I4 が誤り
-だった。検査は fanotify のコードではなく `fdget()` の内部にある（`fs/file.c:1123,
-1135`）。前回設計書に訂正を追記した。
+**`fanotify_mark(2)` rejects O_PATH fds.** Premise I4 of the previous design was
+wrong. The check is not in the fanotify code but inside `fdget()` (`fs/file.c:1123,
+1135`). A correction was appended to the previous design document.
 
-### 方法論上の限界
+### Methodological limits
 
-`bench startup` は当初、`drop_caches` 後も 85% が常駐していたため計測を拒否した。
-`drop_caches` は正しく動いており、libc や ld-linux を計測機構自身（sudo・sysctl・
-xtask）が即座に再フォルトしていたのが原因。これは計測の不備ではなく現実の記述
-なので、失敗にせず「どこまで冷えたか」を測って結果に併記する形にした。冷えきら
-なかった対象の速度向上は下限値として表示する。
+`bench startup` initially refused to measure because 85% was still resident after
+`drop_caches`. `drop_caches` worked correctly; the cause was that the measurement
+machinery itself (sudo, sysctl, xtask) immediately re-faulted libc and ld-linux.
+This is a description of reality, not a flaw in the measurement, so instead of
+failing, the bench measures "how cold it got" and reports it alongside the result.
+For targets that did not fully cool, the speedup is shown as a lower bound.
 
-### 実測値
+### Measurements
 
-| 指標 | 修正前 | 修正後 |
+| Metric | Before | After |
 |---|---|---|
-| fanotify マーク済みマウント | 1 | 10 |
-| readahead 常駐率（30 ファイル） | 9.3% | 100.0% |
-| readahead スループット | — | 1463 MiB/s（read は 333） |
-| prefetch 段の所要時間 | 90.2 ms | 0.0 ms |
-| tick 全体 | 129.6 ms | 29.2 ms |
-| clang のコールドスタート | 1315 ms | 25 ms（52 倍） |
-| node のコールドスタート | 375 ms | 19 ms（20 倍） |
+| fanotify marked mounts | 1 | 10 |
+| readahead residency (30 files) | 9.3% | 100.0% |
+| readahead throughput | — | 1463 MiB/s (read: 333) |
+| prefetch stage time | 90.2 ms | 0.0 ms |
+| whole tick | 129.6 ms | 29.2 ms |
+| clang cold start | 1315 ms | 25 ms (52x) |
+| node cold start | 375 ms | 19 ms (20x) |
 
-## 未解決の懸念
+## Open concerns
 
-- ~~**fanotify の負荷**~~: 解消。疑似ファイルシステムは `/proc/filesystems` で
-  nodev に分類されるため `select_mark_targets` がそもそもマークせず、`/proc` や
-  `/sys` への open はイベントとして届かない。`SKIP_PREFIXES` は marker_loop の
-  結線後は大部分が冗長だった。実測の scan 段は 6.9〜10.0 ms で、除去前と比べて
-  問題になる増加は見られない。
-- **`bench startup` の `--version` 依存**: 残る制約。持たないものは対象から外し、
-  外したことをレポートに明記している。また `sudo` の `secure_path` に無い
-  バイナリ（`~/.cargo/bin` の cargo / rustc など）も見つからない。
-- **精度の絶対値**: `bench accuracy` の値は合成ワークロード上のもので、実利用の
-  精度ではない。前後比較の相対指標としてのみ使うこと。
-- **recall の定義**: 「開かれた適格ファイルのうち温めていた割合」であって、
-  「ページキャッシュに無くて温める価値があったもののうち温めた割合」ではない。
-  余裕のあるマシンでは分母の多くが元から常駐しており、recall は構造的に低く出る。
-  より正確な指標には open 時点の常駐判定が要り、その計測コストは正当化しにくい。
+- ~~**fanotify load**~~: resolved. Pseudo filesystems are classified as nodev in
+  `/proc/filesystems`, so `select_mark_targets` never marks them, and opens on
+  `/proc` or `/sys` do not arrive as events. After marker_loop was wired up,
+  `SKIP_PREFIXES` was mostly redundant. The measured scan stage is 6.9-10.0 ms,
+  with no problematic increase compared with before the removal.
+- **`bench startup` depends on `--version`**: a remaining constraint. Programs
+  without it are excluded from the targets, and the report states that they were
+  excluded. Binaries not on `sudo`'s `secure_path` (cargo / rustc in
+  `~/.cargo/bin`, etc.) are also not found.
+- **Absolute accuracy values**: `bench accuracy` values are from a synthetic
+  workload, not accuracy in real use. Use them only as a relative metric for
+  before/after comparisons.
+- **Definition of recall**: it is "the fraction of opened eligible files that had
+  been warmed", not "the fraction of files that were not in the page cache and
+  worth warming that were warmed". On a machine with spare memory, much of the
+  denominator is resident to begin with, so recall comes out structurally low.
+  A more accurate metric would need a residency check at open time, and that
+  measurement cost is hard to justify.

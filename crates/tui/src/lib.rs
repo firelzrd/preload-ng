@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! preload-ng の状態を見るための端末 UI。
+//! A terminal UI for viewing preload-ng's state.
 //!
-//! プロセス内のエンジン（`--tui`）と、稼働中デーモンへのソケット接続
-//! （`preload-ng top`）の両方から同じ画面を出す。違いは
-//! [`StatusSource`] の実装だけで、描画コードは共通。
+//! It shows the same screen both from the in-process engine (`--tui`) and from a socket
+//! connection to a running daemon (`preload-ng top`). The only difference is the
+//! [`StatusSource`] implementation; the drawing code is shared.
 
 pub mod app;
 pub mod format;
@@ -24,14 +24,14 @@ use ratatui::{Terminal, prelude::CrosstermBackend};
 use std::io::{self, Stdout};
 use std::time::Duration;
 
-/// 画面の最短再描画間隔。
+/// The minimum interval between screen redraws.
 ///
-/// キー入力と tick 更新のどちらでも描画するが、更新が速すぎるときに描画で
-/// CPU を食わないよう下限を設ける。cycle は既定 20 秒なので、これは主に
-/// キー入力の連打に対する保護。
+/// Both key input and tick updates trigger a redraw, but a lower bound keeps drawing from
+/// eating CPU when updates come too fast. cycle defaults to 20 seconds, so this mainly
+/// protects against rapid key presses.
 const MIN_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
 
-/// TUI を起動し、`source` が尽きるか利用者が終了するまで回す。
+/// Starts the TUI and runs it until `source` runs dry or the user quits.
 pub async fn run<S: StatusSource>(mut source: S, logs: LogBuffer) -> io::Result<()> {
     let label = source.describe();
     let control = source.control().cloned();
@@ -39,8 +39,8 @@ pub async fn run<S: StatusSource>(mut source: S, logs: LogBuffer) -> io::Result<
 
     let mut terminal = enter()?;
     let result = event_loop(&mut terminal, &mut app, &mut source).await;
-    // 復帰は結果によらず必ず行う。ここを飛ばすと端末が raw mode のまま残り、
-    // シェルが使えなくなる。
+    // Restoring always happens, whatever the result. Skipping it leaves the terminal in raw
+    // mode and the shell unusable.
     leave(&mut terminal)?;
     result
 }
@@ -64,16 +64,16 @@ async fn event_loop<S: StatusSource>(
                         app.apply(snapshot);
                         dirty = true;
                     }
-                    // 供給が終わった = デーモンが止まったか接続が切れた。
-                    // 古い数字を出し続けるより畳むほうが誤読がない。
+                    // The supply ended = the daemon stopped or the connection was cut.
+                    // Closing is less misleading than keeping old numbers on screen.
                     None => return Ok(()),
                 }
             }
             event = events.next() => {
                 match event {
                     Some(Ok(Event::Key(key))) => {
-                        // Release も届く端末があるので Press だけ拾う。
-                        // 拾わないと 1 回の打鍵が 2 回に見える。
+                        // Some terminals also deliver Release, so only Press is taken.
+                        // Otherwise a single keystroke looks like two.
                         if key.kind == KeyEventKind::Press
                             && app.on_key(Key::from_crossterm(key)) == Action::Quit
                         {
@@ -100,8 +100,8 @@ fn enter() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
     use crossterm::execute;
     use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 
-    // パニックしても端末を戻す。`panic = "abort"` でもフックは abort の前に走る。
-    // 戻さないと利用者のシェルが raw mode のまま残り、復旧手段が分からなくなる。
+    // Restore the terminal even on panic. Even with `panic = "abort"` the hook runs before the
+    // abort. Otherwise the user's shell stays in raw mode with no obvious way to recover.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = restore_terminal();

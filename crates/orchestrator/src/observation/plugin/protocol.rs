@@ -1,22 +1,22 @@
 #![forbid(unsafe_code)]
 
-//! プラグインとの通信の契約。
+//! The contract for communicating with plugins.
 //!
-//! 行区切り JSON（NDJSON）。デーモンがプラグインを子プロセスとして起動し、
-//! stdin へ [`Hello`] を 1 行書き、stdout から [`PluginMessage`] を読み続ける。
+//! Newline-delimited JSON (NDJSON). The daemon starts the plugin as a child process, writes
+//! one [`Hello`] line to its stdin, and keeps reading [`PluginMessage`] from its stdout.
 //!
-//! # なぜ NDJSON か
+//! # Why NDJSON
 //!
-//! 行という区切りしか取り決めが要らない。プラグインは Python でも Go でも C でも
-//! 書けて、標準ライブラリだけで実装できる。status ソケットが既に同じ形式なので、
-//! 読み手の道具も共有できる。
+//! The only convention needed is the line as a delimiter. A plugin can be written in Python,
+//! Go or C, and implemented with the standard library alone. The status socket already uses
+//! the same format, so readers' tools can be shared too.
 //!
-//! # なぜ子プロセスか
+//! # Why a child process
 //!
-//! ソケットにすると、パスの取り決め・接続の認証・プロセスの生存管理が全部
-//! 必要になる。子プロセスなら、起動と終了はデーモンが握り、権限は exec 前に
-//! 落とせる。デーモンは root + `CAP_SYS_ADMIN` で動くので、第三者のコードを
-//! 同じ特権で走らせないことには意味がある。
+//! A socket would need a convention for the path, authentication of connections, and
+//! management of process lifetime. With a child process the daemon controls start and exit,
+//! and privileges can be dropped before exec. The daemon runs as root + `CAP_SYS_ADMIN`, so
+//! not running third-party code with the same privileges matters.
 
 use crate::domain::MapSegment;
 use crate::observation::{ObservationEvent, ObservationOrigin};
@@ -24,17 +24,17 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// プロトコルの版。互換性を壊す変更のときだけ上げる。
+/// Protocol version. Bumped only for changes that break compatibility.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// デーモンがプラグインへ最初に送る 1 行。
+/// The first line the daemon sends to the plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
-    /// 常に `"hello"`。
+    /// Always `"hello"`.
     #[serde(rename = "type")]
     pub kind: String,
     pub protocol: u32,
-    /// このプラグインに期待する役割。今は観測のみ。
+    /// The role expected of this plugin. Only observation for now.
     pub role: String,
 }
 
@@ -48,42 +48,43 @@ impl Hello {
     }
 }
 
-/// プラグインからデーモンへの 1 行。
+/// One line from the plugin to the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PluginMessage {
-    /// 起動完了。イベントより前に 1 度だけ送る。
+    /// Startup complete. Sent exactly once, before any events.
     Ready {
         name: String,
         protocol: u32,
-        /// このプラグインが出すイベントの出所。
+        /// The origin of the events this plugin produces.
         ///
-        /// 既定値を持たせないのは、`file_open` が精度計測の的中判定に直接効くため。
-        /// 実際には open を観測していないプラグインが既定で `file_open` を名乗ると、
-        /// precision が黙って水増しされる。宣言させるほうが安全側に倒れる。
+        /// It has no default because `file_open` directly affects hit judgement in accuracy
+        /// measurement. If a plugin that does not actually observe opens claimed `file_open`
+        /// by default, precision would be silently inflated. Requiring a declaration errs on
+        /// the safe side.
         origin: PluginOrigin,
     },
-    /// 実行ファイルを観測した。
+    /// An executable was observed.
     ExeSeen { path: PathBuf, pid: u32 },
-    /// 実行ファイルが使うファイルを観測した。
+    /// A file used by an executable was observed.
     MapSeen {
         exe: PathBuf,
         path: PathBuf,
-        /// バイト数。省略時はデーモンが `stat` で補う。
+        /// Size in bytes. If omitted, the daemon fills it in with `stat`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<u64>,
     },
-    /// プラグイン側の異常。デーモンのログへ転送され、取りこぼしとして数えられる。
+    /// A problem on the plugin side. Forwarded to the daemon's log and counted as dropped.
     Warning { message: String },
 }
 
-/// [`PluginMessage::Ready`] で宣言する出所。
+/// The origin declared in [`PluginMessage::Ready`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginOrigin {
-    /// 「今マップされている」。モデル更新には使えるが、的中判定には使えない。
+    /// "Mapped now". Usable for model updates, but not for hit judgement.
     ProcMaps,
-    /// 「今開かれた」。的中判定に使える。
+    /// "Opened now". Usable for hit judgement.
     FileOpen,
 }
 
@@ -96,11 +97,12 @@ impl From<PluginOrigin> for ObservationOrigin {
     }
 }
 
-/// メッセージを観測イベントへ変換する。
+/// Convert a message into an observation event.
 ///
-/// 変換できないものは `None`。プラグインは信用できない入力源なので、パスの検査は
-/// デーモン側で行う。フィルタ（prefix / minsize）は変わらず `AdmissionPolicy` の
-/// 責務で、ここで行うのは「そもそもイベントとして成立するか」だけ。
+/// `None` for anything that cannot be converted. Plugins are an untrusted input source, so
+/// paths are checked on the daemon side. Filtering (prefix / minsize) remains the
+/// responsibility of `AdmissionPolicy`; all this does is check "whether it forms an event at
+/// all".
 pub fn to_event(
     message: PluginMessage,
     origin: ObservationOrigin,
@@ -110,16 +112,16 @@ pub fn to_event(
         PluginMessage::ExeSeen { path, pid } => Some(ObservationEvent::ExeSeen {
             path: sanitize(path)?,
             pid,
-            // プラグインが名乗った origin をそのまま使う。`proc_maps` と
-            // 名乗ったなら「今マップされている」なので実行中、`file_open` なら
-            // 「開いた」だけで、もう終了しているかもしれない。
+            // Use the origin the plugin claimed as is. If it claimed `proc_maps`, it is
+            // "mapped now" and so running; if `file_open`, it only "opened" and may already
+            // have exited.
             origin,
         }),
         PluginMessage::MapSeen { exe, path, size } => {
             let exe_path = sanitize(exe)?;
             let map_path = sanitize(path)?;
-            // 長さ 0 のマップはモデルに入れても prefetch できない。プラグインが
-            // size を省いた場合はデーモンが stat で補う。
+            // A zero-length map cannot be prefetched even if put into the model. If the
+            // plugin omitted the size, the daemon fills it in with stat.
             let size = match size {
                 Some(size) => size,
                 None => std::fs::metadata(&*map_path).ok()?.len(),
@@ -128,8 +130,9 @@ pub fn to_event(
                 return None;
             }
             let mut map = MapSegment::from_arc(map_path, 0, size, time);
-            // open 由来は実行形式かどうかで学習が決まる（`observation::executable`）。
-            // fanotify と同じ規則をプラグインにも当てる。マップ由来は調べない。
+            // For open origin, whether it is learned depends on whether it is an executable
+            // (`observation::executable`). The same rule as fanotify applies to plugins. Map
+            // origin is not checked.
             if origin == ObservationOrigin::FileOpen {
                 map.executable = crate::observation::executable::is_executable_path(&map.path);
             }
@@ -139,16 +142,16 @@ pub fn to_event(
                 origin,
             })
         }
-        // Ready と Warning はイベントではない。呼び出し側が別に扱う。
+        // Ready and Warning are not events. The caller handles them separately.
         PluginMessage::Ready { .. } | PluginMessage::Warning { .. } => None,
     }
 }
 
-/// プラグインが渡したパスを検査する。
+/// Check a path passed by a plugin.
 ///
-/// 相対パスと `(deleted)` を弾くのは `ProcfsSource` と同じ規則。プラグインは
-/// デーモンの外で書かれるので、ここを通さないと相対パスがそのままモデルへ入り、
-/// prefetch のたびに失敗する。
+/// Rejecting relative paths and `(deleted)` is the same rule as `ProcfsSource`. Plugins are
+/// written outside the daemon, so without this check relative paths would go straight into
+/// the model and fail on every prefetch.
 fn sanitize(path: PathBuf) -> Option<Arc<std::path::Path>> {
     if !path.has_root() {
         return None;
@@ -180,11 +183,11 @@ mod tests {
 
     #[test]
     fn ready_requires_an_explicit_origin() {
-        // 既定値を持たせると、open を観測していないプラグインが file_open を
-        // 名乗って precision を水増しできてしまう。
+        // With a default, a plugin that does not observe opens could claim file_open and
+        // inflate precision.
         let err =
             serde_json::from_str::<PluginMessage>(r#"{"type":"ready","name":"x","protocol":1}"#);
-        assert!(err.is_err(), "origin の省略は受け付けない");
+        assert!(err.is_err(), "omitting origin is not accepted");
 
         let ok = parse(r#"{"type":"ready","name":"x","protocol":1,"origin":"file_open"}"#);
         assert_eq!(
@@ -205,8 +208,8 @@ mod tests {
             ObservationEvent::ExeSeen { path, pid, origin } => {
                 assert_eq!(&*path, Path::new("/usr/bin/foo"));
                 assert_eq!(pid, 42);
-                // プラグインが名乗った origin がそのまま載ること。`file_open` と
-                // 名乗ったなら「開いた」だけで、実行中とは記帳されない。
+                // The origin the plugin claimed is carried as is. If it claimed `file_open`,
+                // it only "opened" and is not accounted as running.
                 assert_eq!(origin, ObservationOrigin::FileOpen);
             }
             other => panic!("unexpected: {other:?}"),
@@ -215,8 +218,8 @@ mod tests {
 
     #[test]
     fn map_seen_with_an_explicit_size_does_not_touch_the_filesystem() {
-        // 存在しないパスでもサイズが与えられていればイベントになる。stat を
-        // 省けるのは、プラグインが既に知っている情報を二度調べないため。
+        // Even a nonexistent path becomes an event if a size is given. stat can be skipped
+        // so that information the plugin already knows is not looked up twice.
         let msg = parse(
             r#"{"type":"map_seen","exe":"/usr/bin/foo","path":"/nonexistent/x.so","size":4096}"#,
         );
@@ -251,8 +254,8 @@ mod tests {
 
     #[test]
     fn a_file_open_map_is_checked_for_being_executable() {
-        // open 由来は実行形式だけが学習される。プラグインにも fanotify と同じ規則を
-        // 当てるため、デーモン側で調べる。
+        // For open origin only executables are learned. The daemon checks this so that the
+        // same rule as fanotify applies to plugins.
         let dir = tempfile::tempdir().unwrap();
         let text = dir.path().join("notes.txt");
         std::fs::write(&text, "not code").unwrap();
@@ -273,7 +276,7 @@ mod tests {
             ObservationOrigin::FileOpen
         ));
         assert!(!executable(&text, ObservationOrigin::FileOpen));
-        // マップ由来は種類を問わず学習するので、調べない。
+        // Map origin is learned whatever the type, so it is not checked.
         assert!(!executable(
             Path::new("/bin/sh"),
             ObservationOrigin::ProcMaps
@@ -292,7 +295,7 @@ mod tests {
 
     #[test]
     fn a_zero_length_map_produces_no_event() {
-        // モデルに入れても prefetch できない。
+        // It cannot be prefetched even if put into the model.
         let msg = PluginMessage::MapSeen {
             exe: PathBuf::from("/usr/bin/foo"),
             path: PathBuf::from("/x.so"),
@@ -303,8 +306,8 @@ mod tests {
 
     #[test]
     fn relative_paths_are_rejected() {
-        // プラグインはデーモンの外で書かれる。相対パスをそのまま入れると、
-        // prefetch のたびに解決できず失敗し続ける。
+        // Plugins are written outside the daemon. Relative paths taken as is could not be
+        // resolved on any prefetch and would keep failing.
         for line in [
             r#"{"type":"exe_seen","path":"bin/foo","pid":1}"#,
             r#"{"type":"map_seen","exe":"bin/foo","path":"/lib/x.so","size":1}"#,
@@ -312,7 +315,7 @@ mod tests {
         ] {
             assert!(
                 to_event(parse(line), ObservationOrigin::FileOpen, 0).is_none(),
-                "受け付けてはいけない: {line}"
+                "must not be accepted: {line}"
             );
         }
     }
@@ -338,8 +341,8 @@ mod tests {
 
     #[test]
     fn an_unknown_message_type_fails_to_parse() {
-        // 将来の版が増やしたメッセージを黙って無視するより、読めないことを
-        // 検出できたほうがよい（呼び出し側が版の不一致として報告する）。
+        // Better to detect that a message cannot be read than to silently ignore messages a
+        // future version added (the caller reports it as a version mismatch).
         assert!(serde_json::from_str::<PluginMessage>(r#"{"type":"future_thing"}"#).is_err());
     }
 
@@ -378,7 +381,7 @@ mod tests {
         ];
         for message in messages {
             let line = serde_json::to_string(&message).unwrap();
-            assert!(!line.contains('\n'), "NDJSON の 1 行に改行は入らない");
+            assert!(!line.contains('\n'), "an NDJSON line contains no newline");
             assert_eq!(
                 serde_json::from_str::<PluginMessage>(&line).unwrap(),
                 message

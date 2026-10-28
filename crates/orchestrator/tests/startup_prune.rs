@@ -1,20 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! 起動時の存在チェック prune（`PreloadEngine::load` 内の `prune_missing`）。
+//! The existence-check prune at startup (`prune_missing` in `PreloadEngine::load`).
 //!
-//! 実行中の ENOENT purge（`engine.rs` の tick 内）は **prefetch の計画に載った
-//! map しか見ない**。計画はメモリ予算が律速でスコア上位が先に並ぶため、ステールな
-//! パスはスコア最下位に固まって計画に載らず、ENOENT を観測する機会そのものが無く、
-//! retention（既定 30 モデル日）も発動しない。実測で maps 74189 行のうち 9100 行
-//! （12.3%）が残り続けていた。
+//! The ENOENT purge at run time (inside the tick in `engine.rs`) **only looks at maps that
+//! made it into the prefetch plan**. The plan is limited by the memory budget and lists the
+//! highest scores first, so stale paths cluster at the bottom of the scores and never make it
+//! into the plan. They never get a chance to hit ENOENT, and retention (30 model days by
+//! default) does not kick in either. As measured, 9100 of 74189 maps rows (12.3%) stayed on.
 //!
-//! prune するのは **map だけ**。exe は消さない。モデルの状態は exe をパスで指すので
-//! exe を落とすと辺が行ごと捨てられ、しかも flatpak 名前空間の exe は次の tick で
-//! 復活する。加えて活動集合（`Stores::active`）は prune より先に組み直されるので、
-//! exe を消すと `active` だけが残ってゴースト辺の原因になる。
+//! Only **maps** are pruned. Exes are not removed. The model state refers to exes by path, so
+//! dropping an exe throws away its edges row by row, and exes in a flatpak namespace come back
+//! on the next tick anyway. On top of that, the active set (`Stores::active`) is rebuilt before
+//! the prune, so removing exes leaves them only in `active`, which causes ghost edges.
 //!
-//! ここでは「DB に存在しないパスを混ぜて起動する」形で、消えるもの／残るものを
-//! 実ファイルで検証する。
+//! Here it starts with paths that do not exist mixed into the DB, and checks what disappears
+//! and what stays against real files.
 
 use config::Config;
 use orchestrator::StateRepository;
@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::tempdir;
 
-/// 空の観測しか返さない情報源。prune は観測より前（`load`）に走る。
+/// A source that only returns empty observations. The prune runs before observation (in `load`).
 #[derive(Debug)]
 struct EmptyScanner;
 
@@ -49,7 +49,7 @@ impl Scanner for EmptyScanner {
     }
 }
 
-/// 何も学ばないモデル。prune の検証にスコアは要らない。
+/// A model that learns nothing. Checking the prune needs no scores.
 #[derive(Debug)]
 struct EmptyModel;
 
@@ -112,33 +112,33 @@ fn exe_paths(stores: &orchestrator::stores::Stores) -> Vec<PathBuf> {
     paths
 }
 
-/// 存在しないパスを混ぜた DB で起動し、prune の結果を見る。
+/// Starts with a DB that has nonexistent paths mixed in, and looks at the result of the prune.
 ///
-/// 削除条件は **ENOENT / ENOTDIR に限定**。`Path::exists()` は EACCES でも false に
-/// なるので、パーミッションで読めないだけの実在パスを消してはいけない。
+/// Removal is **limited to ENOENT / ENOTDIR**. `Path::exists()` is false for EACCES too,
+/// so a path that exists but cannot be read due to permissions must not be removed.
 ///
-/// 消えるのは **map だけ**。exe は ENOENT でも残る（`exe` の項を参照）。
+/// Only **maps** disappear. Exes stay even on ENOENT (see the `exe` section).
 #[tokio::test]
 async fn startup_prune_removes_missing_maps_but_never_exes() {
     let dir = tempdir().unwrap();
 
-    // 実在するもの（残る）。
+    // Things that exist (stay).
     let alive_exe = dir.path().join("alive-exe");
     let alive_map = dir.path().join("alive-map");
     write_file(&alive_exe);
     write_file(&alive_map);
 
-    // 存在しないもの（map は消える / ENOENT。exe は消えない）。
+    // Things that do not exist (the map is removed / ENOENT; the exe is not removed).
     let gone_exe = dir.path().join("gone-exe");
     let gone_map = dir.path().join("gone-map");
     assert!(!gone_exe.exists() && !gone_map.exists());
 
-    // 経路の途中がディレクトリでないもの（消える / ENOTDIR）。
+    // Something whose path has a non-directory along the way (removed / ENOTDIR).
     let enotdir_map = alive_exe.join("nested-map");
 
-    // 実在するが stat できないもの（**残る** / EACCES）。chmod 000 のディレクトリ
-    // 配下に置く。`Path::exists()` なら false になるので、exists() を使った実装は
-    // ここで落ちる。
+    // Something that exists but cannot be stat'ed (**stays** / EACCES). Placed under a
+    // chmod 000 directory. `Path::exists()` gives false for it, so an implementation using
+    // exists() fails here.
     let locked_dir = dir.path().join("locked");
     std::fs::create_dir(&locked_dir).unwrap();
     let locked_exe = locked_dir.join("locked-exe");
@@ -147,22 +147,22 @@ async fn startup_prune_removes_missing_maps_but_never_exes() {
     write_file(&locked_map);
     std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-    // 前提の実測: EACCES 経路が実際に成立していること。root で走らせている環境だと
-    // chmod 000 を素通りするので、そのときは「削除されない」ことだけを検証する
-    // （それでも結論は変わらない。exists() 実装との差が出るのは EACCES のとき）。
+    // Checking the precondition: the EACCES path really happens. In an environment running as root,
+    // chmod 000 is bypassed, so in that case only "not removed" is checked (the conclusion is the
+    // same; the difference from an exists() implementation shows only with EACCES).
     match std::fs::metadata(&locked_map) {
         Err(err) => assert_eq!(
             err.kind(),
             std::io::ErrorKind::PermissionDenied,
-            "前提: 読み取れない（EACCES）であること"
+            "precondition: it is unreadable (EACCES)"
         ),
         Ok(_) => eprintln!(
-            "注意: chmod 000 配下が読める（root 相当）。EACCES 経路は通っていないが、\
-             削除されないことは同じく成立する"
+            "note: the chmod 000 directory is readable (root or equivalent). The EACCES path \
+             is not exercised, but not being removed holds all the same"
         ),
     }
 
-    // DB に混ぜる。
+    // Mix them into the DB.
     let db_path = dir.path().join("state.db");
     let snapshot = StoresSnapshot {
         meta: SnapshotMeta {
@@ -208,7 +208,7 @@ async fn startup_prune_removes_missing_maps_but_never_exes() {
 
     let repo = SqliteRepository::new(db_path.clone()).await.unwrap();
     repo.save(&snapshot).await.unwrap();
-    // 混ぜた直後の行数（prune 前）。
+    // Row counts right after mixing (before the prune).
     let pool = sqlx::SqlitePool::connect(&db_path.to_string_lossy())
         .await
         .unwrap();
@@ -220,7 +220,11 @@ async fn startup_prune_removes_missing_maps_but_never_exes() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!((maps_before, exes_before), (4, 3), "前提: 混ぜた通り");
+    assert_eq!(
+        (maps_before, exes_before),
+        (4, 3),
+        "precondition: as mixed in"
+    );
 
     let mut config = Config::default();
     config.persistence.state_path = Some(db_path.clone());
@@ -245,47 +249,53 @@ async fn startup_prune_removes_missing_maps_but_never_exes() {
     let maps = map_paths(stores);
     let exes = exe_paths(stores);
 
-    // --- map: 実体のないものだけ消える ---
-    // ENOENT は消える。
+    // --- map: only things with nothing behind them disappear ---
+    // ENOENT is removed.
     assert!(
         !maps.contains(&gone_map),
-        "ENOENT の map は prune される: {maps:?}"
+        "an ENOENT map is pruned: {maps:?}"
     );
-    // ENOTDIR（途中がディレクトリでない）も同じく消える。
+    // ENOTDIR (a non-directory along the way) is removed too.
     assert!(
         !maps.contains(&enotdir_map),
-        "ENOTDIR の map も prune される: {maps:?}"
+        "an ENOTDIR map is pruned too: {maps:?}"
     );
-    // 実在するものは残る。
-    assert!(maps.contains(&alive_map), "実在する map は残る: {maps:?}");
-    // **EACCES は消さない**（`Path::exists()` だと消える）。
+    // What exists stays.
+    assert!(
+        maps.contains(&alive_map),
+        "a map that exists stays: {maps:?}"
+    );
+    // **EACCES is not removed** (`Path::exists()` would remove it).
     assert!(
         maps.contains(&locked_map),
-        "読めないだけの実在 map は残る: {maps:?}"
+        "a map that exists but just cannot be read stays: {maps:?}"
     );
     assert_eq!(
         maps.len(),
         2,
-        "残る map は alive / locked の 2 件: {maps:?}"
+        "the remaining maps are the 2 entries alive / locked: {maps:?}"
     );
 
-    // --- exe: prune しない ---
-    // ENOENT の exe も残る。モデルの行は exe をパスで指すので、exe を落とすと
-    // その exe を指す辺が次回起動で捨てられる。flatpak 名前空間の exe は毎起動で
-    // 消えても次の tick で復活するので、消すほうが損だった。
+    // --- exe: not pruned ---
+    // An ENOENT exe stays too. Model rows refer to exes by path, so dropping an exe throws
+    // away the edges pointing at it on the next startup. Exes in a flatpak namespace come
+    // back on the next tick even if removed at every startup, so removing them was a loss.
     assert!(
         exes.contains(&gone_exe),
-        "ENOENT の exe は prune されない: {exes:?}"
+        "an ENOENT exe is not pruned: {exes:?}"
     );
-    assert!(exes.contains(&alive_exe), "実在する exe は残る: {exes:?}");
-    // EACCES はそもそも消さない。
+    assert!(
+        exes.contains(&alive_exe),
+        "an exe that exists stays: {exes:?}"
+    );
+    // EACCES is never removed in the first place.
     assert!(
         exes.contains(&locked_exe),
-        "読めないだけの実在 exe は残る: {exes:?}"
+        "an exe that exists but just cannot be read stays: {exes:?}"
     );
-    assert_eq!(exes.len(), 3, "exe は 3 件とも残る: {exes:?}");
+    assert_eq!(exes.len(), 3, "all 3 exes stay: {exes:?}");
 
-    // exe は残っても、消えた map との辺は外れていること。
+    // Even though the exe stays, its edges to the removed maps are gone.
     let exe_id = |path: &Path| {
         stores
             .exes
@@ -298,30 +308,35 @@ async fn startup_prune_removes_missing_maps_but_never_exes() {
         .filter_map(|id| stores.maps.get(id))
         .map(|map| PathBuf::from(map.path.as_ref()))
         .collect();
-    assert_eq!(linked, vec![alive_map.clone()], "消えた map の辺も外れる");
-    let gone_id = exe_id(&gone_exe).expect("prune しないので exe は引きける");
+    assert_eq!(
+        linked,
+        vec![alive_map.clone()],
+        "edges to removed maps are gone too"
+    );
+    let gone_id = exe_id(&gone_exe).expect("not pruned, so the exe can still be looked up");
     assert!(
         stores.exe_maps.maps_for_exe(gone_id).next().is_none(),
-        "消えた map との辺は外れていて、残った exe は孤立している"
+        "edges to the removed maps are gone, and the remaining exe is isolated"
     );
 
-    // ゴースト辺の再発防止。活動集合（`Stores::active`）は prune より前に
-    // `last_seen_time` から組み直されるので、exe を消すと `active` 側に実体のない
-    // ExeId が残る。`MarkovModel::learn` は活動中の全ペアに辺を張るので、そこが
-    // C(n, 2) のゴースト辺になって status と永続化の件数をずらす。
+    // Guard against ghost edges coming back. The active set (`Stores::active`) is rebuilt from
+    // `last_seen_time` before the prune, so removing exes leaves ExeIds with nothing behind
+    // them in `active`. `MarkovModel::learn` draws edges between every active pair, so those
+    // become C(n, 2) ghost edges and throw off the counts in status and persistence.
     let active: Vec<_> = stores.active.exes().into_iter().collect();
     assert!(
         !active.is_empty(),
-        "前提: last_seen_time が窓内なので活動集合は空ではない"
+        "precondition: last_seen_time is within the window, so the active set is not empty"
     );
     for id in active {
         assert!(
             stores.exes.get(id).is_some(),
-            "活動集合に実体のない ExeId が残った（ゴースト辺の原因）"
+            "an ExeId with nothing behind it remained in the active set (the cause of ghost edges)"
         );
     }
 
-    // prune はメモリ上で消しただけ。保存すると DB からも消える（＝掃除として成立）。
+    // The prune only removed things in memory. Saving removes them from the DB too (= it works as a
+    // cleanup).
     engine.save().await.expect("save after prune");
     let maps_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM maps")
         .fetch_one(&pool)
@@ -334,14 +349,15 @@ async fn startup_prune_removes_missing_maps_but_never_exes() {
     assert_eq!(
         (maps_after, exes_after),
         (2, 3),
-        "保存すると DB からもステールな map が消える（exe は残る）（{maps_before},{exes_before} -> ）"
+        "saving removes the stale maps from the DB too (exes stay) \
+         ({maps_before},{exes_before} -> )"
     );
 
-    // tempdir を片付けられるように戻す（000 のままだと削除できない）。
+    // Restore so the tempdir can be cleaned up (it cannot be removed while left at 000).
     std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// 空の DB では prune は何もしない（`info!` も出ない）。
+/// On an empty DB the prune does nothing (and no `info!` is logged).
 #[tokio::test]
 async fn startup_prune_is_a_noop_for_an_empty_database() {
     let dir = tempdir().unwrap();
@@ -366,8 +382,8 @@ async fn startup_prune_is_a_noop_for_an_empty_database() {
     assert_eq!(engine.stores().exes.iter().count(), 0);
 }
 
-/// `Arc<Path>` を素で扱うところの型合わせ（コンパイル確認用ではなく、
-/// prune が `MapKey` / `ExeKey` を壊さずに引きけることの確認）。
+/// Type matching where `Arc<Path>` is handled bare (not a compile check, but a check that
+/// the prune can look things up without breaking `MapKey` / `ExeKey`).
 #[test]
 fn prune_keys_survive_a_roundtrip() {
     let key = MapKey::new("/some/where", 0, 4096);

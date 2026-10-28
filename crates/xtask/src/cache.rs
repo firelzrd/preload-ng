@@ -1,23 +1,23 @@
 #![deny(unsafe_code)]
 
-//! ページキャッシュの操作と観測。
+//! Page cache manipulation and observation.
 //!
-//! ベンチの前提は「冷えた状態から始める」ことなので、キャッシュを落とす手段と、
-//! 本当に落ちたかを確かめる手段の両方が要る。落ちたことを確認せずに測ると、
-//! `drop_caches` が効いていない環境で「常駐率 100%、爆速」という無意味な結果が
-//! 成功として記録される。
+//! The benchmarks assume they start from a cold state, so they need both a way to drop the
+//! cache and a way to confirm it was really dropped. Measuring without confirming records a
+//! meaningless "residency 100%, blazing fast" result as a success on systems where
+//! `drop_caches` has no effect.
 
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Command;
 
-/// ページキャッシュ・dentry・inode をすべて落とす。
+/// Drops the page cache, dentries and inodes.
 ///
-/// `sync` を先に呼ぶのは、dirty page が `drop_caches` で落ちないため。落ちない分が
-/// 残ると「冷えている」前提が崩れる。
+/// `sync` is called first because `drop_caches` does not drop dirty pages. Whatever is left
+/// behind breaks the "cold" assumption.
 ///
-/// root が要る。取れないときは**明示的に失敗する**。黙って warm 測定に落ちると、
-/// 意味のない数値が「測定結果」として記録され、後から見分けがつかない。
+/// Needs root. When it cannot get it, it **fails explicitly**. Silently falling back to a
+/// warm measurement records meaningless numbers as "results" that cannot be told apart later.
 pub fn drop_caches() -> Result<()> {
     let sync = Command::new("sync")
         .status()
@@ -44,14 +44,14 @@ pub fn drop_caches() -> Result<()> {
     Ok(())
 }
 
-/// ファイルのうちページキャッシュに載っている割合（0.0..=1.0）。
+/// Fraction of the file that is in the page cache (0.0..=1.0).
 ///
-/// 空ファイルは 1.0 を返す（「載せるものがない」= 完全に載っている）。0.0 にすると
-/// 「常駐していない」と読めてしまう。
+/// An empty file returns 1.0 ("nothing to load" = fully loaded). Returning 0.0 would read as
+/// "not resident".
 ///
-/// ベンチ本体は [`weighted_residency`] を使う（バイト数で重み付けするため）。
-/// こちらは 1 ファイルを調べたいときと、`mincore` の挙動そのものを検証する
-/// テストのために残してある。
+/// The benchmarks themselves use [`weighted_residency`] (it weights by byte count). This one
+/// is kept for inspecting a single file and for tests that check the behavior of `mincore`
+/// itself.
 #[allow(dead_code)]
 pub fn residency(path: &Path) -> Result<f64> {
     let (resident, total) = residency_pages(path)?;
@@ -61,7 +61,7 @@ pub fn residency(path: &Path) -> Result<f64> {
     Ok(resident as f64 / total as f64)
 }
 
-/// (常駐ページ数, 全ページ数)。
+/// (resident pages, total pages).
 pub fn residency_pages(path: &Path) -> Result<(usize, usize)> {
     use nix::sys::mman;
     use std::num::NonZeroUsize;
@@ -77,8 +77,8 @@ pub fn residency_pages(path: &Path) -> Result<(usize, usize)> {
     let pages = len.div_ceil(page_size);
     let map_len = NonZeroUsize::new(len).expect("len > 0 checked above");
 
-    // MAP_PRIVATE + PROT_READ の mmap 自体はページを読み込まない。mincore は
-    // 「今キャッシュにあるか」を答えるだけで、載せる副作用はない。
+    // An mmap with MAP_PRIVATE + PROT_READ does not read in any pages by itself. mincore only
+    // answers "is it in the cache now" and has no side effect of loading anything.
     #[allow(unsafe_code)]
     let addr = unsafe {
         mman::mmap(
@@ -110,15 +110,16 @@ pub fn residency_pages(path: &Path) -> Result<(usize, usize)> {
     Ok((resident, pages))
 }
 
-/// 複数ファイルの常駐率を、バイト数で重み付けして合算する。
+/// Combines the residency of several files, weighted by byte count.
 ///
-/// 単純平均だと 4 KiB のファイルと 200 MiB のファイルが同じ重みになり、
-/// 「大きいライブラリが載っていないのに常駐率が高い」という誤った要約になる。
+/// A plain average gives a 4 KiB file and a 200 MiB file the same weight, producing the wrong
+/// summary "residency is high although the big library is not loaded".
 pub fn weighted_residency(paths: &[std::path::PathBuf]) -> Result<f64> {
     let mut resident = 0usize;
     let mut total = 0usize;
     for path in paths {
-        // 消えたファイルで計測全体を止めない。存在しないものは対象外。
+        // A vanished file does not stop the whole measurement. Files that do not exist are
+        // left out.
         let Ok((r, t)) = residency_pages(path) else {
             continue;
         };
@@ -137,22 +138,22 @@ pub fn page_size() -> usize {
     if size <= 0 { 4096 } else { size as usize }
 }
 
-/// `drop_caches` 直後に許容する常駐率の上限。
+/// Upper bound on residency allowed right after `drop_caches`.
 ///
-/// 0 に近い値を要求してはいけない。稼働中のデスクトップでは、実行中のプロセスが
-/// マップしている共有ライブラリが drop_caches の直後に再フォルトされるため、
-/// 数パーセントは必ず戻る（実測で 5.3% になり、閾値 5% では計測が始まらなかった）。
+/// Do not require a value close to 0. On a running desktop, the shared libraries mapped by
+/// running processes are faulted back in right after drop_caches, so a few percent always
+/// comes back (measured at 5.3%; with a 5% threshold the measurement never started).
 ///
-/// この検査の目的は「完全に冷えていること」の保証ではなく、**`drop_caches` が
-/// まったく効いていない状態を検出すること**。効いていなければ常駐率は 100% 近く
-/// のままなので、25% で十分に区別できる。実際の値は結果表の cold 列に出るので、
-/// 読み手はそちらで判断できる。
+/// The point of this check is not to guarantee "completely cold" but **to detect that
+/// `drop_caches` had no effect at all**. If it had no effect, residency stays close to 100%,
+/// so 25% tells the two apart well enough. The actual value appears in the cold column of
+/// the results table, so readers can judge it from there.
 pub const COLD_THRESHOLD: f64 = 0.25;
 
-/// `drop_caches` が実際に効いたことを確かめる。
+/// Checks that `drop_caches` actually took effect.
 ///
-/// 効いていない環境で測ると「常駐率 100%、爆速」が成功として記録される。前段で
-/// 必ず確認する。
+/// Measuring where it had no effect records "residency 100%, blazing fast" as a success.
+/// Always check this first.
 pub fn assert_cold(paths: &[std::path::PathBuf], threshold: f64) -> Result<()> {
     let residency = weighted_residency(paths)?;
     if residency > threshold {
@@ -192,12 +193,12 @@ mod tests {
 
     #[test]
     fn just_written_file_is_resident() {
-        // 書いた直後はページキャッシュに載っている。mincore がそれを見えること。
+        // Right after writing, the file is in the page cache. mincore must be able to see it.
         let (_dir, path) = temp_file_with(256 * 1024);
         let residency = residency(&path).unwrap();
         assert!(
             residency > 0.9,
-            "書いた直後なのに常駐率が {residency}。mincore が機能していない"
+            "residency is {residency} right after writing; mincore is not working"
         );
     }
 
@@ -210,7 +211,7 @@ mod tests {
 
     #[test]
     fn empty_file_is_fully_resident_not_zero() {
-        // 0.0 だと「常駐していない」と読める。載せるものがないだけ。
+        // 0.0 would read as "not resident". There is simply nothing to load.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty");
         std::fs::File::create(&path).unwrap();
@@ -226,7 +227,7 @@ mod tests {
 
     #[test]
     fn weighted_residency_skips_missing_files() {
-        // 消えたファイル 1 つで計測全体を止めない。
+        // A single vanished file does not stop the whole measurement.
         let (_dir, path) = temp_file_with(64 * 1024);
         let paths = vec![path, std::path::PathBuf::from("/nonexistent/xtask-test")];
         let value = weighted_residency(&paths).unwrap();
@@ -240,30 +241,42 @@ mod tests {
 
     #[test]
     fn assert_cold_rejects_a_warm_cache() {
-        // drop_caches が効いていないのに測り続けてしまう事故を防ぐ検査。
+        // This check prevents the accident of continuing to measure while drop_caches has
+        // no effect.
         let (_dir, path) = temp_file_with(256 * 1024);
         let err = assert_cold(std::slice::from_ref(&path), COLD_THRESHOLD).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("still"), "{message}");
         assert!(
             message.contains("cold start"),
-            "なぜ問題なのかが書かれていること: {message}"
+            "the message says why this is a problem: {message}"
         );
     }
 
     #[test]
     fn cold_threshold_leaves_room_for_processes_re_faulting_their_libraries() {
-        // 実機で 5.3% を観測した。0 に近い閾値では計測そのものが始まらない。
-        // 一方、drop_caches が効いていない場合は 100% 近くになるので、
-        // 検出力は保たれる。
-        const { assert!(COLD_THRESHOLD > 0.10, "現実の残留を許容する余地がない") };
-        const { assert!(COLD_THRESHOLD < 0.50, "効いていない状態を見逃す") };
+        // 5.3% was observed on real hardware. A threshold close to 0 keeps the measurement
+        // from starting at all. On the other hand, when drop_caches has no effect residency
+        // is close to 100%, so the detection power is kept.
+        const {
+            assert!(
+                COLD_THRESHOLD > 0.10,
+                "no room to tolerate real-world leftovers"
+            )
+        };
+        const {
+            assert!(
+                COLD_THRESHOLD < 0.50,
+                "would miss drop_caches having no effect"
+            )
+        };
     }
 
     #[test]
     fn assert_cold_accepts_when_below_threshold() {
         let (_dir, path) = temp_file_with(64 * 1024);
-        // 閾値 1.0 超えは起こりえないので必ず通る。境界の扱いの確認。
+        // A threshold above 1.0 can never be exceeded, so this always passes. Checks the
+        // boundary handling.
         assert!(assert_cold(std::slice::from_ref(&path), 1.0).is_ok());
     }
 }

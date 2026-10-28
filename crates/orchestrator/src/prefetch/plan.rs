@@ -11,20 +11,21 @@ pub struct PrefetchPlan {
     pub maps: Vec<MapId>,
     pub total_bytes: u64,
     pub budget_bytes: u64,
-    /// 既に常駐していると分かっていて、計画から外したマップ。
+    /// Maps left out of the plan because they are known to be resident already.
     ///
-    /// 精度計測が「温め損ねた」と「温める必要が無かった」を取り違えないために
-    /// 要る。この区別が無いと、常駐判定という**正しい最適化が自分の recall を
-    /// 下げる**。実測では取りこぼし上位が `libc.so.6` や `/etc/ld.so.cache` に
-    /// なり、それらは温め損ねたのではなく常駐を確認済みのものだった。
+    /// Needed so that accuracy measurement does not confuse "failed to warm"
+    /// with "did not need warming". Without this distinction, residency
+    /// checking, **a correct optimization, lowers its own recall**. In
+    /// measurements the top misses became `libc.so.6` and `/etc/ld.so.cache`,
+    /// and those had not failed to warm; they were confirmed resident.
     pub skipped_resident: Vec<MapId>,
 }
 
 impl PrefetchPlan {
-    /// 何も prefetch しない計画。
+    /// A plan that prefetches nothing.
     ///
-    /// 予測や memstat が得られなかったときの早期 return 用。3 フィールドの
-    /// リテラルを各所に散らすと、フィールドが増えたときの直し漏れが起きる。
+    /// For early returns when no prediction or memstat is available. Scattering
+    /// a three-field literal around invites missed fixes when a field is added.
     pub fn empty() -> Self {
         Self::default()
     }
@@ -33,31 +34,34 @@ impl PrefetchPlan {
 #[derive(Debug, Default, Clone)]
 pub struct PrefetchReport {
     pub num_maps: usize,
-    /// 計画に入っていたバイト数。
+    /// Bytes that were in the plan.
     pub total_bytes: u64,
-    /// ページキャッシュに無くて実際に取りに行ったバイト数。
+    /// Bytes that were not in the page cache and were actually fetched.
     ///
-    /// `total_bytes` との差が、プランナが「既に載っているもの」に割り当てた予算。
-    /// この差が大きいほど、まだ冷たい有用なマップが予算切れで計画から漏れている
-    /// ことになる。プランナが常駐状況を見ていないことの直接の指標。
+    /// The difference from `total_bytes` is the budget the planner spent on
+    /// things "already loaded". The larger this difference, the more useful,
+    /// still-cold maps are left out of the plan for lack of budget. It is a
+    /// direct measure of the planner not looking at residency.
     pub fetched_bytes: u64,
-    /// 既に常駐していたため省略したバイト数。
+    /// Bytes skipped because they were already resident.
     pub skipped_cached_bytes: u64,
-    /// 全ページが常駐していたマップ。
+    /// Maps whose pages were all resident.
     ///
-    /// 次の tick でこれらを調べ直さないための手がかり。確認自体が
-    /// 1 マップ約 14us かかるので、載っていると分かっているものを毎 tick
-    /// 開き直すのは無視できない出費になる。
+    /// A hint for not re-checking them on the next tick. The check itself
+    /// takes about 14us per map, so reopening every tick what is known to be
+    /// loaded is not a negligible cost.
     pub fully_resident: Vec<MapId>,
     pub failures: Vec<MapKey>,
-    /// 実際にディスクから引いたバイト数（**パス別**）。
+    /// Bytes actually read from disk (**per path**).
     ///
-    /// `mincore` で飛ばされたページは入らない。1 バイトも引かなかったパスは
-    /// 載せない（不在 = 0 バイト）。
+    /// Pages skipped by `mincore` are not included. Paths that read not a
+    /// single byte are not listed (absent = 0 bytes).
     ///
-    /// 集計済みの [`fetched_bytes`](Self::fetched_bytes) では「どのパスが実際に
-    /// 読まれたか」が分からない。精度計測は外れたパス分の実読みちを切り出す必要が
-    /// あり、そのためにパス別の内訳が要る。計画長（`total_bytes`）から無駄を数えると、
-    /// 実測の 3 桁過大になる（実測: 名目 wasted 31.16 GB / 実 disk read 7.2 MiB）。
+    /// The aggregated [`fetched_bytes`](Self::fetched_bytes) does not tell
+    /// "which paths were actually read". Accuracy measurement needs to isolate
+    /// the actual reads for paths that missed, and that needs the per-path
+    /// breakdown. Counting waste from the plan length (`total_bytes`)
+    /// overstates it by three orders of magnitude (measured: nominal wasted
+    /// 31.16 GB / actual disk read 7.2 MiB).
     pub fetched_per_path: FxHashMap<Arc<Path>, u64>,
 }

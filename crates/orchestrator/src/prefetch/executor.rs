@@ -1,11 +1,12 @@
 #![deny(unsafe_code)]
 
-//! 計画を実行する。
+//! Executes the plan.
 //!
-//! 並行制御・`mincore` による絞り込み・レポートの組み立てをここに集約し、
-//! 各バックエンドには syscall 本体（[`FetchStrategy`]）だけを残す。以前は
-//! 「クロージャが自前で mincore するか」だけが違う実行器が 2 本あり、タスク展開・
-//! 並行制御・集計が二重に書かれていた。
+//! Concurrency control, narrowing with `mincore` and building the report are
+//! gathered here, leaving each backend only the syscall itself
+//! ([`FetchStrategy`]). There used to be two executors that differed only in
+//! "whether the closure does its own mincore", and task spawning, concurrency
+//! control and aggregation were written twice.
 
 use crate::domain::{MapId, MapKey};
 use crate::prefetch::strategy::FetchStrategy;
@@ -43,11 +44,11 @@ impl<S: FetchStrategy + std::fmt::Debug> std::fmt::Debug for ConcurrentPrefetche
     }
 }
 
-/// 1 つのマップを処理した結果。
+/// Result of processing one map.
 struct MapOutcome {
-    /// 実際に取りに行ったバイト数。
+    /// Bytes actually fetched.
     fetched: u64,
-    /// 計画上のバイト数。
+    /// Bytes in the plan.
     planned: u64,
 }
 
@@ -57,19 +58,21 @@ impl<S: FetchStrategy> Prefetcher for ConcurrentPrefetcher<S> {
         let mut report = PrefetchReport::default();
         let tasks = plan_tasks(plan, stores);
 
-        // `buffer_unordered` はループの外で 1 度だけ組む。
+        // Build `buffer_unordered` once, outside the loop.
         //
-        // 以前は `stream.by_ref().buffer_unordered(n).next().await` を while 条件に
-        // 書いていたが、これは **反復ごとにアダプタを作り直す**。1 つ取り出した
-        // 時点でアダプタが drop され、同時に走らせていた残りの future もそこで
-        // 捨てられる。concurrency = 1 では 1 個ずつしか積まないので表面化せず、
-        // 既定値が 1 だったために気づかれていなかった。2 以上にすると計画の
-        // 大半が黙って実行されない。
+        // This used to put `stream.by_ref().buffer_unordered(n).next().await`
+        // in the while condition, which **rebuilds the adapter on every
+        // iteration**. Once one item was taken, the adapter was dropped, and
+        // the other futures running concurrently were thrown away with it.
+        // With concurrency = 1 only one is queued at a time, so it never
+        // surfaced, and since the default was 1 nobody noticed. At 2 or more,
+        // most of the plan silently does not run.
         let mut stream = stream::iter(tasks)
             .map(|(map_id, map_key, path, offset, length)| {
                 let strategy = Arc::clone(&self.strategy);
-                // 実読みちをパス別に戻すには、パスを spawn_blocking の結果と一緒に
-                // 返す必要がある。`Arc` のクローンなのでコストは無視できる。
+                // Returning actual reads per path requires returning the path
+                // along with the spawn_blocking result. It is an `Arc` clone, so
+                // the cost is negligible.
                 let reported_path = Arc::clone(&path);
                 async move {
                     let join = tokio::task::spawn_blocking(move || {
@@ -97,14 +100,14 @@ impl<S: FetchStrategy> Prefetcher for ConcurrentPrefetcher<S> {
                     report.skipped_cached_bytes = report
                         .skipped_cached_bytes
                         .saturating_add(outcome.planned.saturating_sub(outcome.fetched));
-                    // 実読みちはパス別にも覚える。同じファイルの別セグメントが
-                    // 計画に入ることがあるので合算する。
+                    // Actual reads are also recorded per path. Different segments
+                    // of the same file can be in the plan, so they are summed.
                     if outcome.fetched > 0 {
                         let slot = report.fetched_per_path.entry(path).or_insert(0u64);
                         *slot = slot.saturating_add(outcome.fetched);
                     }
-                    // 1 バイトも取りに行かなかった = 全ページ常駐。次の tick では
-                    // 調べ直さない。
+                    // Not a single byte fetched = all pages resident. Do not check
+                    // it again on the next tick.
                     if outcome.fetched == 0 && outcome.planned > 0 {
                         report.fully_resident.push(map_id);
                     }
@@ -125,23 +128,25 @@ impl<S: FetchStrategy> Prefetcher for ConcurrentPrefetcher<S> {
     }
 }
 
-/// `O_NOATIME` を諦めたか。
+/// Whether `O_NOATIME` has been given up on.
 ///
-/// `open(2)` は、実 UID がファイル所有者と一致せず `CAP_FOWNER` も持たない場合、
-/// `O_NOATIME` を **EPERM** で拒む。これは**プロセスの性質**であってファイルごとの
-/// 性質ではないので、1 度拒まれたら以降は要求しない。毎回 1 回目の open を
-/// 捨てるのは無駄でしかない。
+/// `open(2)` refuses `O_NOATIME` with **EPERM** when the real UID does not
+/// match the file owner and the process lacks `CAP_FOWNER`. This is **a
+/// property of the process**, not of each file, so once refused it is not
+/// requested again. Throwing away the first open every time is pure waste.
 static NOATIME_REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// prefetch のためにファイルを開く。
+/// Opens a file for prefetching.
 ///
-/// `O_NOATIME` は atime の更新を避けるためのもので、何千ものファイルを温める
-/// デーモンにとっては意味がある。ただし**所有していないファイルには使えない**。
+/// `O_NOATIME` avoids atime updates, which matters for a daemon that warms
+/// thousands of files. But **it cannot be used on files the process does not
+/// own**.
 ///
-/// 無条件に付けていたため、root 以外で走らせるとシステムのライブラリを 1 つも
-/// 開けなかった（`/usr/lib/.../libc.so.6` も `/etc/ld.so.cache` も root 所有）。
-/// 計画は立つが実行が全滅し、失敗は `debug!` にしか出ないので、
-/// 「なぜか何も速くならない」以上のことが分からなかった。
+/// It used to be set unconditionally, so running as non-root could not open
+/// a single system library (`/usr/lib/.../libc.so.6` and `/etc/ld.so.cache`
+/// are both owned by root). Plans were made but every execution failed, and
+/// the failures only went to `debug!`, so nothing more could be learned than
+/// "somehow nothing gets faster".
 fn open_for_prefetch(path: &Path) -> std::io::Result<File> {
     if !NOATIME_REFUSED.load(Ordering::Relaxed) {
         match OpenOptions::new()
@@ -151,7 +156,7 @@ fn open_for_prefetch(path: &Path) -> std::io::Result<File> {
         {
             Ok(file) => return Ok(file),
             Err(err) if err.raw_os_error() == Some(libc::EPERM) => {
-                // 1 度だけ報告する。毎ファイル出すと数千行になる。
+                // Report only once. Reporting per file would produce thousands of lines.
                 if !NOATIME_REFUSED.swap(true, Ordering::Relaxed) {
                     info!(
                         "O_NOATIME refused: not the file owner and no CAP_FOWNER. \
@@ -169,11 +174,11 @@ fn open_for_prefetch(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-/// 1 つのマップを処理する。
+/// Processes one map.
 ///
-/// ファイルはここで **1 回だけ** 開く。以前は `uncached_ranges` が 1 回開き、
-/// 未常駐レンジごとに戦略側がもう一度開いていたので、レンジ N 本のファイルで
-/// N+1 回 open していた。
+/// The file is opened **only once** here. Previously `uncached_ranges` opened
+/// it once and the strategy opened it again for every uncached range, so a
+/// file with N ranges was opened N+1 times.
 fn fetch_one<S: FetchStrategy + ?Sized>(
     strategy: &S,
     path: &Path,
@@ -191,8 +196,8 @@ fn fetch_one<S: FetchStrategy + ?Sized>(
     let file = open_for_prefetch(path)?;
 
     if !strategy.wants_uncached_ranges() {
-        // 戦略が自前で常駐判定する（madvise）。範囲全体を渡し、戻り値の
-        // バイト数を信じる。
+        // The strategy does its own residency check (madvise). Pass the whole
+        // range and trust the returned byte count.
         let fetched = strategy.fetch(&file, offset, length)?;
         return Ok(MapOutcome { fetched, planned });
     }
@@ -222,9 +227,9 @@ fn plan_tasks(plan: &PrefetchPlan, stores: &Stores) -> Vec<(MapId, MapKey, Arc<P
         .collect()
 }
 
-/// `mincore(2)` でページキャッシュを問い合わせ、未常駐の連続範囲を返す。
+/// Queries the page cache with `mincore(2)` and returns the contiguous uncached ranges.
 ///
-/// `mincore` が使えない場合は範囲全体を返す（絞り込めないなら全部取りに行く）。
+/// If `mincore` is unavailable, returns the whole range (if it cannot be narrowed, fetch it all).
 pub(super) fn uncached_ranges(file: &File, offset: i64, length: i64) -> Vec<(i64, i64)> {
     use nix::sys::mman;
     use std::num::NonZeroUsize;
@@ -330,16 +335,16 @@ fn push_clamped(
 mod tests {
     use super::*;
 
-    /// 所有していないファイルでも prefetch のために開けること。
+    /// A file the process does not own can still be opened for prefetching.
     ///
-    /// 回帰テスト。`O_NOATIME` を無条件に付けていたため、非 root では
-    /// `open(2)` が EPERM を返し、システムのライブラリを 1 つも開けなかった。
-    /// `/usr/lib/.../libc.so.6` も `/etc/ld.so.cache` も root 所有なので、
-    /// 実質すべての prefetch が失敗していた。
+    /// Regression test. `O_NOATIME` used to be set unconditionally, so as
+    /// non-root `open(2)` returned EPERM and not a single system library could
+    /// be opened. `/usr/lib/.../libc.so.6` and `/etc/ld.so.cache` are both
+    /// owned by root, so practically every prefetch was failing.
     ///
-    /// root で走らせた場合は `CAP_FOWNER` があるので最初の試行が成功し、
-    /// 迂回路は通らない。どちらの場合も「開ける」ことが要件なので、
-    /// アサーションはそのまま成り立つ。
+    /// When run as root, `CAP_FOWNER` makes the first attempt succeed and the
+    /// fallback path is not taken. In either case the requirement is "can
+    /// open", so the assertion holds as is.
     #[test]
     fn a_file_we_do_not_own_can_still_be_opened() {
         use std::os::unix::fs::MetadataExt;
@@ -362,14 +367,15 @@ mod tests {
         let file = open_for_prefetch(path);
         assert!(
             file.is_ok(),
-            "{} を開けない: {:?}。所有していないファイルを温められないなら \
-             prefetch は成立しない",
+            "cannot open {}: {:?}. If files the process does not own cannot be \
+             warmed, prefetch does not work",
             path.display(),
             file.err()
         );
     }
 
-    /// 自分が所有するファイルは当然開ける。迂回路が全体を壊していないことの確認。
+    /// Files the process owns can of course be opened. Checks that the
+    /// fallback did not break everything.
     #[test]
     fn a_file_we_own_can_be_opened() {
         let dir = tempfile::tempdir().unwrap();
@@ -379,7 +385,7 @@ mod tests {
     }
 
     fn nix_uid() -> u32 {
-        // `std` に getuid が無いので、自分のファイルの所有者から引く。
+        // `std` has no getuid, so take it from the owner of a file we created.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("probe");
         std::fs::write(&path, b"").unwrap();
@@ -419,12 +425,12 @@ mod tests {
         )
     }
 
-    /// 呼び出しを記録する戦略。実行器の側の振る舞いだけを見る。
+    /// A strategy that records calls. Looks only at the executor's behavior.
     #[derive(Debug)]
     struct RecordingStrategy {
         calls: Mutex<Vec<(i64, i64)>>,
         wants_ranges: bool,
-        /// `fetch` が返すバイト数。`None` なら要求長をそのまま返す。
+        /// Bytes `fetch` returns. With `None`, returns the requested length as is.
         fixed: Option<u64>,
     }
 
@@ -463,8 +469,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_zero_length_map_is_not_counted_as_resident() {
-        // 長さ 0 を「全部載っている」と扱うと、常駐の記憶に入って永久に
-        // 調べ直されなくなる。
+        // Treating length 0 as "all loaded" would put it in the residency
+        // memory and it would never be checked again.
         let (_dir, path) = temp_file(4096);
         let (stores, plan) = plan_for(&[(path.as_path(), 0)]);
         let prefetcher = ConcurrentPrefetcher::new(ReadStrategy, 1);
@@ -476,21 +482,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_fully_resident_file_is_recorded_and_costs_no_fetch() {
-        // 書いた直後なのでページキャッシュに載っている。
+        // Just written, so it is in the page cache.
         let (_dir, path) = temp_file(256 * 1024);
         let (stores, plan) = plan_for(&[(path.as_path(), 256 * 1024)]);
         let prefetcher = ConcurrentPrefetcher::new(ReadaheadStrategy, 1);
 
         let report = prefetcher.execute(&plan, &stores).await;
         assert_eq!(report.num_maps, 1);
-        assert_eq!(report.fetched_bytes, 0, "取りに行くものがない");
+        assert_eq!(report.fetched_bytes, 0, "nothing to fetch");
         assert_eq!(report.skipped_cached_bytes, 256 * 1024);
         assert_eq!(report.fully_resident.len(), 1);
     }
 
     #[tokio::test]
     async fn both_range_modes_produce_the_same_report_shape() {
-        // 戦略が自前で常駐判定するかどうかは実行器の外から見えないこと。
+        // Whether a strategy does its own residency check must not be visible outside the executor.
         let (_dir, path) = temp_file(128 * 1024);
         let (stores, plan) = plan_for(&[(path.as_path(), 128 * 1024)]);
 
@@ -508,7 +514,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_strategy_that_wants_ranges_is_called_per_uncached_range() {
-        // 常駐しているファイルなので未常駐レンジは 0 本 → 1 度も呼ばれない。
+        // The file is resident, so there are 0 uncached ranges -> never called.
         let (_dir, path) = temp_file(64 * 1024);
         let (stores, plan) = plan_for(&[(path.as_path(), 64 * 1024)]);
 
@@ -520,7 +526,7 @@ mod tests {
         assert_eq!(
             prefetcher.strategy.calls.lock().unwrap().len(),
             0,
-            "常駐済みなら syscall を 1 回も出さない"
+            "no syscall at all when already resident"
         );
     }
 
@@ -533,14 +539,15 @@ mod tests {
         let _ = prefetcher.execute(&plan, &stores).await;
 
         let calls = prefetcher.strategy.calls.lock().unwrap().clone();
-        assert_eq!(calls, vec![(0, 64 * 1024)], "範囲全体で 1 回");
+        assert_eq!(calls, vec![(0, 64 * 1024)], "once for the whole range");
     }
 
     #[tokio::test]
     async fn every_map_is_processed_at_any_concurrency() {
-        // 回帰テスト。`buffer_unordered` をループ条件の中で組むと、1 つ取り出す
-        // たびにアダプタごと drop され、同時に走らせていた残りが黙って捨てられる。
-        // concurrency = 1 では表面化しないので、必ず 2 以上でも確かめる。
+        // Regression test. Building `buffer_unordered` inside the loop condition
+        // drops the whole adapter every time one item is taken, and the others
+        // running concurrently are silently thrown away. It does not surface at
+        // concurrency = 1, so always check at 2 or more too.
         let dir = tempfile::tempdir().unwrap();
         let mut paths = Vec::new();
         for i in 0..20 {
@@ -558,7 +565,7 @@ mod tests {
                 .await;
             assert_eq!(
                 report.num_maps, 20,
-                "concurrency={concurrency} で {} 件しか処理されていない",
+                "only {} processed at concurrency={concurrency}",
                 report.num_maps
             );
             assert!(report.failures.is_empty(), "concurrency={concurrency}");
@@ -603,7 +610,7 @@ mod tests {
         let report = ConcurrentPrefetcher::new(MadviseStrategy, 1)
             .execute(&plan, &stores)
             .await;
-        // 書いた直後で常駐しているので、advise すべき範囲は無い。
+        // Just written and resident, so there is no range to advise.
         assert_eq!(report.fetched_bytes, 0);
         assert_eq!(report.fully_resident.len(), 1);
     }

@@ -8,14 +8,14 @@ use procfs::process::MountInfo;
 use rustc_hash::FxHashSet;
 use tracing::{debug, warn};
 
-/// mountinfo の `major:minor` フィールドを解いたもの。
+/// Parsed `major:minor` field of mountinfo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DevId {
     pub(super) major: u64,
     pub(super) dev: u64,
 }
 
-/// mountinfo の `major:minor` を `DevId` に変換する。
+/// Converts a mountinfo `major:minor` into a `DevId`.
 pub(super) fn parse_majmin(majmin: &str) -> Option<DevId> {
     let (major, minor) = majmin.split_once(':')?;
     let major: u64 = major.parse().ok()?;
@@ -26,11 +26,11 @@ pub(super) fn parse_majmin(majmin: &str) -> Option<DevId> {
     })
 }
 
-/// mountinfo が空白・タブ・改行・バックスラッシュに使う 8 進エスケープを解く。
+/// Decodes the octal escapes mountinfo uses for space, tab, newline and backslash.
 ///
-/// procfs クレートは mountinfo のフィールドをそのまま `PathBuf` にするだけで
-/// エスケープを解かない（procfs-core 0.18.0 の `MountInfo::from_line`）。
-/// そのため解除は呼び出し側の責任になる。
+/// The procfs crate only turns mountinfo fields into a `PathBuf` as they are and does not
+/// decode the escapes (`MountInfo::from_line` in procfs-core 0.18.0), so decoding is the
+/// caller's responsibility.
 pub(super) fn decode_mount_path(path: &Path) -> PathBuf {
     let bytes = path.as_os_str().as_bytes();
     if !bytes.contains(&b'\\') {
@@ -55,11 +55,11 @@ pub(super) fn decode_mount_path(path: &Path) -> PathBuf {
     PathBuf::from(OsString::from_vec(decoded))
 }
 
-/// 先頭が `\NNN` 形式の 8 進エスケープなら 1 バイトに解く。
+/// Decodes a leading octal escape of the form `\NNN` into one byte.
 ///
-/// 1 バイトに収まらない値（`\400` 以上）は非エスケープとして扱う。カーネルが
-/// エスケープするのは 空白・タブ・改行・バックスラッシュの 4 つだけなので、
-/// それ以外の並びは元のバイト列としてそのまま残すのが正しい。
+/// Values that do not fit in one byte (`\400` and above) are treated as not being escapes. The
+/// kernel escapes only four characters (space, tab, newline and backslash), so any other
+/// sequence is correctly left as the original bytes.
 fn octal_escape(bytes: &[u8]) -> Option<u8> {
     let &[b'\\', high, mid, low, ..] = bytes else {
         return None;
@@ -69,9 +69,9 @@ fn octal_escape(bytes: &[u8]) -> Option<u8> {
     u8::try_from(value).ok()
 }
 
-/// `/proc/filesystems` を読めなかったときに使う最小の nodev 集合。
+/// Minimal nodev set used when `/proc/filesystems` cannot be read.
 ///
-/// 空集合にすると疑似ファイルシステムまでマークしてしまい、イベントが溢れる。
+/// An empty set would mark even pseudo file systems and flood the event queue.
 const FALLBACK_NODEV: &[&str] = &[
     "autofs",
     "bdev",
@@ -106,19 +106,20 @@ const FALLBACK_NODEV: &[&str] = &[
     "tracefs",
 ];
 
-/// nodev 登録だが実デバイス裏付けを持つため常にマークするファイルシステム。
+/// File systems that are always marked because, although registered as nodev, they are backed
+/// by a real device.
 ///
-/// zfs はデータセットごとに匿名デバイスを使うため、nodev 登録だった場合に
-/// 2 つのルールの両方から漏れる。実機で nodev でないことが確認できたら
-/// この定数は無害な no-op になる。
+/// zfs uses an anonymous device per dataset, so if it is registered as nodev it slips through
+/// both rules. Once it is confirmed on real machines that it is not nodev, this constant becomes
+/// a harmless no-op.
 const ALWAYS_MARK_FS: &[&str] = &["zfs"];
 
-/// `/proc/filesystems` が nodev と分類したファイルシステム名の集合。
+/// Set of file system names that `/proc/filesystems` classifies as nodev.
 #[derive(Debug, Clone)]
 pub(super) struct NodevSet(FxHashSet<String>);
 
 impl NodevSet {
-    /// `/proc/filesystems` の内容を解析する。各行は `nodev\t<name>` か `\t<name>`。
+    /// Parses the contents of `/proc/filesystems`. Each line is `nodev\t<name>` or `\t<name>`.
     pub(super) fn parse(contents: &str) -> Self {
         let mut set = FxHashSet::default();
         for line in contents.lines() {
@@ -130,10 +131,10 @@ impl NodevSet {
         Self(set)
     }
 
-    /// `/proc/filesystems` が読めなかったときに使う最小の nodev 集合を作る。
+    /// Builds the minimal nodev set used when `/proc/filesystems` cannot be read.
     ///
-    /// `FALLBACK_NODEV` をそのまま集合化するだけの独立したコンストラクタ。
-    /// `from_proc` の失敗時経路から呼ばれるほか、テストから直接検証できる。
+    /// A separate constructor that just turns `FALLBACK_NODEV` into a set. It is called from the
+    /// failure path of `from_proc` and can also be checked directly by tests.
     pub(super) fn fallback() -> Self {
         Self(FALLBACK_NODEV.iter().map(|s| (*s).to_owned()).collect())
     }
@@ -156,7 +157,7 @@ impl NodevSet {
     }
 }
 
-/// fanotify のマークを張る対象のマウント。
+/// Mount on which a fanotify mark is placed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MarkTarget {
     pub(super) mount_point: PathBuf,
@@ -164,25 +165,26 @@ pub(super) struct MarkTarget {
     pub(super) fs_type: String,
 }
 
-/// `fuse.ntfs-3g` のようなサブタイプ付き表記からベース型を取り出す。
+/// Extracts the base type from a notation with a subtype, such as `fuse.ntfs-3g`.
 ///
-/// `marks.rs` の over-mount 検証（fstat）が FUSE でブロックしうる問題（C1）の
-/// 判定にも使うため `pub(super)` で公開する。
+/// It is `pub(super)` because it is also used to detect the problem of the over-mount check
+/// (fstat) in `marks.rs` possibly blocking on FUSE (C1).
 pub(super) fn base_fs_type(fs_type: &str) -> &str {
     fs_type.split_once('.').map_or(fs_type, |(base, _)| base)
 }
 
-/// マークすべきマウントを選ぶ。
+/// Selects the mounts to mark.
 ///
-/// 判定は 2 つのルールと 1 つの例外からなる。`majmin` の解析に失敗した行は
-/// どのルールも評価できないためスキップする。
+/// The decision consists of two rules and one exception. Lines whose `majmin` fails to parse
+/// are skipped, because none of the rules can be evaluated for them.
 ///
-/// 1. ベース型が `/proc/filesystems` で nodev でなければマークする。btrfs のように
-///    匿名デバイスを使う実ディスク上のファイルシステムがこれで残る。
-/// 2. メジャー番号が 0 でなければマークする。`fuse.ntfs-3g` のようにベース型が
-///    nodev でも実ブロックデバイスの裏付けがあるものがこれで残る。
-/// 3. `/` を支えるファイルシステムは、`majmin` が解析できている限り必ずマークする。
-///    コンテナや Live ISO で `/` が overlay の場合に fanotify が丸ごと無効化されるのを防ぐ。
+/// 1. Mark if the base type is not nodev in `/proc/filesystems`. This keeps file systems on
+///    real disks that use anonymous devices, such as btrfs.
+/// 2. Mark if the major number is not 0. This keeps file systems whose base type is nodev but
+///    that are backed by a real block device, such as `fuse.ntfs-3g`.
+/// 3. The file system backing `/` is always marked as long as its `majmin` parses. This keeps
+///    fanotify from being disabled entirely when `/` is an overlay, as in containers or live
+///    ISOs.
 pub(super) fn select_mark_targets(mounts: &[MountInfo], nodev: &NodevSet) -> Vec<MarkTarget> {
     let mut targets = Vec::new();
 
@@ -258,28 +260,28 @@ mod tests {
 
     #[test]
     fn paths_without_backslash_are_returned_unchanged() {
-        let path = Path::new("/media/user/ボリューム");
+        let path = Path::new("/media/user/Données");
         assert_eq!(decode_mount_path(path), path);
     }
 
     #[test]
     fn incomplete_or_invalid_escapes_are_left_alone() {
-        // 末尾が 4 バイトに満たない
+        // Fewer than 4 bytes left at the end
         assert_eq!(
             decode_mount_path(Path::new("/mnt/a\\04")),
             Path::new("/mnt/a\\04")
         );
-        // 8 進数でない
+        // Not octal
         assert_eq!(
             decode_mount_path(Path::new("/mnt/a\\x41")),
             Path::new("/mnt/a\\x41")
         );
-        // 8 と 9 は 8 進数の桁ではない
+        // 8 and 9 are not octal digits
         assert_eq!(
             decode_mount_path(Path::new("/mnt/a\\089")),
             Path::new("/mnt/a\\089")
         );
-        // 0o400 以上は 1 バイトに収まらないので非エスケープ扱い
+        // 0o400 and above do not fit in one byte, so they are not treated as escapes
         assert_eq!(
             decode_mount_path(Path::new("/mnt/a\\777")),
             Path::new("/mnt/a\\777")
@@ -288,7 +290,7 @@ mod tests {
             decode_mount_path(Path::new("/mnt/a\\400")),
             Path::new("/mnt/a\\400")
         );
-        // 0o377 は境界の内側
+        // 0o377 is just inside the bound
         assert_eq!(
             decode_mount_path(Path::new("/mnt/a\\377"))
                 .as_os_str()
@@ -309,15 +311,15 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        // 不正な UTF-8 バイト 0xFF を含み、かつエスケープも含むパス
+        // Path containing the invalid UTF-8 byte 0xFF as well as an escape
         let raw = OsString::from_vec(b"/mnt/\xff\\040x".to_vec());
         let decoded = decode_mount_path(Path::new(&raw));
         let expected = OsString::from_vec(b"/mnt/\xff x".to_vec());
         assert_eq!(decoded.as_os_str(), expected.as_os_str());
     }
 
-    /// 実機から採取した mountinfo。ext4 ルート、EFI、外付け NTFS、snap の
-    /// squashfs、CIFS、FUSE、疑似ファイルシステムを含む。
+    /// mountinfo captured from a real machine. Includes an ext4 root, EFI, an external NTFS
+    /// drive, snap squashfs, CIFS, FUSE and pseudo file systems.
     const REAL_MOUNTINFO: &str = "\
 24 30 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw
 25 30 0:23 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw
@@ -328,9 +330,9 @@ mod tests {
 110 30 259:1 / /boot/efi rw,relatime shared:38 - vfat /dev/nvme0n1p1 rw,fmask=0077,dmask=0077
 1038 30 0:52 / /nas/shared rw,relatime shared:544 - cifs //server/shared rw,vers=3.1.1,username=user
 1212 1125 0:57 / /run/user/1000/gvfs rw,nosuid,nodev,relatime shared:657 - fuse.gvfsd-fuse gvfsd-fuse rw,user_id=1000
-1637 30 8:2 / /media/user/ボリューム rw,nosuid,nodev,relatime shared:818 - ntfs3 /dev/sda2 rw,uid=1000,windows_names";
+1637 30 8:2 / /media/user/Données rw,nosuid,nodev,relatime shared:818 - ntfs3 /dev/sda2 rw,uid=1000,windows_names";
 
-    /// 実機の /proc/filesystems から採取した抜粋。
+    /// Excerpt captured from /proc/filesystems on a real machine.
     const REAL_FILESYSTEMS: &str = "\
 nodev\tsysfs
 nodev\tproc
@@ -384,8 +386,8 @@ nodev\tecryptfs
 
     #[test]
     fn non_nodev_first_field_is_not_registered_as_nodev() {
-        // 第 1 フィールドが "nodev" 以外の 2 要素行は nodev として登録されない。
-        // `Some(_)` への変異では通ってしまうが、本来の実装は落ちるはず。
+        // A two-field line whose first field is not "nodev" is not registered as nodev.
+        // A mutation to `Some(_)` would pass this, but the real implementation should fail it.
         let nodev = NodevSet::parse("ext4\tsomething");
         assert!(!nodev.contains("something"));
         assert!(nodev.0.is_empty());
@@ -402,14 +404,14 @@ nodev\tecryptfs
                 "/snap/bare/5",
                 "/snap/core24/1643",
                 "/boot/efi",
-                "/media/user/ボリューム",
+                "/media/user/Données",
             ]
         );
     }
 
     #[test]
     fn root_is_marked_even_when_its_filesystem_is_excluded() {
-        // コンテナや Live ISO のように / が overlay の構成
+        // A configuration where / is an overlay, as in containers or live ISOs
         let text = "\
 1 0 0:31 / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/a,upperdir=/b
 2 1 0:25 / /run rw,nosuid shared:5 - tmpfs tmpfs rw,mode=755";
@@ -438,9 +440,9 @@ nodev\tecryptfs
 
     #[test]
     fn btrfs_subvolumes_each_produce_a_target() {
-        // btrfs はサブボリュームごとに独立した匿名デバイス（`0:xx`）を持つため、
-        // 同じ物理ディスクを裏付けに持っていても expected_dev はサブボリュームごとに
-        // 異なる。下の assert_ne! はそれを確認している。
+        // btrfs gives each subvolume its own anonymous device (`0:xx`), so expected_dev differs
+        // per subvolume even when they are backed by the same physical disk. The assert_ne!
+        // below checks that.
         let text = "\
 1 0 0:40 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,subvol=/@
 2 0 0:41 /@home /home rw,relatime shared:2 - btrfs /dev/nvme0n1p2 rw,subvol=/@home";
@@ -476,8 +478,8 @@ nodev\tecryptfs
 
     #[test]
     fn base_fs_type_splits_on_the_first_dot_of_multiple() {
-        // サブタイプ自体がドットを含む場合でも、ベース型は先頭側で切り出す。
-        // `rsplit_once` への変異ではここが "fuse.org.example" になり、この assert が落ちる。
+        // Even when the subtype itself contains dots, the base type is cut at the first one.
+        // A mutation to `rsplit_once` would give "fuse.org.example" here and fail this assert.
         assert_eq!(base_fs_type("fuse.org.example.foo"), "fuse");
     }
 

@@ -1,25 +1,26 @@
 #![forbid(unsafe_code)]
 
-//! 二重起動ガード。
+//! Guard against running twice.
 //!
-//! 状態の保存は「`state` / `exes` / `maps` / `exe_maps` / `model_state` を全部
-//! DELETE してから書き直す」一括トランザクション（`repo.rs`）で、追記やマージは
-//! しない。だから同じ状態 DB を使うインスタンスが二つ動くと、後から保存した
-//! 側の学習結果だけで残り、もう一方が覚えた分は黙って消える。
+//! Saving the state is a single transaction that "DELETEs all of `state` / `exes` / `maps` /
+//! `exe_maps` / `model_state` and then writes them back" (`repo.rs`); it does not append or
+//! merge. So if two instances run against the same state DB, only the learned state of
+//! whichever saved last survives, and what the other one learned silently disappears.
 //!
-//! 以前はこれを止めるものが何も無かった（リポジトリに flock も pidfile も
-//! 無い）。status ソケットは bind に失敗しても warn を出すだけで動き続けるし、
-//! busy_timeout も設定されていない。ここで止める。
+//! Nothing used to stop this (the repository has neither flock nor a pidfile). The status
+//! socket only logs a warning and keeps running if bind fails, and busy_timeout is not set
+//! either. This is where it is stopped.
 //!
-//! # なぜ flock か
+//! # Why flock
 //!
-//! `flock(2)` は開いたファイル記述子に紐くロックで、プロセスが死ぬ（fd が
-//! 閉じる）だけで解放される。pidfile のように「死体が残る」ことが無い。
-//! `LOCK_NB` を付けるのは、先客がいるときに待たずに即座に諦ませるため。
-//! 待たされると、systemd の再起動が固まるようなことになる。
+//! `flock(2)` is a lock tied to an open file descriptor, and it is released just by the
+//! process dying (the fd closing). Unlike a pidfile, nothing "dead is left behind".
+//! `LOCK_NB` is used so that, when an earlier instance holds the lock, the newcomer gives up
+//! immediately instead of waiting. Being made to wait leads to things like a systemd restart
+//! hanging.
 //!
-//! 状態 DB とは**別の**ファイルに取る。DB 本体にロックを掛けると、SQLite 側の
-//! ロックと混ざって何が起きたか分からなくなる。
+//! The lock is taken on a file **separate** from the state DB. Locking the DB itself would
+//! get mixed up with SQLite's own locking, and it would be impossible to tell what happened.
 
 use crate::error::Error;
 use nix::fcntl::{Flock, FlockArg};
@@ -27,33 +28,33 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// ロックの名前。状態 DB と同じディレクトリに置く。
+/// Name of the lock. It is placed in the same directory as the state DB.
 const LOCK_FILE_NAME: &str = "preload-ng.lock";
 
-/// 状態 DB を単一インスタンスに限定するロック。
+/// A lock that restricts the state DB to a single instance.
 ///
-/// 生きているあいだロックを握る。`Drop` で fd が閉じれば解放されるので、
-/// クラッシュしてもロックは残らない。
+/// Holds the lock while alive. It is released when `Drop` closes the fd, so the lock is not
+/// left behind even after a crash.
 #[derive(Debug)]
 pub struct InstanceLock {
-    /// 読まれることはなく、**生きていることが仕事** のフィールド。
-    /// fd が開いているあいだだけ flock が保持され、`Drop` で閉じて解放する。
+    /// Never read; a field whose **job is to be alive**.
+    /// The flock is held only while the fd is open, and `Drop` closes and releases it.
     _flock: Flock<File>,
     path: PathBuf,
 }
 
 impl InstanceLock {
-    /// 状態 DB に対応するロックを取り、取れなければ `Error::AlreadyRunning`。
+    /// Take the lock for the state DB, or `Error::AlreadyRunning` if it cannot be taken.
     ///
-    /// `state_path` は DB のパスそのもの。ロックは同じディレクトリの
-    /// `preload-ng.lock` に置く。
+    /// `state_path` is the path of the DB itself. The lock goes in `preload-ng.lock` in the
+    /// same directory.
     pub fn acquire(state_path: &Path) -> Result<Self, Error> {
         let path = lock_path(state_path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // ここで `truncate(true)` を付けると、ロックを握る前に先手の pid を
-        // 消してしまう。切り詰めるのはロックを取った後の `write_pid` だけ。
+        // Adding `truncate(true)` here would erase the earlier holder's pid before the lock
+        // is held. Only `write_pid`, after the lock is taken, truncates.
         #[allow(clippy::suspicious_open_options)]
         let file = OpenOptions::new()
             .read(true)
@@ -68,8 +69,8 @@ impl InstanceLock {
             }
             Err((_, err)) => return Err(Error::Io(err.into())),
         };
-        // 中身は診断専用。`ps` を叩かずに「誰が握っているか」が見えるようにする。
-        // 書けないからといって起動を止めはしない。
+        // The contents are for diagnostics only, so "who holds it" is visible without
+        // running `ps`. Failing to write does not stop startup.
         let _ = Self::write_pid(&mut flock);
         Ok(Self {
             _flock: flock,
@@ -77,7 +78,7 @@ impl InstanceLock {
         })
     }
 
-    /// ロックファイルの場所。
+    /// Location of the lock file.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -90,12 +91,12 @@ impl InstanceLock {
     }
 }
 
-/// 状態 DB のパスからロックファイルのパスを組み立てる。
+/// Build the lock file path from the state DB path.
 pub fn lock_path(state_path: &Path) -> PathBuf {
     state_path.with_file_name(LOCK_FILE_NAME)
 }
 
-/// ロックファイルに書いてあった pid。読めなければ "pid unknown"。
+/// The pid written in the lock file. "pid unknown" if it cannot be read.
 fn holder_pid(path: &Path) -> String {
     match std::fs::read_to_string(path) {
         Ok(text) => match text.trim().parse::<u32>() {
@@ -128,10 +129,10 @@ mod tests {
         assert!(text.contains("state database"), "{text}");
         assert!(
             text.contains(&format!("pid {}", std::process::id())),
-            "先手の pid が書いてある: {text}"
+            "the earlier holder's pid is written: {text}"
         );
 
-        // 握っているほうが死ぬと、次は通る。死体として残らないこと。
+        // Once the holder dies, the next one gets through. It must not remain as a dead lock.
         drop(first);
         let again = InstanceLock::acquire(&state).expect("the lock is released on drop");
         assert_eq!(again.path(), lock_path(&state));

@@ -1,41 +1,48 @@
 #![forbid(unsafe_code)]
 
-//! prefetch の的中率を測る。
+//! Measures the prefetch hit rate.
 //!
-//! preload-ng の存在意義は「次に使われるファイルを先に温める」ことだが、温めた
-//! ものが実際に使われたかを測る手段がこれまで無かった。速くなったかどうかを
-//! 言えないままモデルを変更しても、良し悪しの判定は推測にしかならない。
+//! preload-ng exists to "warm the files that will be used next, ahead of
+//! time", but until now there was no way to measure whether what was warmed
+//! was actually used. Changing the model without being able to say whether it
+//! got faster leaves any judgment of better or worse to guesswork.
 //!
-//! # 測り方
+//! # How it is measured
 //!
-//! fanotify が `FAN_OPEN` を拾っているので「実際に開かれたファイル」は既に観測
-//! できている。これを prefetch 済み集合と突き合わせる。
+//! fanotify picks up `FAN_OPEN`, so "files actually opened" are already
+//! observed. They are matched against the set of prefetched paths.
 //!
-//! - tick *t* で prefetch したパス集合を **P(t)**。
-//! - tick *t+1* から *t+W* までに開かれたパス集合を **O**（`W` = [`Config::horizon`]）。
-//! - **precision** = |P(t) ∩ O| / |P(t)| — 温めたもののうち使われた割合。
-//! - **recall** = 適格な open のうち、直前 `W` tick 以内に温められていたものの割合。
+//! - **P(t)** is the set of paths prefetched in tick *t*.
+//! - **O** is the set of paths opened from tick *t+1* through *t+W* (`W` = [`Config::horizon`]).
+//! - **precision** = |P(t) ∩ O| / |P(t)|, the fraction of what was warmed that was used.
+//! - **recall** = the fraction of eligible opens that had been warmed within
+//!   the preceding `W` ticks.
 //!
-//! # 集計はすべて「窓」であって累計ではない
+//! # All aggregates are over a "window", not cumulative
 //!
-//! [`Config::history`] ぶんの tick を环形に保持し、[`AccuracyView`] の数値はすべて
-//! **その窓の合計**から作る。生涯累計ではない。デーモンを再起動すれば窓は空から
-//! 始まり、窓より長く寝かせた値は消える。窓の秒数は `window_ticks × cycle`
-//! （`cycle` は [`StatusSnapshot::cycle`] 側に出る）。既定は history = 120 tick、
-//! cycle = 20 s なら **40 分窓**。
+//! [`Config::history`] ticks are kept in a ring, and every number in
+//! [`AccuracyView`] is built from **the sum over that window**, not a lifetime
+//! total. Restarting the daemon starts the window empty, and values older than
+//! the window disappear. The window length in seconds is
+//! `window_ticks × cycle` (`cycle` is exposed in [`StatusSnapshot::cycle`]).
+//! With the defaults, history = 120 ticks and cycle = 20 s, that is a
+//! **40-minute window**.
 //!
 //! [`StatusSnapshot::cycle`]: crate::status::StatusSnapshot::cycle
 //!
-//! recall の分母を「適格な open」に絞るのは、`/proc` の読み取りや設定ファイルなど
-//! そもそも prefetch 対象にならないものを含めると分母が構造的に膨らみ、指標が
-//! 動かなくなるため。適格性の判定は呼び出し側（`AdmissionPolicy` を持つ層）が行う。
+//! The recall denominator is narrowed to "eligible opens" because including
+//! things that are never prefetch targets in the first place, such as reads of
+//! `/proc` and config files, inflates the denominator structurally and keeps
+//! the metric from moving. Eligibility is decided by the caller (the layer
+//! that holds the `AdmissionPolicy`).
 //!
-//! # 二つの数の位相差
+//! # Phase difference between the two numbers
 //!
-//! precision は「窓を抜けたバッチ」から集計するので `W` tick 遅れて確定する。
-//! recall は open を観測した時点で即座に増える。同じ tick の両者は同じ瞬間を
-//! 指していない。傾向を見る分には支障ないが、単一 tick の値を突き合わせて
-//! 整合を論じることはできない。
+//! Precision is aggregated from "batches that have left the window", so it is
+//! settled `W` ticks late. Recall increases immediately when an open is
+//! observed. The two values for the same tick do not refer to the same
+//! moment. This is fine for watching trends, but single-tick values cannot be
+//! compared against each other to argue consistency.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -43,15 +50,16 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
-/// [`AccuracyTracker`] の設定。
+/// Configuration of [`AccuracyTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    /// prefetch したものが「使われた」と認める猶予（tick 数）。
+    /// Grace period (in ticks) within which a prefetch counts as "used".
     ///
-    /// 長すぎると「10 分前に温めたものが今使われた」まで的中に数え、精度が実態より
-    /// 甘く出る。短すぎると正しい先読みを取りこぼす。
+    /// Too long, and even "something warmed 10 minutes ago was used now" counts
+    /// as a hit, making precision look better than it is. Too short, and
+    /// correct read-ahead is missed.
     pub horizon: usize,
-    /// ローリング集計に使う tick 数。
+    /// Number of ticks used for rolling aggregation.
     pub history: usize,
 }
 
@@ -64,142 +72,161 @@ impl Default for Config {
     }
 }
 
-/// 精度計測へ渡す「この tick でこのパスをどう扱ったか」1 件。
+/// One record passed to accuracy measurement: "how this path was handled in
+/// this tick".
 ///
-/// **計画した量と実際に読んだ量を分ける**のが要点。実行器は `mincore` で既に
-/// ページキャッシュに載っているページを飛ばすので、計画長と実読みちは通常まったく
-/// 違う値になる。計画長だけ渡していた旧版は、何も読んでいない tick でも
-/// 「読んだのに使わなかったバイト」を計上し、実測比 1,860 倍の過大報告になっていた
-/// （名目 wasted 31.16 GB / 実 disk read 7.2 MiB）。
+/// The key point is **separating the planned amount from the amount actually
+/// read**. The executor skips pages already in the page cache with `mincore`,
+/// so the plan length and the actual reads are usually completely different
+/// values. The old version, which passed only the plan length, counted "bytes
+/// read but not used" even in ticks that read nothing, over-reporting by
+/// 1,860x relative to measurement (nominal wasted 31.16 GB / actual disk read
+/// 7.2 MiB).
 #[derive(Debug, Clone)]
 pub struct PrefetchRecord {
     pub path: Arc<Path>,
-    /// 計画に入っていたバイト数（`map.length` の合計）。
+    /// Bytes that were in the plan (sum of `map.length`).
     pub planned_bytes: u64,
-    /// 実際にディスクから引いたバイト数。0 なら 1 バイトも読んでいない。
+    /// Bytes actually read from disk. 0 means not a single byte was read.
     pub fetched_bytes: u64,
 }
 
-/// 外へ出す集計結果。
+/// The aggregate result exposed to the outside.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccuracyView {
-    /// 計測が成立しているか。
+    /// Whether measurement is possible.
     ///
-    /// fanotify が使えない環境では open を観測できず、分子が常に 0 になる。これを
-    /// 「精度 0%」として表示すると、測れないことと当たっていないことの区別が
-    /// つかなくなる。消費側はこのフラグが `false` のとき「測定不能」と出すこと。
+    /// Where fanotify is unavailable, opens cannot be observed and the
+    /// numerator is always 0. Showing that as "0% accuracy" makes it impossible
+    /// to tell not being able to measure from not hitting. Consumers should
+    /// show "not measurable" when this flag is `false`.
     pub available: bool,
-    /// 直近 `history` tick の precision。`available` が false のときは 0。
+    /// Precision over the last `history` ticks. 0 when `available` is false.
     pub precision: f32,
-    /// 直近 `history` tick の recall。
+    /// Recall over the last `history` ticks.
     ///
-    /// # この分子にはページキャッシュの功績が含まれる
+    /// # This numerator includes the page cache's contribution
     ///
-    /// 「開かれた時点で既に常駐していた」パス（プランナが温める必要なしと判断して
-    /// 計画から外したもの）も当たりに数える。実測（40 分窓）では適格 open 18,053 件
-    /// のうち covered 6,264 件、その **82%（4,588 件）が常駐救済**で、
-    /// **計画由来は 1,676 件（適格 open の 9.3%）** だけだった。
+    /// Paths that were "already resident when opened" (ones the planner judged
+    /// did not need warming and left out of the plan) also count as hits. In
+    /// measurements (40-minute window), of 18,053 eligible opens, 6,264 were
+    /// covered, **82% of them (4,588) rescued by residency**, and **only 1,676
+    /// (9.3% of eligible opens) came from the plan**.
     ///
-    /// デーモン自身の働きを知りたいときは
-    /// [`recall_plan_attributed`](Self::recall_plan_attributed) を使うこと。
-    /// この欄の意味は互換のため変えない。
+    /// To see the daemon's own contribution, use
+    /// [`recall_plan_attributed`](Self::recall_plan_attributed). The meaning of
+    /// this field is kept unchanged for compatibility.
     pub recall: f32,
-    /// [`recall`](Self::recall) と同じ値。**「総当たり」の recall であること**を
-    /// 名前で分かるようにするための別名。
+    /// The same value as [`recall`](Self::recall). An alias whose name makes it
+    /// clear that **this is the "all hits" recall**.
     pub recall_total: f32,
-    /// 適格 open のうち、**実際に prefetch を発行したパス**が的中した割合。
+    /// Fraction of eligible opens hit by **paths for which a prefetch was actually issued**.
     ///
-    /// 分子は [`plan_attributed_opens`](Self::plan_attributed_opens)、分母は
-    /// [`eligible_opens`](Self::eligible_opens)。常駐と分かって計画から外したパスは
-    /// 入れない（温めていないものを「温めて当たった」とは数えない）。
+    /// The numerator is [`plan_attributed_opens`](Self::plan_attributed_opens)
+    /// and the denominator is [`eligible_opens`](Self::eligible_opens). Paths
+    /// left out of the plan because they were known to be resident are not
+    /// included (what was not warmed is not counted as "warmed and hit").
     pub recall_plan_attributed: f32,
-    /// [`recall_plan_attributed`](Self::recall_plan_attributed) の分子（生件数）。
+    /// Numerator of [`recall_plan_attributed`](Self::recall_plan_attributed) (raw count).
     pub plan_attributed_opens: u64,
-    /// 温めていないのに「開いた時点で既に載っていた」ために当たりに数えた適格 open。
+    /// Eligible opens counted as hits because, although not warmed, they were
+    /// "already loaded when opened".
     ///
-    /// [`recall`](Self::recall) と
-    /// [`recall_plan_attributed`](Self::recall_plan_attributed) の差。これが大きい
-    /// ほど、recall の大半はページキャッシュ（＝カーネルの LRU）が既に提供している
-    /// 分で、プリフェッチの寄与ではない。
+    /// The difference between [`recall`](Self::recall) and
+    /// [`recall_plan_attributed`](Self::recall_plan_attributed). The larger it
+    /// is, the more of recall is what the page cache (= the kernel's LRU)
+    /// already provides, not the contribution of prefetching.
     pub resident_only_opens: u64,
     pub hits: u64,
     pub prefetched: u64,
     pub covered_opens: u64,
     pub eligible_opens: u64,
-    /// 適格 open のうち、**実行形式の open に限った** recall。
+    /// Recall over eligible opens, **restricted to opens of executable formats**.
     ///
-    /// open されただけのファイルは実行形式（ELF、PE/DOS、`.jar`、`.asar`）しか
-    /// 学習しない（`observation::executable`）ので、[`recall`](Self::recall) の分母
-    /// には、学習の対象にならないデータファイルの open が「外れ」として入っている。
-    /// こちらはモデルが当てに行く範囲での的中率。マップされて学習された実行形式
-    /// 以外の資源（フォントなど）は入らない。
+    /// Files that are merely opened are learned only if they are executable
+    /// formats (ELF, PE/DOS, `.jar`, `.asar`) (`observation::executable`), so
+    /// the denominator of [`recall`](Self::recall) includes, as "misses", opens
+    /// of data files that are never learned. This is the hit rate within the
+    /// range the model tries to hit. Non-executable resources that are mapped
+    /// and learned (fonts and the like) are not included.
     pub recall_executable: f32,
-    /// [`recall_executable`](Self::recall_executable) の分母（適格な実行形式の open）。
+    /// Denominator of [`recall_executable`](Self::recall_executable) (eligible
+    /// opens of executable formats).
     pub executable_opens: u64,
-    /// [`recall_executable`](Self::recall_executable) の分子。
+    /// Numerator of [`recall_executable`](Self::recall_executable).
     pub executable_covered_opens: u64,
-    /// prefetch が実際に I/O を行っているか。
+    /// Whether prefetch actually performs I/O.
     ///
-    /// `--no-prefetch` や `prefetch_concurrency = 0` では [`NoopPrefetcher`] が
-    /// 選ばれ、計画は立つが 1 バイトも読まない。このとき precision / recall は
-    /// 「もし prefetch していたら当たっていたか」という有用な仮定の値だが、
-    /// [`wasted_bytes`] は違う。読んでいないものを「無駄に読んだ」と報告するのは
-    /// 端的に誤りなので、この旗が false のとき `wasted_bytes` は 0 に保たれる。
+    /// With `--no-prefetch` or `prefetch_concurrency = 0`, [`NoopPrefetcher`]
+    /// is selected, which plans but reads not a single byte. Precision /
+    /// recall are then useful hypothetical values, "would it have hit had it
+    /// prefetched", but [`wasted_bytes`] is not. Reporting what was not read as
+    /// "read in vain" is plainly wrong, so while this flag is false
+    /// `wasted_bytes` is kept at 0.
     ///
     /// [`NoopPrefetcher`]: crate::prefetch::NoopPrefetcher
     /// [`wasted_bytes`]: Self::wasted_bytes
     pub io_performed: bool,
-    /// **計画長ベース**の、使われなかったバイト数の推定。
+    /// Estimate of unused bytes, **based on plan length**.
     ///
-    /// 直前の tick でも計画に入っていたパスは、`mincore` により再読み込みが
-    /// 起きないので加算しない。同じファイルを毎 tick 計画に入れ続けても
-    /// I/O コストは 1 回分でしかないため。
+    /// Paths that were also in the plan on the previous tick are not added,
+    /// since `mincore` prevents them from being read again. Keeping the same
+    /// file in the plan every tick costs only one read's worth of I/O.
     ///
-    /// [`io_performed`](Self::io_performed) が false の間は常に 0。
+    /// Always 0 while [`io_performed`](Self::io_performed) is false.
     ///
-    /// # この数は「読んだ量」ではない（過大に読むこと）
+    /// # This number is not "the amount read" (it overstates)
     ///
-    /// 計画に入れた長さ（`map.length`）を積んでいるので、**実際に読まれたかどうかが
-    /// 反映されない**。プランナは常駐状況を見ずに予算を配るので、計画の大半は
-    /// `mincore` でスキップされる。実測（40 分窓）ではこの欄が 31.16 GB、同じ窓の
-    /// 実 disk read（[`fetched_bytes`](Self::fetched_bytes)）が 7.2 MiB で、
-    /// **約 1,860 倍**の差がついた。
+    /// It accumulates the planned length (`map.length`), so **whether the data
+    /// was actually read is not reflected**. The planner allocates the budget
+    /// without looking at residency, so most of the plan is skipped by
+    /// `mincore`. In measurements (40-minute window) this field was 31.16 GB
+    /// while the actual disk read in the same window
+    /// ([`fetched_bytes`](Self::fetched_bytes)) was 7.2 MiB, a difference of
+    /// **about 1,860x**.
     ///
-    /// 実 I/O ベースの無駄が欲しいときは [`wasted_fetched_bytes`](Self::wasted_fetched_bytes)
-    /// を使うこと。この欄は既存消費者（TUI・status ソケット）との互換のために
-    /// 意味を変えずに残してある。
+    /// For waste based on real I/O, use
+    /// [`wasted_fetched_bytes`](Self::wasted_fetched_bytes). This field is kept
+    /// with unchanged meaning for compatibility with existing consumers (the
+    /// TUI and the status socket).
     pub wasted_bytes: u64,
-    /// 窓内で**実際にディスクから引いた**バイト数の合計。
+    /// Total bytes **actually read from disk** within the window.
     ///
-    /// `mincore` でスキップされた分は入らない。`wasted_fetched_bytes` の分母に
-    /// 相当する。「温めた実体量」の唯一の正直な数。
+    /// What `mincore` skipped is not included. Corresponds to the denominator
+    /// of `wasted_fetched_bytes`. The only honest number for "the real amount
+    /// warmed".
     pub fetched_bytes: u64,
-    /// 実際に引いたバイトのうち、猶予窓までに一度も開かれなかったもの。
+    /// Of the bytes actually read, those never opened before the grace window ended.
     ///
-    /// [`wasted_bytes`](Self::wasted_bytes) の実測版。計画しただけで 1 バイトも
-    /// 読んでいないパスは 0 に寄るので、「無駄に見える量」と「実際に捨てた I/O」が
-    /// 切り離される。
+    /// The measured version of [`wasted_bytes`](Self::wasted_bytes). Paths that
+    /// were only planned and read not a single byte contribute about 0, so "the
+    /// amount that looks wasted" is separated from "the I/O actually thrown
+    /// away".
     pub wasted_fetched_bytes: u64,
-    /// 窓内で計画に入れたバイト数の合計（[`wasted_bytes`](Self::wasted_bytes) の
-    /// 分母に相当するが、的中した分も含む）。
+    /// Total bytes put in the plan within the window (corresponds to the
+    /// denominator of [`wasted_bytes`](Self::wasted_bytes), but also includes
+    /// what hit).
     ///
-    /// `wasted_bytes / planned_bytes` が「計画のうち捨てられた割合」の概算になる。
+    /// `wasted_bytes / planned_bytes` approximates "the fraction of the plan thrown away".
     pub planned_bytes: u64,
-    /// 数値がカバーしている tick 数（[`Config::history`] の設定値）。
+    /// Number of ticks the numbers cover (the configured [`Config::history`]).
     ///
-    /// **生涯累計ではなくこの窓の合計**であることの明示。秒換算は
-    /// `window_ticks × cycle`（`cycle` は status スナップショットの側に出る）。
-    /// 起動直後など窓が埋まりきっていない期間は、実際の観測 tick 数がこれより少ない。
+    /// Makes explicit that this is **the sum over this window, not a lifetime
+    /// total**. In seconds it is `window_ticks × cycle` (`cycle` is exposed in
+    /// the status snapshot). While the window is not yet full, such as right
+    /// after startup, the number of ticks actually observed is smaller than
+    /// this.
     pub window_ticks: usize,
-    /// tick ごとの precision。TUI のスパークライン用に古い順で並ぶ。
+    /// Precision per tick. Oldest first, for the TUI sparkline.
     pub precision_history: Vec<f32>,
-    /// 温められなかった open のうち、回数の多いものから数件。
+    /// A few of the most frequent opens that were not warmed.
     ///
-    /// recall が低いとき、**分母の中身を見ずに改善はできない**。開かれているのが
-    /// ログやキャッシュの一時ファイルなら、それは prefetch が取り逃しているので
-    /// はなく、そもそも prefetch の対象になりようがない。追いかける価値のある
-    /// 取りこぼしと、metric の雑音とを見分けるための欄。
+    /// When recall is low, **it cannot be improved without looking at what is
+    /// in the denominator**. If what is being opened is logs or temporary cache
+    /// files, prefetch is not missing them; they could never be prefetch
+    /// targets in the first place. This field separates misses worth chasing
+    /// from metric noise.
     pub top_uncovered: Vec<(std::path::PathBuf, u64)>,
 }
 
@@ -232,17 +259,18 @@ impl Default for AccuracyView {
     }
 }
 
-/// tick で観測された 1 件の open。
+/// One open observed in a tick.
 #[derive(Debug, Clone)]
 pub struct ObservedOpen {
     pub path: Arc<Path>,
-    /// prefetch 対象になりうるか（`AdmissionPolicy::allow_map`）。
+    /// Whether it can be a prefetch target (`AdmissionPolicy::allow_map`).
     pub eligible: bool,
-    /// 開かれたファイルが実行形式か。[`AccuracyView::recall_executable`] の分母を決める。
+    /// Whether the opened file is an executable format. Decides the denominator
+    /// of [`AccuracyView::recall_executable`].
     pub executable: bool,
 }
 
-/// (パス, 適格か) から。実行形式かどうかは分からないので `false`。
+/// From (path, eligible). Whether it is an executable format is unknown, so `false`.
 impl From<(Arc<Path>, bool)> for ObservedOpen {
     fn from((path, eligible): (Arc<Path>, bool)) -> Self {
         Self {
@@ -255,13 +283,13 @@ impl From<(Arc<Path>, bool)> for ObservedOpen {
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
-    /// 計画に入っていたバイト数。
+    /// Bytes that were in the plan.
     bytes: u64,
-    /// 実際にディスクから引いたバイト数。全ページ常駐なら 0。
+    /// Bytes actually read from disk. 0 if all pages were resident.
     fetched: u64,
-    /// このバッチで初めて計画に入ったか。実 I/O が発生したのはこれだけ。
+    /// Whether it entered the plan for the first time in this batch. Only these caused real I/O.
     fresh: bool,
-    /// 無駄バイトの計上対象か。prefetch が no-op のときは false。
+    /// Whether it counts toward wasted bytes. False when prefetch is a no-op.
     counts_io: bool,
     hit: bool,
 }
@@ -270,26 +298,28 @@ struct Entry {
 struct Batch {
     scan_id: u64,
     entries: FxHashMap<Arc<Path>, Entry>,
-    /// 既に常駐していたので計画から外したパス。
+    /// Paths left out of the plan because they were already resident.
     ///
-    /// recall の照合には使うが、precision の分母には**入れない**。温めていない
-    /// ものを「温めて当たった」と数えるのは誤りだが、「温め損ねた」と数えるのも
-    /// 同じくらい誤り。開かれた時点でページキャッシュに載っていたのだから、
-    /// 利用者から見た結果は当たりと変わらない。
+    /// Used for matching recall, but **not included** in the precision
+    /// denominator. Counting what was not warmed as "warmed and hit" is wrong,
+    /// but counting it as "failed to warm" is just as wrong. It was in the page
+    /// cache when opened, so from the user's point of view the result is no
+    /// different from a hit.
     resident: FxHashSet<Arc<Path>>,
 }
 
-/// 1 tick ぶんの recall 集計。
+/// Recall aggregates for one tick.
 ///
-/// `covered` は「開かれた時点で温かかった」適格 open 全部。`plan_attributed` は
-/// そのうち **実際に prefetch を発行した**パスが当たった分だけで、残りは
-/// 「温めていないが既に載っていた」（ページキャッシュの功績）。
+/// `covered` is every eligible open that "was warm when opened".
+/// `plan_attributed` is only the part of it hit by paths for which **a
+/// prefetch was actually issued**; the rest was "not warmed but already
+/// loaded" (the page cache's contribution).
 #[derive(Debug, Clone, Copy, Default)]
 struct Coverage {
     eligible: u64,
     covered: u64,
     plan_attributed: u64,
-    /// `eligible` のうち実行形式の open と、そのうち温かかったもの。
+    /// Opens of executable formats within `eligible`, and those of them that were warm.
     executable: u64,
     executable_covered: u64,
 }
@@ -298,40 +328,41 @@ struct Coverage {
 struct Outcome {
     hits: u64,
     prefetched: u64,
-    /// 計画長ベースの無駄（[`AccuracyView::wasted_bytes`]）。
+    /// Waste based on plan length ([`AccuracyView::wasted_bytes`]).
     wasted_bytes: u64,
     planned_bytes: u64,
     fetched_bytes: u64,
-    /// 実読みちベースの無駄（[`AccuracyView::wasted_fetched_bytes`]）。
+    /// Waste based on actual reads ([`AccuracyView::wasted_fetched_bytes`]).
     wasted_fetched_bytes: u64,
 }
 
 pub struct AccuracyTracker {
     config: Config,
-    /// まだ猶予期間内の prefetch バッチ。`scan_id` の昇順。
+    /// Prefetch batches still within the grace period. Ascending `scan_id`.
     live: VecDeque<Batch>,
-    /// 窓を抜けたバッチの集計（precision 用）。
+    /// Aggregates of batches that have left the window (for precision).
     outcomes: VecDeque<Outcome>,
-    /// tick ごとの recall の分子・分母（窓ぶんだけ保持）。
+    /// Recall numerator and denominator per tick (kept only for the window).
     coverage: VecDeque<Coverage>,
-    /// 直前のバッチに含まれていたパス。`fresh` 判定に使う。
+    /// Paths in the previous batch. Used to decide `fresh`.
     previous_paths: FxHashSet<Arc<Path>>,
     available: bool,
-    /// 一度でも実 I/O を行う prefetcher で記録したか。
+    /// Whether anything has ever been recorded with a prefetcher that performs real I/O.
     io_performed: bool,
-    /// 温まっていなかった適格 open の回数。パスごと。
+    /// Count of eligible opens that were not warm, per path.
     ///
-    /// 見かけたパスをすべて覚えると、ブラウザのキャッシュのように毎回名前が
-    /// 変わるものでいくらでも増える。上限に達したら新しいパスは足さず、既に
-    /// 数えているものだけ数え続ける。上位を知るのが目的なので、頻出するものは
-    /// 上限に達する前に入っている。
+    /// Remembering every path seen would grow without limit with things whose
+    /// names change every time, such as browser caches. Once the limit is
+    /// reached, new paths are not added, and only those already being counted
+    /// keep being counted. The goal is to know the top ones, and frequent ones
+    /// get in before the limit is reached.
     uncovered: FxHashMap<Arc<Path>, u64>,
 }
 
-/// [`AccuracyTracker::uncovered`] が覚えるパスの上限。
+/// Upper bound on the paths [`AccuracyTracker::uncovered`] remembers.
 const MAX_UNCOVERED_PATHS: usize = 4096;
 
-/// 報告する件数。
+/// Number of entries reported.
 const TOP_UNCOVERED: usize = 12;
 
 impl AccuracyTracker {
@@ -348,29 +379,31 @@ impl AccuracyTracker {
         }
     }
 
-    /// open を観測できる状態かどうかを設定する。
+    /// Sets whether opens can be observed.
     ///
-    /// fanotify が起動できたときだけ true。呼ばれないうちは false のままで、
-    /// [`AccuracyView::available`] も false になる。
+    /// True only when fanotify could be started. Until this is called it stays
+    /// false, and [`AccuracyView::available`] is false too.
     pub fn set_available(&mut self, available: bool) {
         self.available = available;
     }
 
-    /// tick で温めたものを記録する。
+    /// Records what was warmed in a tick.
     ///
-    /// 呼び出しは tick ごとに 1 回。`scan_id` は単調増加でなければならない。
+    /// Called once per tick. `scan_id` must be monotonically increasing.
     ///
-    /// `failed` には prefetch が失敗したパスを渡す。失敗したファイルは温まって
-    /// いないので、当たっても外れても判断材料にならない。分母に残すと、権限が
-    /// ないファイルが計画に居座るだけで precision が下がり続ける。
+    /// `failed` takes the paths whose prefetch failed. A failed file is not
+    /// warm, so whether it hits or misses tells nothing. Leaving it in the
+    /// denominator would keep lowering precision just because a file without
+    /// permission stays in the plan.
     ///
-    /// `io_performed` は prefetcher が実際にディスクを読むかどうか
-    /// （[`Prefetcher::performs_io`](crate::prefetch::Prefetcher::performs_io)）。
-    /// false の場合も予測の当否は記録するが、無駄バイトは計上しない。
+    /// `io_performed` is whether the prefetcher actually reads the disk
+    /// ([`Prefetcher::performs_io`](crate::prefetch::Prefetcher::performs_io)).
+    /// When false, prediction hits and misses are still recorded, but wasted
+    /// bytes are not counted.
     ///
-    /// `planned` の 1 件は「計画したバイト数」と「実際に読んだバイト数」を別に持つ
-    /// （[`PrefetchRecord`]）。計画長だけで埋めると、`mincore` でスキップされた分が
-    /// 実 I/O として数えられてしまう。
+    /// Each record in `planned` holds "bytes planned" and "bytes actually read"
+    /// separately ([`PrefetchRecord`]). Filling them from the plan length alone
+    /// would count what `mincore` skipped as real I/O.
     pub fn record_prefetch<I, R>(
         &mut self,
         scan_id: u64,
@@ -394,8 +427,8 @@ impl AccuracyTracker {
             }
             let fresh = !self.previous_paths.contains(&path);
             paths.insert(Arc::clone(&path));
-            // 同じファイルの別セグメントが複数入ることがある。バイト数は合算し、
-            // 的中判定はファイル単位にする（open はセグメントを区別しないため）。
+            // Several segments of the same file can be present. Bytes are summed,
+            // and hits are judged per file (opens do not distinguish segments).
             entries
                 .entry(path)
                 .and_modify(|e| {
@@ -406,7 +439,7 @@ impl AccuracyTracker {
                     bytes: record.planned_bytes,
                     fetched: record.fetched_bytes,
                     fresh,
-                    // I/O をしていないなら「引いたのに使わなかった」は成立しない。
+                    // Without I/O, "read but not used" cannot happen.
                     counts_io: io_performed,
                     hit: false,
                 });
@@ -421,10 +454,11 @@ impl AccuracyTracker {
         self.expire(scan_id);
     }
 
-    /// tick で観測された open を記録する。
+    /// Records the opens observed in a tick.
     ///
-    /// `opens` の各要素は [`ObservedOpen`]。(パス, そのパスが prefetch 対象になりうるか)
-    /// も渡せる（実行形式かどうかは不明として扱う）。
+    /// Each element of `opens` is an [`ObservedOpen`]. A (path, whether that
+    /// path can be a prefetch target) pair can also be passed (whether it is
+    /// an executable format is treated as unknown).
     pub fn record_opens<I>(&mut self, opens: I)
     where
         I: IntoIterator,
@@ -442,10 +476,11 @@ impl AccuracyTracker {
                 eligible: is_eligible,
                 executable: is_executable,
             } = open.into();
-            // 「温めて当たった」と「温めていないが載っていた」を分ける。従来は
-            // この 2 つを `found` 1 つに潰していたため、recall の分子の 82% が
-            // プリフェッチの功績なのかページキャッシュの功績なのかを区別できなかった
-            // （実測: covered 6,264 のうち計画由来 1,676）。
+            // Separate "warmed and hit" from "not warmed but loaded". These two
+            // used to be collapsed into a single `found`, so it was impossible
+            // to tell whether 82% of the recall numerator was due to prefetching
+            // or to the page cache (measured: 1,676 of 6,264 covered came from
+            // the plan).
             let mut planned_hit = false;
             let mut resident_hit = false;
             for batch in self.live.iter_mut() {
@@ -453,8 +488,9 @@ impl AccuracyTracker {
                     entry.hit = true;
                     planned_hit = true;
                 }
-                // 温めなかったが常駐は確認済み。開かれたときキャッシュに載って
-                // いたので、利用者から見た結果は当たりと同じ。
+                // Not warmed, but residency was confirmed. It was in the cache
+                // when opened, so from the user's point of view the result is the
+                // same as a hit.
                 if batch.resident.contains(&path) {
                     resident_hit = true;
                 }
@@ -493,13 +529,13 @@ impl AccuracyTracker {
         }
     }
 
-    /// 猶予を過ぎたバッチを集計へ移す。
+    /// Moves batches past the grace period into the aggregates.
     fn expire(&mut self, now: u64) {
         let horizon = self.config.horizon as u64;
         while let Some(front) = self.live.front() {
-            // `now - scan_id > horizon` で判定すると horizon=0 のとき当該 tick の
-            // バッチが即座に落ちる。それが正しい（猶予なし = その tick 内で
-            // 観測されたものだけを的中とする）。
+            // Judging by `now - scan_id > horizon` would drop that tick's batch
+            // immediately when horizon=0. That is correct (no grace = only what
+            // was observed within that tick counts as a hit).
             if now.saturating_sub(front.scan_id) <= horizon {
                 break;
             }
@@ -514,16 +550,17 @@ impl AccuracyTracker {
                     outcome.wasted_bytes = outcome.wasted_bytes.saturating_add(entry.bytes);
                 }
                 if !entry.counts_io {
-                    // prefetch が no-op のあいだは「読んだ」こと自体が成立しない。
+                    // While prefetch is a no-op, "read" itself cannot happen.
                     continue;
                 }
                 outcome.fetched_bytes = outcome.fetched_bytes.saturating_add(entry.fetched);
                 if entry.hit {
                     continue;
                 }
-                // 実読みちベースの無駄は `fresh` を見ない。前 tick も計画に
-                // 入っていたパスでも、ページが追い出されていれば本当に再読して
-                // いる。`fresh` は「計画長を二重計上しないための条件」でしかない。
+                // Waste based on actual reads ignores `fresh`. Even for a path that
+                // was also in the plan on the previous tick, if its pages were
+                // evicted it really is read again. `fresh` is only "the condition
+                // for not double counting the plan length".
                 outcome.wasted_fetched_bytes =
                     outcome.wasted_fetched_bytes.saturating_add(entry.fetched);
             }
@@ -571,7 +608,7 @@ impl AccuracyTracker {
             .iter()
             .map(|(path, count)| (path.to_path_buf(), *count))
             .collect();
-        // 回数の降順。同数はパス順にして、tick ごとに並びが揺れないようにする。
+        // Descending count. Ties go by path so the order does not vary per tick.
         top_uncovered.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         top_uncovered.truncate(TOP_UNCOVERED);
 
@@ -602,7 +639,7 @@ impl AccuracyTracker {
     }
 }
 
-/// テスト用: [`PrefetchRecord`] を短く作る。
+/// For tests: builds a [`PrefetchRecord`] concisely.
 #[cfg(test)]
 fn rec(path: &str, planned_bytes: u64, fetched_bytes: u64) -> PrefetchRecord {
     PrefetchRecord {
@@ -612,8 +649,9 @@ fn rec(path: &str, planned_bytes: u64, fetched_bytes: u64) -> PrefetchRecord {
     }
 }
 
-/// 0 除算を 0.0 に潰す。分母が 0 は「まだ測っていない」であって精度 0 ではないが、
-/// [`AccuracyView::prefetched`] を見れば区別できるので値としては 0.0 でよい。
+/// Collapses division by 0 to 0.0. A zero denominator means "not measured
+/// yet", not 0 accuracy, but [`AccuracyView::prefetched`] tells them apart, so
+/// 0.0 is fine as a value.
 fn ratio(numerator: u64, denominator: u64) -> f32 {
     if denominator == 0 {
         0.0
@@ -636,10 +674,10 @@ mod tests {
         t
     }
 
-    /// 失敗なし・実 I/O ありの通常経路。
+    /// The normal path: no failures, real I/O.
     ///
-    /// 計画長 == 実読みちとして渡す（この helper を使うテストは常駐スキップが
-    /// 主題ではないため）。
+    /// Passes plan length == actual reads (tests using this helper are not
+    /// about resident skipping).
     fn record<const N: usize>(
         t: &mut AccuracyTracker,
         scan_id: u64,
@@ -661,7 +699,7 @@ mod tests {
     #[test]
     fn view_is_unavailable_until_marked() {
         let t = AccuracyTracker::new(Config::default());
-        assert!(!t.view().available, "fanotify なしでは測定不能");
+        assert!(!t.view().available, "not measurable without fanotify");
     }
 
     #[test]
@@ -670,7 +708,7 @@ mod tests {
         record(&mut t, 1, [(p("/lib/a.so"), 100)]);
         t.record_opens([(p("/lib/a.so"), true)]);
 
-        // 窓を抜けさせる: scan_id 1 は now=4 で now-1=3 > horizon=2 となり expire。
+        // Push it out of the window: scan_id 1 at now=4 gives now-1=3 > horizon=2, so it expires.
         for scan in 2..=4 {
             record(&mut t, scan, []);
         }
@@ -689,20 +727,24 @@ mod tests {
         for scan in 2..=4 {
             record(&mut t, scan, []);
         }
-        // バッチ 1 は既に窓を抜けている。今さら開かれても的中にはならない。
+        // Batch 1 has already left the window. Being opened now does not make it a hit.
         t.record_opens([(p("/lib/a.so"), true)]);
 
         let v = t.view();
         assert_eq!(v.hits, 0);
         assert_eq!(v.prefetched, 1);
         assert_eq!(v.precision, 0.0);
-        assert_eq!(v.wasted_bytes, 100, "使われなかった分は無駄バイトに計上");
+        assert_eq!(
+            v.wasted_bytes, 100,
+            "what was not used counts as wasted bytes"
+        );
     }
 
     #[test]
     fn repeated_plan_entries_count_bytes_once() {
         let mut t = tracker(1, 100);
-        // 同じファイルを 3 tick 連続で計画に入れる。mincore により実 I/O は初回だけ。
+        // Put the same file in the plan for 3 consecutive ticks. With mincore,
+        // real I/O happens only the first time.
         record(&mut t, 1, [(p("/lib/a.so"), 100)]);
         record(&mut t, 2, [(p("/lib/a.so"), 100)]);
         record(&mut t, 3, [(p("/lib/a.so"), 100)]);
@@ -711,17 +753,18 @@ mod tests {
         }
 
         let v = t.view();
-        assert_eq!(v.prefetched, 3, "判断そのものは 3 回行われた");
+        assert_eq!(v.prefetched, 3, "the decision itself was made 3 times");
         assert_eq!(
             v.wasted_bytes, 100,
-            "ディスクから引いたのは初回の 1 回分だけ"
+            "only the first time was read from disk"
         );
     }
 
     #[test]
     fn multiple_segments_of_same_file_merge() {
         let mut t = tracker(1, 100);
-        // 同一ファイルの別セグメント。open はセグメントを区別しないので 1 件に畳む。
+        // Different segments of the same file. Opens do not distinguish
+        // segments, so they fold into one.
         record(&mut t, 1, [(p("/lib/a.so"), 100), (p("/lib/a.so"), 200)]);
         for scan in 2..=3 {
             record(&mut t, scan, []);
@@ -729,7 +772,7 @@ mod tests {
 
         let v = t.view();
         assert_eq!(v.prefetched, 1);
-        assert_eq!(v.wasted_bytes, 300, "バイト数は合算する");
+        assert_eq!(v.wasted_bytes, 300, "bytes are summed");
     }
 
     #[test]
@@ -737,10 +780,10 @@ mod tests {
         let mut t = tracker(3, 100);
         record(&mut t, 1, [(p("/lib/a.so"), 100)]);
         t.record_opens([
-            (p("/lib/a.so"), true),      // 適格・温まっていた
-            (p("/lib/b.so"), true),      // 適格・温まっていない
-            (p("/proc/meminfo"), false), // 不適格 → 分母に入れない
-            (p("/etc/hosts"), false),    // 不適格
+            (p("/lib/a.so"), true),      // eligible, warm
+            (p("/lib/b.so"), true),      // eligible, not warm
+            (p("/proc/meminfo"), false), // not eligible -> not in the denominator
+            (p("/etc/hosts"), false),    // not eligible
         ]);
 
         let v = t.view();
@@ -751,8 +794,9 @@ mod tests {
 
     #[test]
     fn recall_executable_counts_only_eligible_executable_opens() {
-        // open されただけのデータファイルは学習しないので、全 open の recall では
-        // 外れとして分母に入る。実行形式に限った recall はそれを除いて並べる。
+        // Data files that are merely opened are not learned, so in the recall
+        // over all opens they enter the denominator as misses. The recall
+        // restricted to executable formats leaves them out.
         let open = |path: &str, eligible, executable| ObservedOpen {
             path: p(path),
             eligible,
@@ -761,16 +805,19 @@ mod tests {
         let mut t = tracker(3, 100);
         record(&mut t, 1, [(p("/lib/a.so"), 100)]);
         t.record_opens([
-            open("/lib/a.so", true, true),          // 実行形式・温まっていた
-            open("/opt/app/Core.jar", true, true),  // 実行形式・温まっていない
-            open("/home/u/notes.txt", true, false), // データ → recall_executable の分母に入れない
-            open("/proc/x.so", false, true),        // 不適格 → どちらの分母にも入れない
+            open("/lib/a.so", true, true),          // executable, warm
+            open("/opt/app/Core.jar", true, true),  // executable, not warm
+            open("/home/u/notes.txt", true, false), // data -> excluded from recall_executable
+            open("/proc/x.so", false, true),        // not eligible -> in neither denominator
         ]);
 
         let v = t.view();
         assert_eq!((v.executable_covered_opens, v.executable_opens), (1, 2));
         assert_eq!(v.recall_executable, 0.5);
-        assert_eq!(v.eligible_opens, 3, "全 open の recall の定義は変えない");
+        assert_eq!(
+            v.eligible_opens, 3,
+            "the definition of recall over all opens is unchanged"
+        );
         assert!((v.recall - 1.0 / 3.0).abs() < 1e-6);
     }
 
@@ -785,12 +832,12 @@ mod tests {
         let v = t.view();
         assert!(
             v.precision_history.len() <= 3,
-            "precision の履歴は history 件に収まる: {}",
+            "the precision history fits in history entries: {}",
             v.precision_history.len()
         );
         assert!(
             v.eligible_opens <= 3,
-            "recall の窓も history 件に収まる: {}",
+            "the recall window also fits in history entries: {}",
             v.eligible_opens
         );
     }
@@ -799,7 +846,7 @@ mod tests {
     fn horizon_zero_expires_immediately_on_next_tick() {
         let mut t = tracker(0, 100);
         record(&mut t, 1, [(p("/lib/a.so"), 100)]);
-        // 同じ tick 内の open は的中。
+        // An open within the same tick is a hit.
         t.record_opens([(p("/lib/a.so"), true)]);
         record(&mut t, 2, []);
 
@@ -822,9 +869,10 @@ mod tests {
 
     #[test]
     fn no_io_backend_reports_zero_wasted_bytes() {
-        // `--no-prefetch` / `prefetch_concurrency = 0` では NoopPrefetcher が選ばれ、
-        // 計画は立つが 1 バイトも読まない。読んでいないものを「無駄に読んだ」と
-        // 報告するのは誤り。予測の当否は依然として有用なので記録は続ける。
+        // With `--no-prefetch` / `prefetch_concurrency = 0` NoopPrefetcher is
+        // selected, which plans but reads not a single byte. Reporting what was
+        // not read as "read in vain" is wrong. Prediction hits and misses are
+        // still useful, so recording continues.
         let mut t = tracker(0, 100);
         t.record_prefetch(
             1,
@@ -836,9 +884,15 @@ mod tests {
         t.record_prefetch(2, [], [], &FxHashSet::default(), false);
 
         let v = t.view();
-        assert!(!v.io_performed, "I/O をしていないことが分かる");
-        assert_eq!(v.wasted_bytes, 0, "読んでいない分を無駄として数えない");
-        assert_eq!(v.prefetched, 1, "予測の当否は引き続き測る");
+        assert!(!v.io_performed, "shows that no I/O was done");
+        assert_eq!(
+            v.wasted_bytes, 0,
+            "what was not read is not counted as waste"
+        );
+        assert_eq!(
+            v.prefetched, 1,
+            "prediction hits and misses are still measured"
+        );
     }
 
     #[test]
@@ -853,7 +907,7 @@ mod tests {
         );
         assert!(!t.view().io_performed);
 
-        // SIGHUP で prefetch を有効に切り替えた場合。
+        // Prefetch switched on via SIGHUP.
         t.record_prefetch(
             2,
             [rec("/lib/b.so", 200, 200)],
@@ -867,14 +921,15 @@ mod tests {
         assert!(v.io_performed);
         assert_eq!(
             v.wasted_bytes, 200,
-            "I/O があった分だけを計上する。noop 期間の 100 は含めない"
+            "only what had I/O is counted. The 100 from the noop period is not included"
         );
     }
 
     #[test]
     fn failed_paths_are_excluded_from_the_denominator() {
-        // 温められなかったファイルを分母に残すと、権限のないファイルが計画に
-        // 居座るだけで precision が下がり続け、予測の質と読み取りの失敗が混ざる。
+        // Leaving files that could not be warmed in the denominator keeps
+        // lowering precision just because a file without permission stays in
+        // the plan, mixing prediction quality with read failures.
         let mut t = tracker(0, 100);
         let failed: FxHashSet<Arc<Path>> = [p("/lib/denied.so")].into_iter().collect();
         t.record_prefetch(
@@ -888,24 +943,27 @@ mod tests {
         t.record_prefetch(2, [], [], &FxHashSet::default(), true);
 
         let v = t.view();
-        assert_eq!(v.prefetched, 1, "失敗したファイルは判断材料にしない");
+        assert_eq!(v.prefetched, 1, "failed files are not used for judging");
         assert_eq!(v.hits, 1);
         assert_eq!(v.precision, 1.0);
-        assert_eq!(v.wasted_bytes, 0, "失敗した 999 バイトは無駄にも数えない");
+        assert_eq!(
+            v.wasted_bytes, 0,
+            "the 999 failed bytes are not counted as waste either"
+        );
     }
 
     #[test]
     fn fresh_flag_resets_when_path_leaves_the_plan() {
         let mut t = tracker(0, 100);
         record(&mut t, 1, [(p("/lib/a.so"), 100)]);
-        record(&mut t, 2, []); // 計画から外れる
-        record(&mut t, 3, [(p("/lib/a.so"), 100)]); // 再び入る = 再度ディスクから引く
+        record(&mut t, 2, []); // leaves the plan
+        record(&mut t, 3, [(p("/lib/a.so"), 100)]); // enters again = read from disk again
         record(&mut t, 4, []);
 
         let v = t.view();
         assert_eq!(
             v.wasted_bytes, 200,
-            "一度計画を外れたら次は fresh として再計上する"
+            "once it leaves the plan, it is counted again as fresh next time"
         );
     }
 }
@@ -918,10 +976,11 @@ mod uncovered_tests {
         Arc::from(Path::new(s))
     }
 
-    /// 温まらなかった open が、回数の多い順に出ること。
+    /// Opens that were not warm appear, most frequent first.
     ///
-    /// recall だけ見ても、取りこぼしが追う価値のあるものか、ログや一時ファイルの
-    /// ような prefetch の対象外かが分からない。分母の中身を見せる。
+    /// Recall alone does not tell whether a miss is worth chasing or is outside
+    /// prefetch's scope, like logs or temporary files. Show what is in the
+    /// denominator.
     #[test]
     fn uncovered_opens_are_reported_most_frequent_first() {
         let mut tracker = AccuracyTracker::new(Config::default());
@@ -946,7 +1005,7 @@ mod uncovered_tests {
         );
     }
 
-    /// 温まっていた open は取りこぼしに数えない。
+    /// Opens that were warm are not counted as misses.
     #[test]
     fn a_covered_open_is_not_reported_as_uncovered() {
         let mut tracker = AccuracyTracker::new(Config::default());
@@ -963,7 +1022,7 @@ mod uncovered_tests {
         assert!(tracker.view().top_uncovered.is_empty());
     }
 
-    /// 対象外の open は数えない。分母に入らないものは取りこぼしでもない。
+    /// Ineligible opens are not counted. What is not in the denominator is not a miss either.
     #[test]
     fn an_ineligible_open_is_not_reported() {
         let mut tracker = AccuracyTracker::new(Config::default());
@@ -972,10 +1031,10 @@ mod uncovered_tests {
         assert!(tracker.view().top_uncovered.is_empty());
     }
 
-    /// 名前が毎回変わるパスで無限に増えないこと。
+    /// Paths whose names change every time do not grow it without bound.
     ///
-    /// ブラウザのキャッシュは開くたびに別名になる。上限を置かないと、
-    /// 診断のための表がメモリを食い続ける。
+    /// Browser caches get a different name on every open. Without a limit, a
+    /// table meant for diagnostics keeps eating memory.
     #[test]
     fn the_table_stops_growing_at_the_cap() {
         let mut tracker = AccuracyTracker::new(Config::default());
@@ -986,9 +1045,9 @@ mod uncovered_tests {
         assert_eq!(tracker.uncovered.len(), MAX_UNCOVERED_PATHS);
     }
 
-    /// 上限に達した後も、既に数えているパスは数え続けること。
+    /// After the limit is reached, paths already being counted keep being counted.
     ///
-    /// 上限で完全に止めると、頻出するファイルの回数が過小に出る。
+    /// Stopping completely at the limit would undercount frequent files.
     #[test]
     fn known_paths_keep_counting_after_the_cap() {
         let mut tracker = AccuracyTracker::new(Config::default());
@@ -1012,13 +1071,13 @@ mod resident_tests {
         Arc::from(Path::new(s))
     }
 
-    /// 常駐と分かって計画から外したファイルの open は取りこぼしではない。
+    /// Opens of files left out of the plan because they were known to be resident are not misses.
     ///
-    /// 回帰テスト。プランナは常駐済みのマップを計画から外す（正しい最適化）。
-    /// それを recall の照合対象から漏らしていたため、**最適化が効くほど自分の
-    /// recall が下がった**。実測では取りこぼし上位が `libc.so.6` や
-    /// `/etc/ld.so.cache` になり、それらは温め損ねたのではなく常駐を確認済みの
-    /// ものだった。
+    /// Regression test. The planner leaves resident maps out of the plan (a
+    /// correct optimization). They were left out of recall matching, so **the
+    /// better the optimization worked, the lower its own recall**. In
+    /// measurements the top misses became `libc.so.6` and `/etc/ld.so.cache`,
+    /// and those had not failed to warm; they were confirmed resident.
     #[test]
     fn an_open_of_a_file_known_resident_counts_as_covered() {
         let mut tracker = AccuracyTracker::new(Config::default());
@@ -1033,15 +1092,15 @@ mod resident_tests {
         tracker.record_opens([(path("/usr/lib/libc.so.6"), true)]);
 
         let view = tracker.view();
-        assert_eq!(view.covered_opens, 1, "常駐済みは取りこぼしではない");
+        assert_eq!(view.covered_opens, 1, "already resident is not a miss");
         assert_eq!(view.recall, 1.0);
         assert!(view.top_uncovered.is_empty());
     }
 
-    /// ただし precision の分母には入れない。
+    /// But it is not included in the precision denominator.
     ///
-    /// 温めていないものを「温めて当たった」と数えると、prefetch が何もして
-    /// いなくても precision が 100% になる。
+    /// Counting what was not warmed as "warmed and hit" would make precision
+    /// 100% even when prefetch does nothing.
     #[test]
     fn a_resident_skip_does_not_count_towards_precision() {
         let mut tracker = AccuracyTracker::new(Config::default());
@@ -1054,13 +1113,16 @@ mod resident_tests {
             true,
         );
         tracker.record_opens([(path("/usr/lib/libc.so.6"), true)]);
-        // 猶予を過ぎさせて集計へ送る。
+        // Let the grace period pass to send it to the aggregates.
         for scan in 2..10 {
             tracker.record_prefetch(scan, [], [], &FxHashSet::default(), true);
         }
 
         let view = tracker.view();
-        assert_eq!(view.prefetched, 0, "温めていないものを分母に入れない");
+        assert_eq!(
+            view.prefetched, 0,
+            "what was not warmed is not in the denominator"
+        );
         assert_eq!(view.hits, 0);
     }
 }
@@ -1075,16 +1137,19 @@ mod fetched_waste_tests {
         t
     }
 
-    /// 計画長ベースの `wasted_bytes` は実測の 3 桁になる。実測版が正しい。
+    /// `wasted_bytes` based on plan length overstates by three orders of
+    /// magnitude. The measured version is correct.
     ///
-    /// 回帰テスト。実機（40 分窓）で `wasted_bytes = 31.16 GB`、同じ窓の
-    /// 実 disk read = 7.2 MiB（**約 1,860 倍**）。プランナは常駐状況を見ずに予算を
-    /// 配るので、計画の大半は `mincore` でスキップされ、1 バイトも読んでいない。
-    /// 「読んだのに使わなかった」を名乗る欄がそれでは判断材料にならない。
+    /// Regression test. On a real machine (40-minute window),
+    /// `wasted_bytes = 31.16 GB`, while the actual disk read in the same window
+    /// was 7.2 MiB (**about 1,860x**). The planner allocates the budget without
+    /// looking at residency, so most of the plan is skipped by `mincore` and
+    /// not a single byte is read. A field claiming "read but not used" is then
+    /// useless for judgment.
     #[test]
     fn wasted_bytes_follows_real_reads_not_the_plan() {
         let mut t = tracker(0, 100);
-        // 1 GiB を計画して 4 KiB しか読めず、一度も開かれなかった。
+        // Planned 1 GiB, could read only 4 KiB, and it was never opened.
         t.record_prefetch(
             1,
             [rec("/lib/big.so", 1 << 30, 4096)],
@@ -1095,23 +1160,25 @@ mod fetched_waste_tests {
         t.record_prefetch(2, [], [], &Default::default(), true);
 
         let v = t.view();
-        assert_eq!(v.planned_bytes, 1 << 30, "計画した量");
-        assert_eq!(v.fetched_bytes, 4096, "実際に読んだ量");
+        assert_eq!(v.planned_bytes, 1 << 30, "amount planned");
+        assert_eq!(v.fetched_bytes, 4096, "amount actually read");
         assert_eq!(
             v.wasted_fetched_bytes, 4096,
-            "無駄になったのは実際に読んだ 4 KiB だけ"
+            "only the 4 KiB actually read was wasted"
         );
         assert_eq!(
             v.wasted_bytes,
             1 << 30,
-            "既存欄は互換のため計画長ベースのまま（過大であることは docs に明記）"
+            "the existing field stays based on plan length for compatibility \
+             (the docs state that it overstates)"
         );
     }
 
-    /// 1 バイトも読んでいなければ無駄も 0。
+    /// If not a single byte was read, the waste is 0 too.
     ///
-    /// 定常状態（ページキャッシュに余裕がある機械）ではこれが普通で、計画は毎 tick
-    /// 立つのに実読みちは 0 に近い。旧欄は同じ状況で数十 GB を報告していた。
+    /// This is normal in the steady state (a machine with room in the page
+    /// cache): a plan is made every tick, yet the actual reads are close to 0.
+    /// The old field reported tens of GB in the same situation.
     #[test]
     fn nothing_read_means_nothing_wasted() {
         let mut t = tracker(0, 100);
@@ -1128,12 +1195,15 @@ mod fetched_waste_tests {
         assert_eq!(v.fetched_bytes, 0);
         assert_eq!(
             v.wasted_fetched_bytes, 0,
-            "読んでいないものを無駄に数えない"
+            "what was not read is not counted as waste"
         );
-        assert!(v.wasted_bytes > 0, "計画長ベースの旧欄は従来どおり");
+        assert!(
+            v.wasted_bytes > 0,
+            "the old field based on plan length is unchanged"
+        );
     }
 
-    /// 的中したパスは実読みちでも無駄にしない。
+    /// A path that hit is not waste in the actual reads either.
     #[test]
     fn a_hit_path_contributes_nothing_to_wasted_fetched() {
         let mut t = tracker(0, 100);
@@ -1149,15 +1219,19 @@ mod fetched_waste_tests {
 
         let v = t.view();
         assert_eq!(v.hits, 1);
-        assert_eq!(v.fetched_bytes, 700, "読んだ量自体は窓に残る");
+        assert_eq!(
+            v.fetched_bytes, 700,
+            "the amount read itself stays in the window"
+        );
         assert_eq!(v.wasted_fetched_bytes, 0);
     }
 
-    /// 実読みちは `fresh` を条件にしない。
+    /// Actual reads do not depend on `fresh`.
     ///
-    /// 前 tick も計画に入っていたパスでも、ページが追い出されていれば本当に再読して
-    /// いる。計画長ベースの旧欄が `fresh` を見るのは「同じ計画を二重計上しないため」
-    /// で、実測にはその理屈が当てはまらない。
+    /// Even for a path that was also in the plan on the previous tick, if its
+    /// pages were evicted it really is read again. The old field based on plan
+    /// length looks at `fresh` "so as not to double count the same plan", and
+    /// that reasoning does not apply to the measured value.
     #[test]
     fn real_reads_count_even_when_the_path_was_already_planned() {
         let mut t = tracker(0, 100);
@@ -1178,11 +1252,14 @@ mod fetched_waste_tests {
         t.record_prefetch(3, [], [], &Default::default(), true);
 
         let v = t.view();
-        assert_eq!(v.wasted_fetched_bytes, 120, "2 回とも実際に読んでいる");
-        assert_eq!(v.wasted_bytes, 100, "旧欄は fresh な分だけ（従来どおり）");
+        assert_eq!(v.wasted_fetched_bytes, 120, "both times were actually read");
+        assert_eq!(
+            v.wasted_bytes, 100,
+            "the old field counts only the fresh part (unchanged)"
+        );
     }
 
-    /// prefetch が no-op のあいだは実読みちも無駄も 0。
+    /// While prefetch is a no-op, actual reads and waste are 0.
     #[test]
     fn a_no_io_backend_keeps_the_fetched_numbers_at_zero() {
         let mut t = tracker(0, 100);
@@ -1200,10 +1277,11 @@ mod fetched_waste_tests {
         assert_eq!(v.wasted_fetched_bytes, 0);
     }
 
-    /// 数値は「窓の合計」であって生涯累計ではない。
+    /// The numbers are "the sum over the window", not a lifetime total.
     ///
-    /// `wasted_bytes` を 40 分窓と分からないまま読むと累計と誤解される。窓が
-    /// 回れば古い分は落ちることを示す。
+    /// Reading `wasted_bytes` without knowing it is a 40-minute window invites
+    /// mistaking it for a lifetime total. Shows that old values drop out as the
+    /// window moves.
     #[test]
     fn the_numbers_are_a_rolling_window_not_a_lifetime_total() {
         let mut t = tracker(0, 2);
@@ -1218,15 +1296,21 @@ mod fetched_waste_tests {
             t.record_prefetch(scan, [], [], &Default::default(), true);
         }
         let inside = t.view();
-        assert_eq!(inside.fetched_bytes, 500, "窓のうちに残っている");
-        assert_eq!(inside.window_ticks, 2, "窓の長さを必ず出す");
+        assert_eq!(inside.fetched_bytes, 500, "still within the window");
+        assert_eq!(
+            inside.window_ticks, 2,
+            "the window length is always reported"
+        );
 
-        // 窓が 2 tick なので、1 回目のバッチは窓から落ちる。
+        // The window is 2 ticks, so the first batch drops out of it.
         for scan in 4..=6 {
             t.record_prefetch(scan, [], [], &Default::default(), true);
         }
         let after = t.view();
-        assert_eq!(after.fetched_bytes, 0, "窓を抜けたら消える（累計ではない）");
+        assert_eq!(
+            after.fetched_bytes, 0,
+            "gone once out of the window (not cumulative)"
+        );
         assert_eq!(after.wasted_bytes, 0);
         assert_eq!(after.wasted_fetched_bytes, 0);
     }
@@ -1246,16 +1330,18 @@ mod attribution_tests {
         t
     }
 
-    /// recall の分子を「計画が的中した分」と「元から載っていた分」に分ける。
+    /// Splits the recall numerator into "the plan hit" and "it was loaded already".
     ///
-    /// 実測（40 分窓）: 適格 open 18,053 / covered 6,264（recall 0.347）のうち
-    /// **計画由来は 1,676（適格 open の 9.3%）**、残り 4,588 は「温めていないが
-    /// 開いた時点で既に載っていた」。総当たりの recall だけを見ると、これを
-    /// プリフェッチの成果と読み違える。
+    /// Measured (40-minute window): of 18,053 eligible opens / 6,264 covered
+    /// (recall 0.347), **1,676 came from the plan (9.3% of eligible opens)**,
+    /// and the remaining 4,588 were "not warmed but already loaded when
+    /// opened". Looking only at the all-hits recall misreads this as the result
+    /// of prefetching.
     #[test]
     fn plan_hits_and_page_cache_credit_are_separate() {
         let mut t = tracker(2, 100);
-        // /lib/planned.so は実際に prefetch を発行。/lib/warm.so は常駐判定で計画外。
+        // /lib/planned.so had a prefetch actually issued. /lib/warm.so was left
+        // out of the plan by the residency check.
         t.record_prefetch(
             1,
             [rec("/lib/planned.so", 100, 100)],
@@ -1270,15 +1356,24 @@ mod attribution_tests {
 
         let v = t.view();
         assert_eq!(v.eligible_opens, 2);
-        assert_eq!(v.covered_opens, 2, "既存の recall の意味は変えない");
+        assert_eq!(
+            v.covered_opens, 2,
+            "the meaning of the existing recall is unchanged"
+        );
         assert_eq!(v.recall, 1.0);
-        assert_eq!(v.recall_total, v.recall, "recall_total は recall と同値");
-        assert_eq!(v.plan_attributed_opens, 1, "実際に prefetch した分だけ");
-        assert_eq!(v.resident_only_opens, 1, "残りはページキャッシュの功績");
+        assert_eq!(v.recall_total, v.recall, "recall_total equals recall");
+        assert_eq!(
+            v.plan_attributed_opens, 1,
+            "only what was actually prefetched"
+        );
+        assert_eq!(
+            v.resident_only_opens, 1,
+            "the rest is the page cache's contribution"
+        );
         assert_eq!(v.recall_plan_attributed, 0.5);
     }
 
-    /// 外れた open はどちらにも帰属しない。
+    /// A missed open is attributed to neither.
     #[test]
     fn a_miss_is_attributed_to_neither_side() {
         let mut t = tracker(2, 100);
@@ -1296,17 +1391,20 @@ mod attribution_tests {
         ]);
 
         let v = t.view();
-        assert_eq!(v.eligible_opens, 2, "適格でない open は分母に入らない");
+        assert_eq!(
+            v.eligible_opens, 2,
+            "ineligible opens are not in the denominator"
+        );
         assert_eq!(v.plan_attributed_opens, 1);
         assert_eq!(v.resident_only_opens, 0);
         assert_eq!(v.recall, 0.5);
         assert_eq!(v.recall_plan_attributed, 0.5);
     }
 
-    /// 常駐救済だけの recall では計画由来が 0 になる。
+    /// With recall from residency rescue alone, the plan-attributed part is 0.
     ///
-    /// スコア上位 32 マップ（libc 等 0.79-0.99）が全て `planned=false`、
-    /// skipped_resident 3,436/tick という実機の定常状態がこれ。
+    /// This is the real machine's steady state: the top 32 scored maps (libc
+    /// and others, 0.79-0.99) all `planned=false`, skipped_resident 3,436/tick.
     #[test]
     fn residency_only_coverage_attributes_nothing_to_the_plan() {
         let mut t = tracker(2, 100);
@@ -1320,12 +1418,12 @@ mod attribution_tests {
         t.record_opens([(path("/usr/lib/libc.so.6"), true)]);
 
         let v = t.view();
-        assert_eq!(v.recall, 1.0, "従来どおり当たり扱い");
-        assert_eq!(v.recall_plan_attributed, 0.0, "計画は何も発行していない");
+        assert_eq!(v.recall, 1.0, "treated as a hit, as before");
+        assert_eq!(v.recall_plan_attributed, 0.0, "the plan issued nothing");
         assert_eq!(v.resident_only_opens, 1);
     }
 
-    /// 帰属も窓で回る（累計ではない）。
+    /// Attribution also rolls with the window (not cumulative).
     #[test]
     fn attribution_rolls_with_the_window() {
         let mut t = tracker(0, 2);
@@ -1335,11 +1433,11 @@ mod attribution_tests {
 
         for scan in 2..=6 {
             t.record_prefetch(scan, [], [], &Default::default(), true);
-            // エンジンは open が無くても毎 tick 呼ぶ。これで窓が回る。
+            // The engine calls this every tick even with no opens. This moves the window.
             t.record_opens(std::iter::empty::<ObservedOpen>());
         }
         let v = t.view();
-        assert_eq!(v.plan_attributed_opens, 0, "窓を抜けたら消える");
+        assert_eq!(v.plan_attributed_opens, 0, "gone once out of the window");
         assert_eq!(v.covered_opens, 0);
     }
 }

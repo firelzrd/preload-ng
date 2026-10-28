@@ -1,55 +1,56 @@
 #![forbid(unsafe_code)]
 
-//! 内蔵の delta rule モデル。
+//! Built-in delta rule model.
 //!
-//! 「今使われているプログラムの集合」から「次のサイクルに使われ始める集合」
-//! への線形写像 `S` を、最小二乗で求める。
+//! Finds, by least squares, the linear map `S` from "the set of programs in use now" to "the
+//! set that starts being used in the next cycle".
 //!
 //! ```text
-//! 状態   k_t  t に使われている exe（走っている + この tick に見えた）と、
-//!             常に立っている bias 列の指示ベクトル
-//! 目標   v_t  t+1 に使われていて、t には使われていなかった exe
-//! 推定   S k_t   exe ごとの「次のサイクルに使われ始める確率」
+//! state     k_t     indicator vector of the exes in use at t (running + seen in this tick)
+//!                   plus a bias column that is always set
+//! target    v_t     exes in use at t+1 that were not in use at t
+//! estimate  S k_t   per exe, "the probability that it starts being used in the next cycle"
 //! ```
 //!
-//! `S` は `Σ λ^age ‖v_t − S k_t‖²` を最小にするもの。delta rule（LMS）は
-//! この解へ 1 歩ずつ近づく方法だが、常に同時に立つ列（bias と常駐ソフト）が
-//! あると「どの列の手柄か」を分ける方向がほとんど進まず、単純な周期ですら
-//! 50 周で 0.72 にしか届かなかった（正解は 1）。だから近づくのをやめ、毎 tick
-//! 解そのものを求める。
+//! `S` minimises `Σ λ^age ‖v_t − S k_t‖²`. The delta rule (LMS) approaches this solution one
+//! step at a time, but with columns that are always set together (bias and resident software)
+//! the direction that separates "which column gets the credit" barely moves, and even a simple
+//! cycle reached only 0.72 after 50 rounds (the right answer is 1). So instead of approaching
+//! it, the solution itself is computed every tick.
 //!
-//! # 十分統計量
+//! # Sufficient statistics
 //!
 //! ```text
-//! G = Σ λ^age k kᵀ    列どうしが一緒に立った量（gram）
-//! B = Σ λ^age v kᵀ    列が立っていた次に使われ始めた exe（follow）
+//! G = Σ λ^age k kᵀ    how much columns were set together (gram)
+//! B = Σ λ^age v kᵀ    exes that started being used after a column was set (follow)
 //! S = B G⁻¹
 //! ```
 //!
-//! `S` は持たない。予測に要るのは今の状態での `S k = B x`（`G x = k`）だけ
-//! なので、疎な `G` について連立方程式を 1 本、共役勾配法で解く。前の tick の
-//! 解から始めるので、状態がほとんど変わらなければ数回で収まる。
+//! `S` itself is not kept. Prediction needs only `S k = B x` (with `G x = k`) for the current
+//! state, so one linear system in the sparse `G` is solved with the conjugate gradient method.
+//! It starts from the previous tick's solution, so if the state has hardly changed it settles
+//! in a few iterations.
 //!
-//! 誤差ではなく観測そのものを足すが、解は条件付き期待値の推定なので 1 に
-//! 向かって飽和はしない。同じことを予言する 2 つのプログラムが同じ証拠を
-//! 二重に数えることもない（対ごとの Markov は数える）。
+//! The observations themselves are added, not the errors, but the solution is an estimate of a
+//! conditional expectation, so it does not saturate toward 1. Two programs that predict the
+//! same thing also do not count the same evidence twice (pairwise Markov does).
 //!
-//! # 忘却と事前分布
+//! # Forgetting and prior
 //!
-//! 毎 tick `G` と `B` をまとめて `λ = 1 − cycle/memory` 倍する。使われて
-//! いないプログラムの列では分母と分子が同じ割合で縮むので、推定は変わらず
-//! 確信度だけが下がる。久しぶりに使われたときは古い推定から始まり、新しい
-//! 証拠ですぐ書き換わる。tick はデーモンが動いている間しか進まないので、
-//! マシンを切っている間には何も忘れない。
+//! Every tick `G` and `B` are multiplied together by `λ = 1 − cycle/memory`. For the columns of
+//! programs not in use, numerator and denominator shrink at the same rate, so the estimate
+//! stays the same and only the confidence drops. When a program is used again after a long
+//! time, it starts from the old estimate, which new evidence quickly rewrites. Ticks advance
+//! only while the daemon is running, so nothing is forgotten while the machine is off.
 //!
-//! `G` の対角には観測 1 回ぶんの事前分布（[`RIDGE`]）を足す。見たことの
-//! 少ない列の推定はそのぶん控えめになり、縮んだ情報がそれを割り込むほど
-//! 長く使われなかった列は 0 へ戻っていく。
+//! A prior worth one observation ([`RIDGE`]) is added to the diagonal of `G`. Estimates for
+//! columns seen only a few times are correspondingly conservative, and columns left unused so
+//! long that their shrunken information falls below the prior drift back toward 0.
 //!
-//! # 表現できないもの
+//! # What it cannot represent
 //!
-//! 線形なので「A と B が**両方**使われているときだけ C が続く」は表せない。
-//! 各列の寄与は足し合わされるだけ。対ごとの Markov も表せない。
+//! Being linear, it cannot express "C follows only when A and B are **both** in use". The
+//! contributions of the columns are just added up. It cannot express pairwise Markov either.
 
 use crate::domain::{ExeId, ExeKey};
 use crate::prediction::model::{
@@ -63,70 +64,80 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
-/// 値の並びの版。並びを変えたら上げること。上げれば古い行は捨てられる。
+/// Version of the value layout. Bump it when the layout changes; old rows are then discarded.
 ///
-/// 1 は列ごとに重みを持つ LMS の形だった。
+/// Version 1 was the LMS form with a weight per column.
 const SNAPSHOT_VERSION: u32 = 2;
 
-/// 保存行で bias 列を表すキー。exe のパスは絶対パスなので衝突しない。
+/// Key that stands for the bias column in saved rows. Exe paths are absolute, so it cannot collide.
 const BIAS_KEY: &str = "<bias>";
 
-/// 走っていない exe の最低スコア。内蔵の Markov と同じで、観測した exe は
-/// 全て候補に残し、どれを取るかは予算と並び順に任せる。
+/// Minimum score of an exe that is not running. As in the built-in Markov model, every observed
+/// exe stays a candidate, and the budget and the ordering decide which ones are taken.
 const FLOOR: f32 = 1e-6;
 
-/// `G` の対角に足す正則化。観測 1 回ぶんの事前分布。
+/// Regularization added to the diagonal of `G`: a prior worth one observation.
 ///
-/// 「どの列もまだ何も予言しない」という事前の見立てを、観測 1 回と同じ重さで
-/// 置く（加算平滑化の 1 と同じ）。n 回見た列の推定はおよそ n/(n+1) に縮む。
+/// It places the prior belief "no column predicts anything yet" with the same weight as one
+/// observation (the same as the 1 in additive smoothing). The estimate for a column seen n times
+/// shrinks to about n/(n+1).
 ///
-/// 純粋に数値のための小さな値（1e-6）では足りなかった。列（exe）の数に比べて
-/// それを見分ける観測が少なく、1〜2 回しか一緒に現れていない列どうしの差が
-/// ほぼ補間で決まる。解はその方向に極端に敏感になり、1000 列・400 tick の
-/// 模擬で厳密解に 11,272 回の反復を要し、途中で止めた解は推定が 1 万を超えた。
-/// 1 にすると厳密解は 221 回で出て、上限で止めても誤差は 1e-6 程度に収まる。
+/// A small value purely for numerics (1e-6) was not enough. There are few observations to tell
+/// the columns (exes) apart compared with their number, so differences between columns that
+/// appeared together only once or twice are decided almost entirely by interpolation. The
+/// solution becomes extremely sensitive in those directions: in a simulation with 1000 columns
+/// and 400 ticks the exact solution took 11,272 iterations, and solutions stopped midway had
+/// estimates above 10,000. With 1 the exact solution takes 221 iterations, and stopping at the
+/// cap leaves an error of about 1e-6.
 ///
-/// 使われなくなった列は、`λ` で縮んだ情報が観測 1 回ぶんを割り込むと推定が
-/// 0 に寄り始める。n 回ぶんの情報を持つ列なら `memory × ln n` の稼働時間後で、
-/// 100 回なら 7 日設定で約 1 か月。retention（既定 30 日）と同じ桁。
+/// For a column that is no longer used, the estimate starts moving toward 0 once the information
+/// shrunk by `λ` falls below one observation's worth. For a column holding n observations' worth
+/// of information that happens after `memory × ln n` of running time; for 100 observations with
+/// a 7-day setting, about one month. The same order as retention (default 30 days).
 const RIDGE: f64 = 1.0;
 
-/// 共役勾配法の打ち切り。残差がこの割合まで減ったら止める。数値の定数。
+/// Cutoff for the conjugate gradient method: stop when the residual has dropped to this fraction.
+/// A numerical constant.
 const TOLERANCE: f64 = 1e-6;
 
-/// 共役勾配法の反復の上限。収束しなくても tick を止めない。数値の定数。
+/// Upper bound on conjugate gradient iterations. The tick is not held up even if it does not
+/// converge. A numerical constant.
 ///
-/// 1000 列・G の非零 25 万の模擬で、平均 73 回・1 tick 約 7 ms、厳密解との
-/// 差は 1e-6 程度（`cost_at_scale`）。
+/// In a simulation with 1000 columns and 250,000 nonzeros in G: 73 iterations on average, about
+/// 7 ms per tick, and a difference of about 1e-6 from the exact solution (`cost_at_scale`).
 const MAX_ITERATIONS: usize = 100;
 
-/// `scale` がこれを下回ったら統計量に掛け戻す。f64 の範囲を外れないため。
+/// When `scale` falls below this, it is multiplied back into the statistics, so values stay
+/// within the range of f64.
 const RENORMALIZE_BELOW: f64 = 1e-100;
 
-/// 列。bias か、ある exe が使われていること。
+/// A column: the bias, or a given exe being in use.
 type Column = Option<ExeId>;
 
 #[derive(Debug)]
 pub struct DeltaModel {
-    /// 列の通し番号から列へ。0 番は常に bias。
+    /// From column number to column. Column 0 is always the bias.
     columns: Vec<Column>,
     index: FxHashMap<ExeId, usize>,
-    /// `G` の行。対称なので両側に持つ（対角を含む）。値は `scale` 倍して読む。
+    /// Rows of `G`. Symmetric, so both sides are stored (including the diagonal). Values are
+    /// read multiplied by `scale`.
     gram: Vec<FxHashMap<usize, f64>>,
-    /// `B` の列。列が立っていた次に使われ始めた exe。値は `scale` 倍して読む。
+    /// Columns of `B`: exes that started being used after the column was set. Values are read
+    /// multiplied by `scale`.
     follow: Vec<FxHashMap<ExeId, f64>>,
-    /// 全体に掛かる係数。毎 tick `λ` 倍するのを、全要素ではなくここで済ませる。
+    /// Factor applied to everything. Multiplying by `λ` every tick is done here instead of on
+    /// every element.
     scale: f64,
-    /// 忘却率 `λ`。1 なら忘れない。
+    /// Forgetting factor `λ`. 1 means nothing is forgotten.
     lambda: f64,
-    /// 前の tick に立っていた列（bias を含む）。目標が来るのを待っている。
+    /// Columns set in the previous tick (including the bias), waiting for their target.
     pending: Option<Vec<usize>>,
-    /// 前の tick に使われていた exe。
+    /// Exes in use in the previous tick.
     previous: FxHashSet<ExeId>,
-    /// 前の tick の解。次の解の初期値にする。
+    /// Solution of the previous tick, used as the starting point for the next solve.
     warm: Vec<f64>,
-    /// 共役勾配法の反復の上限（[`MAX_ITERATIONS`]）。テストが厳密解と比べる
-    /// ために変える。
+    /// Upper bound on conjugate gradient iterations ([`MAX_ITERATIONS`]). Tests change it to
+    /// compare with the exact solution.
     max_iterations: usize,
 }
 
@@ -168,8 +179,8 @@ impl DeltaModel {
         i
     }
 
-    /// この tick に使われている exe。走っているものと、どれかの情報源が
-    /// 見たもの。fanotify でしか見えない短命なプログラムも「使われた」。
+    /// Exes in use in this tick: those running and those seen by any source. Short-lived
+    /// programs visible only through fanotify also count as "used".
     fn in_use(ctx: &ModelContext<'_>) -> FxHashSet<ExeId> {
         let stores = ctx.stores;
         let mut using: FxHashSet<ExeId> = stores
@@ -187,7 +198,7 @@ impl DeltaModel {
         using
     }
 
-    /// 1 tick ぶんの観測を足す：`G += k kᵀ`、`B += v kᵀ`（どちらも忘却の後）。
+    /// Adds one tick of observations: `G += k kᵀ`, `B += v kᵀ` (both after forgetting).
     fn add(&mut self, active: &[usize], targets: &FxHashSet<ExeId>) {
         self.scale *= self.lambda;
         if self.scale < RENORMALIZE_BELOW {
@@ -215,11 +226,11 @@ impl DeltaModel {
         self.scale = 1.0;
     }
 
-    /// `(G + RIDGE·I) x = k` を前処理つき共役勾配法で解く。
+    /// Solves `(G + RIDGE·I) x = k` with the preconditioned conjugate gradient method.
     fn solve(&mut self, active: &[usize]) -> Vec<f64> {
         let d = self.columns.len();
-        // 反復のたびにハッシュ表をたどると遅いので、`scale` を掛けた値を
-        // 行ごとに詰めた配列（CSR）へ一度だけ写す。
+        // Walking the hash maps on every iteration is slow, so the values multiplied by `scale`
+        // are copied once into arrays packed per row (CSR).
         let mut starts = Vec::with_capacity(d + 1);
         let mut entries: Vec<(usize, f64)> = Vec::new();
         for row in &self.gram {
@@ -289,7 +300,8 @@ impl DeltaModel {
         x
     }
 
-    /// `S k`：今の状態で各 exe が次に使われ始める推定。値が 0 の exe は載らない。
+    /// `S k`: the estimate, in the current state, that each exe starts being used next. Exes
+    /// whose value is 0 are left out.
     fn estimate(&mut self, active: &[usize]) -> FxHashMap<ExeId, f64> {
         let x = self.solve(active);
         let mut out: FxHashMap<ExeId, f64> = FxHashMap::default();
@@ -305,7 +317,7 @@ impl DeltaModel {
         out
     }
 
-    /// 消えた exe の列と行を落とし、通し番号を詰め直す。
+    /// Drops the columns and rows of exes that are gone and renumbers the rest contiguously.
     fn retain_known(&mut self, stores: &Stores) {
         let known = |id: &ExeId| stores.exes.get(*id).is_some();
         let keep: Vec<usize> = (0..self.columns.len())
@@ -357,10 +369,11 @@ impl DeltaModel {
         }
     }
 
-    /// 1 行 = 順序つきの対 (列, 相手)。値は `[G(列, 相手), B(列 → 相手)]`。
+    /// One row = an ordered pair (column, other). The values are
+    /// `[G(column, other), B(column -> other)]`.
     ///
-    /// 相手が bias の行は `G` だけを持つ（bias が使われ始めることはない）。
-    /// `G` は対称なので両方の順で書かれ、読むときはどちらでも同じ値になる。
+    /// Rows whose other side is the bias hold only `G` (the bias never starts being used).
+    /// `G` is symmetric, so it is written in both orders, and reading either gives the same value.
     fn snapshot(&self, stores: &Stores) -> Vec<ModelRow> {
         let mut rows = Vec::new();
         for (i, column) in self.columns.iter().enumerate() {
@@ -406,8 +419,8 @@ impl DeltaModel {
                 malformed += 1;
                 continue;
             };
-            // モデルの状態は観測より寿命が長い。admission の設定が変わって
-            // exe が消えていれば、その行は復元しようがない。捨てて数える。
+            // Model state outlives observations. If the admission settings changed and the exe
+            // is gone, the row cannot be restored. Drop it and count it.
             let (Some(column), Some(other)) = (lookup(column_path), lookup(other_path)) else {
                 unknown_exes += 1;
                 continue;
@@ -464,7 +477,7 @@ impl PredictionModel for DeltaModel {
             .exes
             .iter()
             .map(|(id, exe)| {
-                // 走っているものは温める必要が無い。
+                // Running exes need no warming.
                 let score = if exe.running {
                     0.0
                 } else {
@@ -498,7 +511,7 @@ impl PredictionModel for DeltaModel {
         "delta"
     }
 
-    /// 統計量の要素数（`G` と `B` の非零の数）。
+    /// Number of entries in the statistics (nonzeros in `G` and `B`).
     fn size(&self) -> Option<usize> {
         let gram: usize = self.gram.iter().map(FxHashMap::len).sum();
         let follow: usize = self.follow.iter().map(FxHashMap::len).sum();
@@ -535,7 +548,7 @@ mod tests {
             .expect("known exe")
     }
 
-    /// `memory` を cycle の何倍にするか（0 なら下限なし）で組み立てる。
+    /// Builds the model with `memory` set to the given multiple of cycle (0 means no lower bound).
     fn model(memory_cycles: u64) -> DeltaModel {
         let mut config = Config::default();
         config.model.cycle = Duration::from_secs(20);
@@ -543,8 +556,8 @@ mod tests {
         DeltaModel::new(&config)
     }
 
-    /// 1 tick 回してスコアを返す。`running` が走っている exe、`seen` は走って
-    /// いないがこの tick に見えた exe。
+    /// Runs one tick and returns the scores. `running` are the running exes, `seen` exes that
+    /// are not running but were seen in this tick.
     fn tick(
         model: &mut DeltaModel,
         stores: &mut Stores,
@@ -583,7 +596,7 @@ mod tests {
         let mut stores = stores_with(&[A, B, C, D]);
         let mut model = model(0);
         let mut scores = FxHashMap::default();
-        // a だけの次には必ず b が加わる。c と d は一度も使われない。
+        // b is always added after a alone. c and d are never used.
         for _ in 0..50 {
             tick(&mut model, &mut stores, &[A, B], &[]);
             scores = tick(&mut model, &mut stores, &[A], &[]);
@@ -592,9 +605,9 @@ mod tests {
         assert_eq!(
             scores[C],
             f16::from_f32(FLOOR).to_f32(),
-            "使われたことのない exe は最低スコア"
+            "an exe that has never been used gets the minimum score"
         );
-        assert_eq!(scores[A], 0.0, "走っているものは温めない");
+        assert_eq!(scores[A], 0.0, "running exes are not warmed");
     }
 
     #[test]
@@ -602,7 +615,7 @@ mod tests {
         let mut stores = stores_with(&[A, B, C]);
         let mut model = model(0);
         let mut scores = FxHashMap::default();
-        // b は fanotify にだけ見える短命なプログラム。running には一度も入らない。
+        // b is a short-lived program visible only to fanotify. It is never in running.
         for _ in 0..50 {
             tick(&mut model, &mut stores, &[A], &[B]);
             scores = tick(&mut model, &mut stores, &[A], &[]);
@@ -611,13 +624,13 @@ mod tests {
         assert!(scores[B] > 0.5, "b: {}", scores[B]);
     }
 
-    /// 長く使っても値は確率に落ち着き、1 に向かって飽和しない。
+    /// Even with long use the value settles at a probability and does not saturate toward 1.
     #[test]
     fn a_rare_follower_settles_at_its_frequency_instead_of_saturating() {
         let mut stores = stores_with(&[A, B]);
         let mut model = model(0);
         let mut scores = FxHashMap::default();
-        // a は常に走っていて、b は 10 tick に 1 回だけ使われ始める。
+        // a is always running, and b starts being used only once every 10 ticks.
         for round in 0..400 {
             for step in 0..10 {
                 let seen: &[&str] = if step == 9 { &[B] } else { &[] };
@@ -631,7 +644,7 @@ mod tests {
         assert!((0.05..0.2).contains(&b), "b settled at {b}, not near 1/9");
     }
 
-    /// 忘却があれば習慣の変化に追従し、無ければ古い習慣が勝ち続ける。
+    /// With forgetting the model follows a change of habit; without it the old habit keeps winning.
     #[test]
     fn forgetting_follows_a_change_of_habit() {
         let run = |memory_cycles: u64| {
@@ -642,7 +655,7 @@ mod tests {
                 tick(&mut model, &mut stores, &[A, B], &[]);
                 tick(&mut model, &mut stores, &[A], &[]);
             }
-            // 習慣が変わり、a の次に来るのは c になった。
+            // The habit changed: what follows a is now c.
             for _ in 0..250 {
                 tick(&mut model, &mut stores, &[A, C], &[]);
                 scores = tick(&mut model, &mut stores, &[A], &[]);
@@ -680,7 +693,7 @@ mod tests {
         assert_eq!(rows, after);
         assert!(
             rows.iter().any(|row| row.keys[0] == Path::new(BIAS_KEY)),
-            "bias の列も保存される"
+            "the bias column is saved too"
         );
     }
 
@@ -713,7 +726,7 @@ mod tests {
         assert_eq!(
             model.columns[model.index[&a]],
             Some(a),
-            "詰め直した番号が合っている"
+            "the renumbered indices are consistent"
         );
         let rows = model.save_state(&stores).rows;
         assert!(
@@ -722,8 +735,8 @@ mod tests {
         );
     }
 
-    /// 常に一緒に立つ列（bias と a）があっても収束は遅くならない。
-    /// LMS のときは 50 周で 0.72 だった。
+    /// Columns that are always set together (bias and a) do not slow down convergence.
+    /// With LMS it was 0.72 after 50 rounds.
     #[test]
     fn co_active_columns_do_not_slow_the_solution() {
         let mut stores = stores_with(&[A, B]);
@@ -733,12 +746,12 @@ mod tests {
             tick(&mut model, &mut stores, &[A, B], &[]);
             scores = tick(&mut model, &mut stores, &[A], &[]);
         }
-        // 事前分布（観測 1 回ぶん）の分だけ縮むので、n 回で約 n/(n+1.5)。
+        // It shrinks by the prior (one observation's worth), so after n rounds about n/(n+1.5).
         assert!(scores[B] > 0.95, "b: {}", scores[B]);
     }
 
-    /// 1 度しか単独で立っていない列（特異に近い方向）でも、値は有限で
-    /// [0, 1] に収まる。
+    /// Even for a column set alone only once (a nearly singular direction), values stay finite
+    /// and within [0, 1].
     #[test]
     fn a_nearly_singular_state_stays_finite() {
         let mut stores = stores_with(&[A, B, C, D]);
@@ -747,7 +760,7 @@ mod tests {
             tick(&mut model, &mut stores, &[A, B], &[]);
             tick(&mut model, &mut stores, &[A, B, C], &[]);
         }
-        // a が b なしで立つのは初めて。
+        // a is set without b for the first time.
         let scores = tick(&mut model, &mut stores, &[A], &[D]);
         for (path, score) in &scores {
             assert!(
@@ -757,7 +770,7 @@ mod tests {
         }
     }
 
-    /// 本番規模の目安。`cargo test -- --ignored --nocapture cost_at_scale`
+    /// Rough cost at production scale. `cargo test -- --ignored --nocapture cost_at_scale`
     #[test]
     #[ignore]
     fn cost_at_scale() {
@@ -772,7 +785,7 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (seed >> 33) as usize
         };
-        // 150 本が常駐し、残りの 850 本から毎 tick 数本が入れ替わる。
+        // 150 programs stay resident, and a few of the other 850 are swapped in and out each tick.
         let mut extra: Vec<&str> = Vec::new();
         let start = std::time::Instant::now();
         let ticks = 400;

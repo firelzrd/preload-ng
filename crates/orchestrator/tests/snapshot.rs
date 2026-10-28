@@ -44,7 +44,7 @@ async fn sqlite_roundtrip_snapshot() {
                 name: "demo".into(),
                 version: 3,
                 rows: vec![
-                    // 対を扱うモデルの行。
+                    // A row of a model that deals in pairs.
                     ModelRow {
                         keys: vec![
                             PathBuf::from("/usr/bin/app"),
@@ -52,7 +52,7 @@ async fn sqlite_roundtrip_snapshot() {
                         ],
                         values: vec![1.5, -2.0, 3.25],
                     },
-                    // 単項のモデルの行。`key_b` は空で保管される。
+                    // A row of a unary model. `key_b` is stored empty.
                     ModelRow {
                         keys: vec![PathBuf::from("/usr/bin/app")],
                         values: vec![0.5],
@@ -71,8 +71,9 @@ async fn sqlite_roundtrip_snapshot() {
     assert_eq!(loaded.state.exe_maps.len(), 1);
     assert_eq!(loaded.state.model_time, 10);
 
-    // モデルの状態は名前と版ごと往復すること。位置で意味が決まる値を、別の
-    // モデルや別の並びのものとして読まないための照合キー。
+    // The model state round-trips together with its name and version. They are the key that keeps
+    // values whose meaning depends on position from being read as another model's or another
+    // layout's.
     assert_eq!(loaded.state.model.name, "demo");
     assert_eq!(loaded.state.model.version, 3);
     let mut rows = loaded.state.model.rows.clone();
@@ -90,10 +91,10 @@ async fn sqlite_roundtrip_snapshot() {
     assert_eq!(rows[1].values, vec![1.5, -2.0, 3.25]);
 }
 
-/// 保管側はキーを 2 本までしか受け付けない。
+/// The storage side accepts at most 2 keys.
 ///
-/// 黙って切り詰めると、3 本目で区別していた行どうしが主キーで衝突し、片方が
-/// 消える。落ちるほうがよい。
+/// Silently truncating would make rows told apart by the third key collide on the primary key,
+/// and one of them would disappear. Failing is better.
 #[tokio::test]
 async fn a_model_row_with_three_keys_is_refused() {
     let dir = tempdir().unwrap();
@@ -131,7 +132,7 @@ async fn a_model_row_with_three_keys_is_refused() {
     );
 }
 
-/// 保存していない DB を読んでも空のモデル状態になること。
+/// Reading a DB that was never saved gives an empty model state.
 #[tokio::test]
 async fn an_empty_database_yields_an_empty_model_state() {
     let dir = tempdir().unwrap();
@@ -142,13 +143,13 @@ async fn an_empty_database_yields_an_empty_model_state() {
     assert_eq!(loaded.state.model, ModelState::default());
 }
 
-/// 壊れた行を隔離した DB の場所。`SqliteRepository` の側と揃えている。
+/// Where the DB's quarantined broken rows go. Kept in line with `SqliteRepository`.
 fn sidecar_of(db: &std::path::Path) -> PathBuf {
     db.with_extension("db.corrupt-model-rows.jsonl")
 }
 
-/// ファイルモードの下 9 ビットを実測する。umask ではなく明示的に張ったことを
-/// 確認するため、書き込み側ではなく見た目で判定する。
+/// Measures the lower 9 bits of the file mode. To confirm the mode was set explicitly rather than
+/// via the umask, it judges by what is observed, not by the writing side.
 fn mode_of(path: &std::path::Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -171,11 +172,11 @@ fn snapshot_with_rows(rows: Vec<ModelRow>) -> StoresSnapshot {
     }
 }
 
-/// `model_state` の 1 行が壊れているくらいで起動を諦めてはいけない。
+/// One broken `model_state` row is no reason to give up on starting.
 ///
-/// 壊れた行は (1) 読み飛ばし、(2) そのまま DB に残し、(3) 同じ内容を横の
-/// JSONL ファイルへ写す。読み取りの途中でプロセスを落とすのが最悪の選択で、
-/// 状態ファイルが壊れた瞬間に prefetch が全停止していた。
+/// A broken row is (1) skipped, (2) left in the DB as is, and (3) copied with the same content
+/// to a JSONL file alongside. Killing the process in the middle of reading is the worst option;
+/// prefetch used to stop entirely the moment the state file got corrupted.
 #[tokio::test]
 async fn a_corrupt_model_row_does_not_block_startup() {
     let dir = tempdir().unwrap();
@@ -195,7 +196,7 @@ async fn a_corrupt_model_row_does_not_block_startup() {
     .await
     .unwrap();
 
-    // 保存後に直書きで壊す（ディスク損傷や途中書き込みの真似）。
+    // After saving, corrupt it by writing directly (imitating disk damage or a partial write).
     let pool = sqlx::SqlitePool::connect(&db_path.to_string_lossy())
         .await
         .unwrap();
@@ -211,75 +212,80 @@ async fn a_corrupt_model_row_does_not_block_startup() {
 
     assert_eq!(loaded.state.model.name, "demo");
     assert_eq!(loaded.state.model.version, 3);
-    assert_eq!(loaded.state.model.rows.len(), 1, "読める行は残る");
+    assert_eq!(loaded.state.model.rows.len(), 1, "readable rows remain");
     assert_eq!(
         loaded.state.model.rows[0].keys,
         vec![PathBuf::from("/good/one")]
     );
 
-    // 壊れた行は捨てずに外へ写してあること。
+    // The broken row is copied out rather than discarded.
     let text = std::fs::read_to_string(sidecar_of(&db_path))
         .expect("the broken row was copied out, not silently dropped");
-    assert!(text.contains("[2.5, "), "本文がそのまま残っている: {text}");
+    assert!(text.contains("[2.5, "), "the body is kept as is: {text}");
     assert!(text.contains("/broken/two"));
     assert!(
         text.contains("EOF while parsing a value"),
-        "なぜ読めなかったか: {text}"
+        "why it could not be read: {text}"
     );
 
-    // 隔離ファイルは 0600。中身は exe/map のパスと学習値そのものなので、
-    // 既定（0666 & ~umask → systemd 配下だと 0644）では他ユーザから読める。
+    // The quarantine file is 0600. Its contents are exe/map paths and the learned values
+    // themselves, so with the default (0666 & ~umask -> 0644 under systemd) other users can read
+    // it.
     assert_eq!(
         mode_of(&sidecar_of(&db_path)),
         0o600,
-        "sidecar は所有者だけが読めるモードで作る"
+        "the sidecar is created with a mode only the owner can read"
     );
 
-    // 読み取りのあいだは DB の行に触らない。ここまでは「コピー」。
+    // While reading, the DB rows are not touched. Up to here it is a "copy".
     let left: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM model_state WHERE key_a = '/broken/two'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(left, 1, "読み取りだけでは DB に残っている");
+    assert_eq!(left, 1, "reading alone leaves it in the DB");
 
-    // 2 回目の読み込みでも起動はできる（保存が走る限り壊れた行は残るので毎回同じ）。
+    // A second load can start too (as long as no save runs, the broken row stays, so it is the same
+    // every time).
     assert!(repo.load().await.is_ok());
 
-    // **保存が走ると DB からは消える。** `save` は `DELETE FROM model_state`
-    // してから読み直せた行だけを書き直すので、隔離行はそこでお役御免になる。
-    // 実態は「コピー」ではなく「移動」で、残るのは sidecar だけ。
+    // **Once a save runs, it disappears from the DB.** `save` does `DELETE FROM model_state`
+    // and then rewrites only the rows that could be read back, so the quarantined row is done with
+    // there. In reality it is a "move", not a "copy", and only the sidecar remains.
     repo.save(&loaded).await.expect("save should work");
     let left: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM model_state WHERE key_a = '/broken/two'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(left, 0, "隔離行は最初の保存で DB から消える");
+    assert_eq!(
+        left, 0,
+        "the quarantined row disappears from the DB on the first save"
+    );
     let kept: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM model_state WHERE key_a = '/good/one'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(kept, 1, "読めた行はそのまま残る");
+    assert_eq!(kept, 1, "rows that could be read stay as they are");
 
     let text = std::fs::read_to_string(sidecar_of(&db_path))
-        .expect("DB から消えたあとも sidecar が唯一の残存物");
+        .expect("after leaving the DB, the sidecar is the only thing left");
     assert!(
         text.contains("[2.5, "),
-        "sidecar には本文が残っている: {text}"
+        "the sidecar keeps the body: {text}"
     );
     assert!(
         text.contains("unparsable-values"),
-        "なぜ捨てたかも書く: {text}"
+        "it also says why it was discarded: {text}"
     );
 }
 
-/// 過去版が 0644 で作った隔離ファイルでも 0600 に寄せる。
+/// Even a quarantine file created as 0644 by a past version is brought to 0600.
 ///
-/// `.mode(0o600)` は新規作成時にしか効かない。既存ファイルを放置すると、
-/// 入れ替え前の 0.3.4 が作った world-readable な sidecar がそのまま残り、
-/// 学習値が他ユーザから読める。
+/// `.mode(0o600)` only takes effect on creation. Leaving an existing file alone would keep
+/// the world-readable sidecar created by 0.3.4 before the upgrade, and the learned values
+/// would be readable by other users.
 #[tokio::test]
 async fn a_preexisting_world_readable_sidecar_is_tightened_to_0600() {
     let dir = tempdir().unwrap();
@@ -287,7 +293,7 @@ async fn a_preexisting_world_readable_sidecar_is_tightened_to_0600() {
     let sidecar = sidecar_of(&db_path);
     std::fs::write(&sidecar, "stale line from an older version\n").unwrap();
     std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(mode_of(&sidecar), 0o644, "前提: 0644 で存在する");
+    assert_eq!(mode_of(&sidecar), 0o644, "precondition: it exists as 0644");
 
     let repo = SqliteRepository::new(db_path.clone()).await.unwrap();
     repo.save(&snapshot_with_rows(vec![ModelRow {
@@ -309,19 +315,20 @@ async fn a_preexisting_world_readable_sidecar_is_tightened_to_0600() {
     assert_eq!(
         mode_of(&sidecar),
         0o600,
-        "既存の 0644 でも 0600 へ寄せる（umask 頼みではない）"
+        "an existing 0644 is brought to 0600 too (not relying on the umask)"
     );
     let text = std::fs::read_to_string(&sidecar).unwrap();
     assert!(
         text.contains("stale line from an older version"),
-        "追記なので既存の中身は消さない: {text}"
+        "it appends, so existing content is not erased: {text}"
     );
 }
 
-/// 別モデル名・別版の行（mismatch）も sidecar に残す。
+/// Rows of another model name or version (mismatch) are kept in the sidecar too.
 ///
-/// 件数だけ `warn!` して中身を捨てると、この行は sidecar にすら残らず最初の
-/// 保存で消える。隔離行よりサイレントな欠損だったので、同じ場所へ写す。
+/// Logging only a count with `warn!` and discarding the content would leave these rows not even in
+/// the sidecar, gone on the first save. That was a more silent loss than quarantined rows, so they
+/// are copied to the same place.
 #[tokio::test]
 async fn rows_written_by_another_model_are_quarantined_too() {
     let dir = tempdir().unwrap();
@@ -346,7 +353,10 @@ async fn rows_written_by_another_model_are_quarantined_too() {
     .unwrap();
 
     let loaded = repo.load().await.unwrap();
-    assert_eq!(loaded.state.model.name, "demo", "名乗りは最初の行から");
+    assert_eq!(
+        loaded.state.model.name, "demo",
+        "the name comes from the first row"
+    );
     assert_eq!(loaded.state.model.rows.len(), 1);
     assert!(
         loaded
@@ -355,32 +365,35 @@ async fn rows_written_by_another_model_are_quarantined_too() {
             .rows
             .iter()
             .all(|row| row.keys[0].as_path() != std::path::Path::new("/from/another/model")),
-        "別モデルの行は使わない"
+        "rows of another model are not used"
     );
 
     let text = std::fs::read_to_string(sidecar_of(&db_path))
-        .expect("mismatch 行も sidecar へ写す（件数だけで捨てない）");
+        .expect("mismatch rows are copied to the sidecar too (not discarded with just a count)");
     assert!(text.contains("model-mismatch"), "{text}");
     assert!(text.contains("/from/another/model"), "{text}");
-    assert!(text.contains("[7.5]"), "本文もそのまま残す: {text}");
+    assert!(text.contains("[7.5]"), "the body is kept as is too: {text}");
     assert_eq!(mode_of(&sidecar_of(&db_path)), 0o600);
 
-    // ここも save で DB から消える。sidecar が唯一の残存物。
+    // These also disappear from the DB on save. The sidecar is the only thing left.
     repo.save(&loaded).await.unwrap();
     let left: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM model_state WHERE key_a = '/from/another/model'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(left, 0, "mismatch 行は最初の保存で DB から消える");
+    assert_eq!(
+        left, 0,
+        "mismatch rows disappear from the DB on the first save"
+    );
     let text = std::fs::read_to_string(sidecar_of(&db_path)).unwrap();
     assert!(
         text.contains("/from/another/model"),
-        "DB から消えたあとも sidecar に残る: {text}"
+        "after leaving the DB they remain in the sidecar: {text}"
     );
 }
 
-/// すべての行が壊れていても起動はできる。モデルは空から学び直す。
+/// Even if every row is broken, it can still start. The model relearns from empty.
 #[tokio::test]
 async fn a_wholly_corrupt_model_state_still_loads() {
     let dir = tempdir().unwrap();

@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! 外部プロセスによる予測モデル。
+//! Prediction model backed by an external process.
 //!
-//! [`protocol`] が契約、[`model`] がデーモン側の実装。輸送の形
-//! （子プロセス・NDJSON・プロセスグループごとの停止）は観測プラグインと同じ。
+//! [`protocol`] is the contract and [`model`] the daemon-side implementation. The transport
+//! (child process, NDJSON, stopping by process group) is the same as for observation plugins.
 
 mod model;
 pub mod protocol;

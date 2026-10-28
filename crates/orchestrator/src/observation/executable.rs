@@ -1,59 +1,64 @@
 #![forbid(unsafe_code)]
 
-//! open されたファイルが実行形式かどうか。
+//! Whether an opened file is an executable format.
 //!
-//! # なぜ実行形式で分けるのか
+//! # Why split by executable format
 //!
-//! open されたファイルには 2 種類ある。プログラムの一部として毎回同じものが
-//! 読まれるもの（実行ファイル、`dlopen` されるものを含むライブラリ）と、入力と
-//! して実行ごとに変わるもの（grep の検索対象、開いた文書、ログ）。prefetch が
-//! 当たるのは前者だけで、後者は exe からは予測できない。
+//! Opened files come in two kinds. Those read as part of the program, the
+//! same ones every time (executables, and libraries including those loaded
+//! with `dlopen`), and those that are input and change from run to run (the
+//! files grep searches, opened documents, logs). Prefetch only pays off for
+//! the former; the latter cannot be predicted from the exe.
 //!
-//! 実測では、open 由来の map のうち実行形式でないものが件数で 87%、合計 111 GiB
-//! （RAM の 3 倍超）を占め、ホーム以下を再帰 grep した 1 回で 597 万件が入った。
+//! In measurements, maps from opens that were not executable formats made up
+//! 87% by count and 111 GiB in total (over 3x RAM), and a single recursive
+//! grep under the home directory added 5.97 million entries.
 //!
-//! マップされているファイル（`/proc/[pid]/maps`）は種類を問わず学習する。
-//! フォント、アイコンキャッシュ、locale-archive のようにプログラムが決める
-//! 資源で、量もプロセスのアドレス空間で抑えられる。ここで調べるのは open
-//! されただけのファイルに限る。
+//! Mapped files (`/proc/[pid]/maps`) are learned regardless of kind. They are
+//! resources the program decides on, such as fonts, icon caches and
+//! locale-archive, and their volume is bounded by the process's address
+//! space. Only files that were merely opened are checked here.
 //!
-//! # 判定は読み込む側の目印に合わせる
+//! # The check follows the marker the loader uses
 //!
-//! | 形式 | 読み込む側 | 目印 |
+//! | Format | Loader | Marker |
 //! |---|---|---|
-//! | ELF | カーネル、ld.so | マジック `\x7fELF` |
-//! | MZ（PE と DOS） | Wine/Proton、.NET | マジック `MZ` |
-//! | `.jar` | JVM（クラスパスはファイル名で選ぶ） | 拡張子 |
-//! | `.asar` | Electron（`resources/app.asar` を名前で探す） | 拡張子 |
+//! | ELF | kernel, ld.so | magic `\x7fELF` |
+//! | MZ (PE and DOS) | Wine/Proton, .NET | magic `MZ` |
+//! | `.jar` | JVM (the classpath selects by file name) | extension |
+//! | `.asar` | Electron (looks up `resources/app.asar` by name) | extension |
 //!
-//! PE を入れるのは、Wine がセクションのアラインメントがページに揃っていない
-//! PE（他社製のアプリやゲームの大半）を、先頭 4 KiB だけ mmap して本体を
-//! `read()` で無名メモリへ読むため。マップからはヘッダしか見えない（実測:
-//! 2 MB の `MediaCoder.exe` で 4096 バイト）。`.jar` と `.asar` も mmap されずに
-//! 読まれる。`.jar` を拡張子で見るのは、ZIP のマジックが `.docx` や `.epub` と
-//! 共通で区別の役に立たないから。
+//! PE is included because, for a PE whose section alignment is not
+//! page-aligned (most third-party apps and games), Wine mmaps only the first
+//! 4 KiB and reads the body into anonymous memory with `read()`. Only the
+//! header is visible from the maps (measured: 4096 bytes for the 2 MB
+//! `MediaCoder.exe`). `.jar` and `.asar` are also read without being mmapped.
+//! `.jar` is checked by extension because the ZIP magic is shared with
+//! `.docx` and `.epub` and does not help tell them apart.
 //!
-//! `.py`、`.pyc`、`.js`、`.class` は入れない。ローダーは名前で選ぶが、ほとんどは
-//! 共有のインタプリタが引数に応じて読むもので、exe からは予測できない。
+//! `.py`, `.pyc`, `.js` and `.class` are not included. Their loaders select by
+//! name, but most of them are read by a shared interpreter according to its
+//! arguments, and cannot be predicted from the exe.
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-/// 中身で判定する形式のマジック。
+/// Magics of the formats identified by content.
 const MAGICS: [&[u8]; 2] = [b"\x7fELF", b"MZ"];
 
-/// 名前で判定する形式の拡張子（大文字小文字を問わない）。
+/// Extensions of the formats identified by name (case-insensitive).
 const EXTENSIONS: [&str; 2] = ["jar", "asar"];
 
-/// 開いたファイル `file`（パス `path`）が実行形式か。読めなければ中身では判定しない。
+/// Whether the opened file `file` (path `path`) is an executable format. If it
+/// cannot be read, it is not judged by content.
 ///
-/// 位置指定読みなので、`file` のオフセットは動かさない。
+/// This uses a positioned read, so the offset of `file` does not move.
 pub(crate) fn is_executable(file: &File, path: &Path) -> bool {
     has_executable_extension(path) || starts_with_executable_magic(file)
 }
 
-/// パスを開いて [`is_executable`] を調べる。開けなければ拡張子だけで判定する。
+/// Opens the path and checks [`is_executable`]. If it cannot be opened, only the extension decides.
 pub(crate) fn is_executable_path(path: &Path) -> bool {
     has_executable_extension(path)
         || File::open(path).is_ok_and(|file| starts_with_executable_magic(&file))
@@ -90,7 +95,7 @@ mod tests {
         assert!(is_executable_path(&std::env::current_exe().unwrap()));
 
         let dir = tempfile::tempdir().unwrap();
-        // 拡張子が何であれ、中身が PE なら実行形式（Wine は名前でなく中身を見る）。
+        // Whatever the extension, PE content is an executable (Wine looks at content, not name).
         let pe = write(dir.path(), "GAME.BIN", b"MZ\x90\x00\x03\x00");
         assert!(is_executable_path(&pe), "MZ");
     }
@@ -98,35 +103,38 @@ mod tests {
     #[test]
     fn archives_of_code_are_recognised_by_their_name() {
         let dir = tempfile::tempdir().unwrap();
-        // 中身は ZIP（.docx と同じマジック）。区別できるのは名前だけ。
+        // The content is ZIP (same magic as .docx). Only the name tells them apart.
         let jar = write(dir.path(), "Core.jar", b"PK\x03\x04");
         let asar = write(dir.path(), "app.asar", b"\x04\x00\x00\x00");
         let upper = write(dir.path(), "LEGACY.JAR", b"PK\x03\x04");
         let docx = write(dir.path(), "report.docx", b"PK\x03\x04");
         assert!(is_executable_path(&jar));
         assert!(is_executable_path(&asar));
-        assert!(is_executable_path(&upper), "大文字の拡張子");
-        assert!(!is_executable_path(&docx), "同じ ZIP でも文書は入力");
+        assert!(is_executable_path(&upper), "upper-case extension");
+        assert!(
+            !is_executable_path(&docx),
+            "a document is input even though it is also ZIP"
+        );
     }
 
     #[test]
     fn data_short_and_missing_files_are_not_executable() {
         let dir = tempfile::tempdir().unwrap();
         let text = write(dir.path(), "notes.txt", b"an ELF file starts with \x7fELF");
-        assert!(!is_executable_path(&text), "途中に現れても実行形式ではない");
         assert!(
-            !is_executable_path(&write(dir.path(), "m", b"M")),
-            "1 バイト"
+            !is_executable_path(&text),
+            "appearing mid-file does not make it executable"
         );
-        assert!(!is_executable_path(&write(dir.path(), "e", b"")), "空");
+        assert!(!is_executable_path(&write(dir.path(), "m", b"M")), "1 byte");
+        assert!(!is_executable_path(&write(dir.path(), "e", b"")), "empty");
         for name in ["script.py", "mod.pyc", "index.js", "Main.class"] {
             assert!(
                 !is_executable_path(&write(dir.path(), name, b"#!x")),
-                "{name}: 共有インタプリタが引数に応じて読む"
+                "{name}: read by a shared interpreter according to its arguments"
             );
         }
         assert!(!is_executable_path(&dir.path().join("missing")));
-        assert!(!is_executable_path(dir.path()), "ディレクトリ");
+        assert!(!is_executable_path(dir.path()), "directory");
     }
 
     #[test]

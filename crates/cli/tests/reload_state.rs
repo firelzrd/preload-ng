@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! SIGHUP で学習が消える回帰テスト（実バイナリ・実 DB・本物のシグナル）。
+//! Regression test for SIGHUP wiping the learning (real binary, real DB, real signal).
 //!
-//! `orchestrator` 側にも同じバグのテストがあるが、あれはライブラリの内側から
-//! `ControlEvent::Reload` を直接送っている。こっちは実バイナリを起動して本物の
-//! SIGHUP を送るので、シグナルの取りつけ（`install_signal_handlers`）と
-//! `build_reload_bundle` が組み立てる**空のモデル**まで通る。
+//! `orchestrator` has a test for the same bug, but it sends `ControlEvent::Reload`
+//! directly from inside the library. This one starts the real binary and sends a real
+//! SIGHUP, so it goes through the signal wiring (`install_signal_handlers`) and the
+//! **empty model** that `build_reload_bundle` builds.
 //!
-//! 壊れていたころの挙動: SIGHUP はモデルを空のまま差し替えるので、そのあとの
-//! 最初の保存で `model_state` が 0 行になる。`exes` / `maps` / `exe_maps` は
-//! `Stores` 側にあるので無傷。つまり DB を開いても「学習した辺だけ消えた」形で、
-//! 原因がリロードだと分からない。
+//! The broken behaviour: SIGHUP swapped in the model still empty, so the first save after
+//! it left `model_state` with 0 rows. `exes` / `maps` / `exe_maps` live in `Stores`
+//! and were unharmed. So opening the DB showed "only the learned edges are gone", with
+//! nothing pointing at the reload as the cause.
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// 自動保存も停止時の保存も止める。保存が起きるのは SIGUSR2 のときだけ。
-/// 学習状態に印を付ける値。再学習ではこの値は出ないので、消えたかどうか分かる。
+/// Disables both autosave and the save on stop. A save happens only on SIGUSR2. A value that marks
+/// the learned state. Relearning never produces it, so whether it vanished is visible.
 const MARKER: f64 = 7.0;
 
 const CONFIG: &str = "\
@@ -43,9 +43,9 @@ autosave = 3600
 save_on_shutdown = false
 ";
 
-/// Markov の行の値（21 個）に印を付けて返す。
+/// Returns the values of a Markov row (21 of them) with a mark.
 ///
-/// 先頭だけ `MARKER` にして、再学習で作り直された辺と区別できるようにする。
+/// Only the first is set to `MARKER`, so it can be told apart from edges rebuilt by relearning.
 const fn marked_row_len() -> usize {
     21
 }
@@ -56,19 +56,20 @@ fn marked_values() -> Vec<f64> {
     values
 }
 
-/// 学習状態を 3 本入れた DB を作る。返り値は入れた行数。
+/// Builds a DB holding 3 learned-state rows. Returns the number of rows inserted.
 async fn seed(db: &Path) -> usize {
     let config = config::Config::default();
-    // 空のモデルに名乗らせて、名前と版を借りる。行の形を変えたらテストが先に気づく。
+    // Let an empty model introduce itself, and borrow its name and version. If the row shape
+    // changes, the test notices first.
     let probe = MarkovModel::new(&config).save_state(&Stores::default());
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_secs();
 
-    // exe は実在するパスにしておく。起動時の prune（`PreloadEngine::prune_missing`）は
-    // map しか消さないが、モデルの行は exe をパスで指すので、実在させておけば
-    // どの経路でも引き当てが外れない。DB の隣に空ファイルを作っておけば安心。
+    // The exes are paths that exist. The prune at startup (`PreloadEngine::prune_missing`)
+    // removes only maps, but model rows refer to exes by path, so making them exist keeps
+    // lookups from missing on any path. Creating empty files next to the DB is enough.
     let dir = db.parent().expect("db sits in a directory");
     let exe_paths: Vec<PathBuf> = (0..4).map(|i| dir.join(format!("exe{i}"))).collect();
     for path in &exe_paths {
@@ -83,8 +84,9 @@ async fn seed(db: &Path) -> usize {
             last_seen_time: Some(now),
         })
         .collect();
-    // Markov の行は 21 値（time_to_leave 4 + 遷移確率 4x4 + both_running_time 1）。
-    // 形が合わないとモデルが行を捨てるので、下の基準値の検査で分かる。
+    // A Markov row has 21 values (time_to_leave 4 + transition probabilities 4x4 +
+    // both_running_time 1). If the shape is wrong the model drops the row, which the baseline check
+    // below catches.
     let rows: Vec<ModelRow> = (0..3)
         .map(|i| ModelRow {
             keys: vec![exe_paths[i].clone(), exe_paths[i + 1].clone()],
@@ -121,7 +123,7 @@ async fn seed(db: &Path) -> usize {
     seeded
 }
 
-/// DB に保存された `model_state` の行数。
+/// The number of `model_state` rows saved in the DB.
 fn model_rows(db: &Path) -> i64 {
     let out = Command::new("sqlite3")
         .arg(db)
@@ -134,11 +136,11 @@ fn model_rows(db: &Path) -> i64 {
         .unwrap_or(-1)
 }
 
-/// 印（`MARKER`）を値に持つ行の数。
+/// The number of rows that have the mark (`MARKER`) as a value.
 ///
-/// 行数だけではこのバグを追えない。空のモデルに差し替わっても、次の tick が
-/// 活動中の exe 同士に辺を張り直すので、行数は元に戻る。消えたのは**学習した値**
-/// なので、値の方を見る。
+/// The row count alone cannot track this bug. Even after the swap to an empty model, the
+/// next tick redraws edges between active exes, so the row count recovers. What vanished
+/// is the **learned values**, so look at the values.
 fn marked_rows(db: &Path) -> i64 {
     let out = Command::new("sqlite3")
         .arg(db)
@@ -180,26 +182,28 @@ async fn sighup_does_not_wipe_the_learned_model_state() {
         .expect("spawn daemon");
     let pid = Pid::from_raw(child.id() as i32);
 
-    // 起動して状態を読み込むのを待つ。
+    // Wait for it to start and load the state.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    // 保存 1（SIGUSR2）。ここが基準値。シードが復元できていなければ別の手当てが必要。
+    // Save 1 (SIGUSR2). This is the baseline. If the seed was not restored, something else needs
+    // fixing.
     kill(pid, Signal::SIGUSR2).expect("first save");
     tokio::time::sleep(Duration::from_millis(800)).await;
     let before = model_rows(&db);
     let marked_before = marked_rows(&db);
-    // 起動後の 1 tick でモデルは増える（活動中の exe 同士に辺が張られる）。
-    // 行数は減っていなければよい。印のほうは、シードした分がそのまま残るはず。
+    // The tick after startup grows the model (edges are drawn between active exes).
+    // The row count only has to not drop. The marks should survive exactly as seeded.
     assert!(
         before >= seeded as i64,
-        "起動直後の保存に学習状態が残っていない（シード {seeded} / 実際 {before}）"
+        "the save right after startup lost the learned state (seeded {seeded} / actual {before})"
     );
     assert!(
         marked_before >= seeded as i64,
-        "シードした学習値が起動直後の保存に残っていない（印 {marked_before} / シード {seeded}）"
+        "the seeded learned values are missing from the save right after startup \
+         (marked {marked_before} / seeded {seeded})"
     );
 
-    // SIGHUP → もう一度保存。
+    // SIGHUP -> save again.
     kill(pid, Signal::SIGHUP).expect("sighup");
     tokio::time::sleep(Duration::from_millis(800)).await;
     kill(pid, Signal::SIGUSR2).expect("second save");
@@ -212,12 +216,13 @@ async fn sighup_does_not_wipe_the_learned_model_state() {
 
     assert!(
         after >= before,
-        "SIGHUP 後の保存で model_state が減った ({before} -> {after})。\
-         再読み込みが空のモデルに差し替えたまま保存されている"
+        "model_state shrank in the save after SIGHUP ({before} -> {after}). \
+         The reload swapped in an empty model and saved it as is"
     );
     assert!(
         marked_after >= marked_before,
-        "SIGHUP 後の保存で学習した値が消えた（印 {marked_before} -> {marked_after}）。\
-         行数は再学習で戻っても、覚え直した値は元の学習ではない"
+        "the learned values vanished in the save after SIGHUP \
+         (marked {marked_before} -> {marked_after}). Even if relearning restores the row count, \
+         the relearned values are not the original learning"
     );
 }

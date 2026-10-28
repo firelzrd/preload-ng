@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// 外部プロセスとして起動する観測プラグイン。
+/// An observer plugin launched as an external process.
 ///
 /// ```toml
 /// [[system.plugin]]
@@ -14,25 +14,25 @@ use std::path::PathBuf;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginSpec {
-    /// 診断に出る名前。情報源の名前としてログと status に現れる。
+    /// The name shown in diagnostics. Appears in logs and status as the source name.
     pub name: String,
 
-    /// 起動するコマンド。絶対パスで書くこと。
+    /// The command to launch. Use an absolute path.
     pub command: PathBuf,
 
     #[serde(default)]
     pub args: Vec<String>,
 
-    /// exec の前に降格するユーザ名。
+    /// The user name to drop privileges to before exec.
     ///
-    /// preload-ng は root + `CAP_SYS_ADMIN` で常駐する。第三者のコードを同じ特権で
-    /// 走らせない、というのがプラグインをプロセス外に置く主な理由のひとつなので、
-    /// 監視に root が要らないなら指定するのが望ましい。
+    /// preload-ng runs resident as root + `CAP_SYS_ADMIN`. Not running third-party code
+    /// with the same privileges is one of the main reasons plugins live out of process,
+    /// so set this if the monitoring does not need root.
     #[serde(default)]
     pub user: Option<String>,
 }
 
-/// 外部プロセスとして起動する予測器プラグイン。
+/// A predictor plugin launched as an external process.
 ///
 /// ```toml
 /// [system.predictor]
@@ -41,7 +41,8 @@ pub struct PluginSpec {
 /// timeout_ms = 5000
 /// ```
 ///
-/// 観測プラグイン（`[[system.plugin]]`）と違い単数。予測器は 1 つしか選べない。
+/// Unlike observer plugins (`[[system.plugin]]`), this is singular: only one predictor can be
+/// chosen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PredictorSpec {
     pub command: PathBuf,
@@ -49,14 +50,14 @@ pub struct PredictorSpec {
     #[serde(default)]
     pub args: Vec<String>,
 
-    /// exec の前に降格するユーザ名。
+    /// The user name to drop privileges to before exec.
     #[serde(default)]
     pub user: Option<String>,
 
-    /// 応答を待つ上限（ミリ秒）。省略時は `cycle` の 1/4。
+    /// Upper bound on the wait for a response (milliseconds). Defaults to 1/4 of `cycle`.
     ///
-    /// これは tick 全体の予算を予測器が食い潰さないための上限であって、
-    /// プラグインの応答時間の目安ではない。超えた tick は内蔵の予測器へ退避する。
+    /// This is a cap that keeps the predictor from eating the whole tick budget, not a target
+    /// response time for the plugin. A tick that exceeds it falls back to the built-in predictor.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }

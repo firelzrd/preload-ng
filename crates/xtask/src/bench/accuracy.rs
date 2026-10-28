@@ -1,19 +1,20 @@
-//! 予測精度の学習曲線を採る。
+//! Records the learning curve of prediction accuracy.
 //!
-//! 隔離したデーモンを起動し、決まった順序でアプリを繰り返し起動して、各周回の
-//! precision / recall を status ソケットから読む。
+//! Starts an isolated daemon, launches apps repeatedly in a fixed order, and reads each
+//! round's precision / recall from the status socket.
 //!
-//! # なぜ学習曲線なのか
+//! # Why a learning curve
 //!
-//! 最終的な精度だけを見ると、「立ち上がりが速くなった」変更と「上限が上がった」
-//! 変更の区別がつかない。両者は別の性質で、前者は再起動直後の体験に効き、後者は
-//! 定常状態に効く。周回ごとの値を残せば、どちらが動いたかを後から言える。
+//! Looking only at the final accuracy cannot tell a change that "ramps up faster" from one
+//! that "raises the ceiling". The two are different properties: the former affects the
+//! experience right after a restart, the latter the steady state. Keeping the per-round
+//! values lets us say later which one moved.
 //!
-//! # 何を測っていないか
+//! # What this does not measure
 //!
-//! ここで出るのは合成ワークロードでの値であり、実際の利用の精度ではない。
-//! 決まった順序を繰り返すので、実利用より当てやすい。**変更の前後を比べるための
-//! 相対指標**として使うもので、絶対値に意味を持たせてはいけない。
+//! The numbers here come from a synthetic workload, not accuracy in real use. It repeats a
+//! fixed order, so it is easier to predict than real use. It is meant as a **relative metric
+//! for comparing before and after a change**; do not read meaning into the absolute values.
 
 use crate::stats::Summary;
 use anyhow::{Context, Result, bail};
@@ -24,15 +25,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// 1 周回の観測。
+/// Observation of one round.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Round {
     pub round: usize,
     pub scan_id: u64,
     pub precision: f32,
     pub recall: f32,
-    /// 実行形式の open に限った recall。open されただけのファイルは実行形式しか
-    /// 学習しないので、学習の範囲での的中率はこちら。この欄を持たない古い記録は 0。
+    /// Recall limited to opens of executables. Files that are only opened teach the model
+    /// nothing but executables, so this is the hit rate within the scope of learning. Old
+    /// records without this field read 0.
     #[serde(default)]
     pub recall_executable: f32,
     pub hits: u64,
@@ -51,7 +53,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// 全周回の precision。ローリング集計なので後半ほど安定する。
+    /// Precision over all rounds. It is a rolling aggregate, so later rounds are more stable.
     pub fn precision_summary(&self) -> Option<Summary> {
         Summary::from_samples(
             &self
@@ -82,7 +84,7 @@ impl Outcome {
         )
     }
 
-    /// 最後の 1/3 の平均 recall。立ち上がりを除いた定常値の目安。
+    /// Mean recall over the last third. A rough steady-state value with the ramp-up removed.
     pub fn settled_recall(&self) -> Option<f32> {
         if self.rounds.is_empty() {
             return None;
@@ -92,7 +94,7 @@ impl Outcome {
         Some(tail.iter().map(|r| r.recall).sum::<f32>() / tail.len() as f32)
     }
 
-    /// 最後の 1/3 の平均の実行形式 recall（[`Round::recall_executable`]）。
+    /// Mean executable recall ([`Round::recall_executable`]) over the last third.
     pub fn settled_recall_executable(&self) -> Option<f32> {
         if self.rounds.is_empty() {
             return None;
@@ -108,13 +110,13 @@ pub struct Options {
     pub config: PathBuf,
     pub socket: PathBuf,
     pub rounds: usize,
-    /// 1 周で起動するアプリ。順序は毎周同じにする（Markov が学習できるように）。
+    /// Apps launched in one round. The order is the same every round (so Markov can learn).
     pub apps: Vec<PathBuf>,
-    /// 1 周のあとに待つ時間。cycle より長くしないと tick が挟まらない。
+    /// Time to wait after one round. Unless it is longer than the cycle, no tick fits in.
     pub settle: Duration,
 }
 
-/// デーモンを起動し、ワークロードを回し、周回ごとの精度を採る。
+/// Starts the daemon, runs the workload, and records the accuracy of each round.
 pub fn run(options: &Options) -> Result<Outcome> {
     if options.apps.is_empty() {
         bail!("no applications to run; the workload would measure nothing");
@@ -123,8 +125,8 @@ pub fn run(options: &Options) -> Result<Outcome> {
         bail!("rounds must be at least 1");
     }
 
-    // 前回の残骸があると bind に失敗する。デーモン側も片付けるが、こちらでも
-    // 消しておくと失敗の原因を 1 つ減らせる。
+    // Leftovers from the previous run make bind fail. The daemon cleans up too, but
+    // removing it here as well removes one cause of failure.
     let _ = std::fs::remove_file(&options.socket);
 
     let mut daemon = Daemon::start(options)?;
@@ -134,8 +136,8 @@ pub fn run(options: &Options) -> Result<Outcome> {
 
     for round in 1..=options.rounds {
         for app in &options.apps {
-            // 失敗しても止めない。1 つ起動できないアプリのために計測全体を
-            // 捨てるより、記録して続けるほうがよい。
+            // Do not stop on failure. Recording it and continuing is better than throwing
+            // away the whole measurement because one app could not be launched.
             if let Err(err) = run_once(app) {
                 notes.push(format!("round {round}: {} failed: {err}", app.display()));
             }
@@ -207,8 +209,8 @@ impl Daemon {
             socket: options.socket.clone(),
         };
 
-        // ソケットが現れるまで待つ。fanotify のマウント列挙があるので即座では
-        // ないが、待ち続けても仕方ないので上限を切る。
+        // Wait for the socket to appear. It is not immediate because of fanotify's mount
+        // enumeration, but waiting forever is pointless, so there is a limit.
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if daemon.socket.exists() && UnixStream::connect(&daemon.socket).is_ok() {
@@ -246,10 +248,10 @@ impl Daemon {
     }
 }
 
-/// スナップショットのうちこのベンチが使う部分だけを取り出す。
+/// Extracts only the parts of the snapshot this benchmark uses.
 ///
-/// `StatusSnapshot` をそのまま deserialize すると、スキーマが増えるたびに
-/// ここも直す必要が出る。必要なフィールドだけ拾えば無関係な変更に影響されない。
+/// Deserializing `StatusSnapshot` as is would mean fixing this every time the schema grows.
+/// Picking only the needed fields keeps it unaffected by unrelated changes.
 #[derive(Debug, Deserialize)]
 struct Sample {
     scan_id: u64,
@@ -257,16 +259,16 @@ struct Sample {
     prefetch: SamplePrefetch,
     accuracy: SampleAccuracy,
     timings: SampleTimings,
-    /// 予測プラグインを使ったときだけ載る。古いデーモンは送らない。
+    /// Present only when a prediction plugin is used. Old daemons do not send it.
     #[serde(default)]
     predictor: Option<SamplePredictor>,
 }
 
-/// 実際にどの予測器が動いたか。
+/// Which predictor actually ran.
 ///
-/// プラグインが起動できないと、デーモンは黙って組み込みの予測器へ退避する。
-/// これを見ないと、プラグインの数字のつもりで組み込みの数字を読むことになる
-/// （実際に、実行権限のないプラグインで 1 回そうなった）。
+/// When the plugin fails to start, the daemon silently falls back to the built-in
+/// predictor. Without checking this, you end up reading the built-in numbers as if they were
+/// the plugin's (this actually happened once, with a plugin lacking execute permission).
 #[derive(Debug, Clone, Deserialize)]
 struct SamplePredictor {
     configured: String,
@@ -289,7 +291,7 @@ struct SamplePrefetch {
 struct SampleAccuracy {
     precision: f32,
     recall: f32,
-    /// 古いデーモンは送らない。
+    /// Old daemons do not send it.
     #[serde(default)]
     recall_executable: f32,
     hits: u64,
@@ -335,13 +337,13 @@ impl Sample {
     }
 }
 
-/// ベンチ用の設定ファイルを書く。
+/// Writes the configuration file for the benchmark.
 ///
-/// 実運用の設定を汚さないよう、状態 DB も一時ディレクトリへ置く。`cycle` を
-/// 短くするのは、周回あたり必ず tick が挟まるようにするため。
+/// The state DB also goes into a temporary directory so the production configuration is not
+/// polluted. `cycle` is short so that a tick always falls within each round.
 ///
-/// `predictor` を渡すと、その予測プラグイン（コマンドと引数）を使う。組み込みの
-/// Markov と同じワークロードで比べるため。
+/// Passing `predictor` uses that prediction plugin (command and arguments), to compare it
+/// with the built-in Markov on the same workload.
 pub fn write_config(
     dir: &Path,
     cycle_secs: u64,
@@ -438,8 +440,8 @@ mod tests {
 
     #[test]
     fn settled_recall_uses_the_last_third() {
-        // 立ち上がりを含めると、学習が速くなった変更と上限が上がった変更の
-        // 区別がつかなくなる。
+        // Including the ramp-up makes it impossible to tell a change that learns faster
+        // from one that raises the ceiling.
         let outcome = Outcome {
             rounds: vec![
                 round(1, 0.0, 0.0),
@@ -490,14 +492,14 @@ mod tests {
                 .filter(|l| l.trim_start().starts_with(char::is_numeric))
                 .count(),
             3,
-            "周回ごとに 1 行\n{table}"
+            "one line per round\n{table}"
         );
         assert!(table.contains("note: something was skipped"), "{table}");
     }
 
     #[test]
     fn a_status_snapshot_parses_into_a_sample() {
-        // フィールドを増やしても壊れないこと（必要な分だけ拾う）。
+        // Adding fields must not break it (it picks only what it needs).
         let json = r#"{
             "schema_version": 2, "app_version": "0.3.4", "scan_id": 42,
             "model_time": 100, "uptime": {"secs":1,"nanos":0},
@@ -538,14 +540,14 @@ mod tests {
 
     #[test]
     fn generated_config_points_at_the_temp_state_db() {
-        // 実運用の状態 DB を汚さないこと。
+        // Must not pollute the production state DB.
         let dir = tempfile::tempdir().unwrap();
         let path = write_config(dir.path(), 5, None).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("cycle = 5"), "{text}");
         assert!(
             text.contains(dir.path().to_str().unwrap()),
-            "state_path が一時ディレクトリを指していない:\n{text}"
+            "state_path does not point at the temp directory:\n{text}"
         );
         assert!(!text.contains("predictor"), "{text}");
     }

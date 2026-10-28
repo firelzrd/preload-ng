@@ -32,7 +32,7 @@ impl Scanner for StaticScanner {
     }
 }
 
-/// パスを指定してスコアを置くテスト用モデル。学習も永続化もしない。
+/// A test model that places scores on given paths. It neither learns nor persists.
 #[derive(Debug)]
 struct PathScoreModel {
     scores: Vec<(Arc<Path>, f32)>,
@@ -43,10 +43,10 @@ impl PredictionModel for PathScoreModel {
 
     fn predict(&mut self, ctx: ModelContext<'_>) -> Prediction {
         let stores = ctx.stores;
-        // このダブルは map を直接狙うためのものだが、モデルが出すのは exe の
-        // スコア。map に付けたいスコアを、その map を使う exe へ付け替える。
-        // `derive_map_scores` が同じ値を map へ戻す（exe が 1 つなら
-        // 1 - (1 - s) = s）。
+        // This double is meant to target maps directly, but what a model outputs is exe
+        // scores. The score meant for a map is moved onto the exe that uses that map.
+        // `derive_map_scores` carries the same value back to the map (with one exe,
+        // 1 - (1 - s) = s).
         let mut exe_scores = rustc_hash::FxHashMap::default();
         for (map_id, map) in stores.maps.iter() {
             let Some(score) = self
@@ -96,7 +96,8 @@ impl Prefetcher for SpyPrefetcher {
         stores: &orchestrator::stores::Stores,
     ) -> PrefetchReport {
         self.plans.lock().unwrap().push(plan.clone());
-        // 「全部実際に読んだ」ふりをする spy。パス別の実読みちも同じ扱いにする。
+        // A spy that pretends "everything was actually read". Per-path actual reads are treated the
+        // same way.
         let mut fetched_per_path: rustc_hash::FxHashMap<Arc<Path>, u64> =
             rustc_hash::FxHashMap::default();
         for map_id in &plan.maps {
@@ -209,10 +210,10 @@ async fn engine_tick_flows_through_pipeline() {
 
 #[tokio::test]
 async fn engine_persists_and_loads_state() {
-    // 起動時の prune（`PreloadEngine::load` 内の `prune_missing`）は、ディスクから
-    // 消えた map を記帳から外す（exe は外さない）。このテストは「保存→再読込で
-    // 残るもの」を見るので、パスは実在させる。実在しないパスの扱いは
-    // `tests/startup_prune.rs`。
+    // The prune at startup (`prune_missing` in `PreloadEngine::load`) removes maps that
+    // disappeared from disk from the records (not exes). This test looks at "what survives
+    // save -> reload", so the paths are made to exist. Nonexistent paths are handled in
+    // `tests/startup_prune.rs`.
     let dir = tempdir().unwrap();
     let exe_path: Arc<Path> = Arc::from(dir.path().join("exe").as_path());
     let map_a: Arc<Path> = Arc::from(dir.path().join("map-a").as_path());

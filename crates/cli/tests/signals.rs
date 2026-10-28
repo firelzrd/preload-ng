@@ -61,8 +61,8 @@ mod unix {
 
     fn write_config(path: &Path, autosave: u64) -> io::Result<()> {
         let contents = format!(
-            // `cycle = 1` は下限。0 は構文として通るが動く設定ではなかった
-            // （tick が休まずに CPU 1 コアを飽和させる）ので、読み込み時に弾かれる。
+            // `cycle = 1` is the lower bound. 0 parses but was not a working setting
+            // (the tick never sleeps and saturates one CPU core), so it is rejected on load.
             "[model]\ncycle = 1\nminsize = 0\n\n[system]\n\
 doscan = false\n\
 dopredict = false\n\

@@ -1,14 +1,14 @@
-//! 表示用の数値整形。
+//! Number formatting for display.
 //!
-//! すべて純関数。TUI の描画コードから切り離してあるのは、桁揃えや丸めの誤りが
-//! 一番起きやすく、かつ端末を起動せずに検証できる部分だから。
+//! All pure functions. They are kept apart from the TUI drawing code because alignment and
+//! rounding mistakes are the most likely there, and they can be verified without a terminal.
 
 use std::time::Duration;
 
-/// バイト数を人間が読める単位にする。
+/// Converts a byte count to human-readable units.
 ///
-/// 1024 進で、小数点以下 1 桁。KiB 未満はバイトのまま整数で出す（`0.1 KiB` より
-/// `64 B` のほうが読みやすい）。
+/// Base 1024, one decimal place. Below a KiB it stays an integer in bytes (`64 B` reads
+/// better than `0.1 KiB`).
 pub fn bytes(value: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     if value < 1024 {
@@ -24,10 +24,10 @@ pub fn bytes(value: u64) -> String {
     format!("{scaled:.1} {}", UNITS[unit])
 }
 
-/// 0.0..=1.0 の比率をパーセント表記にする。
+/// Formats a 0.0..=1.0 ratio as a percentage.
 ///
-/// 範囲外の値は丸めずにそのまま出す。丸めて隠すと、比率計算のバグが表示上
-/// 正常に見えてしまう。
+/// Out-of-range values are shown as is, not clamped. Clamping would hide them and make a
+/// bug in the ratio calculation look normal on screen.
 pub fn percent(ratio: f32) -> String {
     if !ratio.is_finite() {
         return "--".to_string();
@@ -35,15 +35,15 @@ pub fn percent(ratio: f32) -> String {
     format!("{:.1}%", ratio * 100.0)
 }
 
-/// 所要時間をミリ秒表記にする。tick の各段は概ね 0.1ms〜100ms の範囲に収まる。
+/// Formats a duration in milliseconds. Each tick stage mostly falls within 0.1ms to 100ms.
 pub fn millis(value: Duration) -> String {
     format!("{:.1} ms", value.as_secs_f64() * 1000.0)
 }
 
-/// 稼働時間を `HH:MM:SS` にする。日をまたぐ場合は時間が 24 を超えて増える。
+/// Formats uptime as `HH:MM:SS`. Past a day, the hours keep growing beyond 24.
 ///
-/// `3d 04:05:06` のような表記にしないのは、桁数が変わるとヘッダの幅が動いて
-/// 落ち着かないため。
+/// It avoids a form like `3d 04:05:06` because a changing digit count moves the header's
+/// width, which is distracting.
 pub fn uptime(value: Duration) -> String {
     let total = value.as_secs();
     let hours = total / 3600;
@@ -52,10 +52,10 @@ pub fn uptime(value: Duration) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
-/// 比率をゲージ用の 0..=100 に落とす。範囲外はクランプする。
+/// Maps a ratio to 0..=100 for a gauge. Out-of-range values are clamped.
 ///
-/// ratatui の `Gauge::percent` は 100 を超えるとパニックするので、ここで必ず
-/// 止める。表示のために値を歪めているので、実数はゲージのラベルに別途出すこと。
+/// ratatui's `Gauge::percent` panics above 100, so this must always stop it here. The value
+/// is distorted for display, so show the real number separately in the gauge's label.
 pub fn gauge_percent(ratio: f32) -> u16 {
     if !ratio.is_finite() || ratio <= 0.0 {
         return 0;
@@ -63,10 +63,10 @@ pub fn gauge_percent(ratio: f32) -> u16 {
     ((ratio * 100.0).round() as i64).clamp(0, 100) as u16
 }
 
-/// 長いパスを右端優先で切り詰める。
+/// Shortens a long path, keeping the right end.
 ///
-/// 左を削るのは、`/usr/lib/x86_64-linux-gnu/...` のような前置きより末尾の
-/// ファイル名のほうが識別に効くため。
+/// The left side is cut because the trailing file name identifies a file better than a
+/// prefix like `/usr/lib/x86_64-linux-gnu/...`.
 pub fn truncate_path(path: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -102,10 +102,10 @@ mod tests {
 
     #[test]
     fn bytes_saturate_at_the_largest_unit() {
-        // u64::MAX は 16 EiB 相当。PiB で頭打ちになり、指数表記に化けないこと。
+        // u64::MAX is about 16 EiB. It tops out at PiB and must not turn into exponent notation.
         let s = bytes(u64::MAX);
         assert!(s.ends_with(" PiB"), "got {s}");
-        assert!(!s.contains('e'), "指数表記になっていない: {s}");
+        assert!(!s.contains('e'), "not in exponent notation: {s}");
     }
 
     #[test]
@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn percent_does_not_hide_out_of_range_values() {
-        // 比率計算がおかしいときに表示が正常に見えてしまわないこと。
+        // A broken ratio calculation must not look normal on screen.
         assert_eq!(percent(1.5), "150.0%");
         assert_eq!(percent(-0.2), "-20.0%");
     }
@@ -133,11 +133,7 @@ mod tests {
         assert_eq!(gauge_percent(0.0), 0);
         assert_eq!(gauge_percent(0.5), 50);
         assert_eq!(gauge_percent(1.0), 100);
-        assert_eq!(
-            gauge_percent(2.0),
-            100,
-            "Gauge::percent は 100 超でパニックする"
-        );
+        assert_eq!(gauge_percent(2.0), 100, "Gauge::percent panics above 100");
         assert_eq!(gauge_percent(-1.0), 0);
         assert_eq!(gauge_percent(f32::NAN), 0);
     }
@@ -151,7 +147,8 @@ mod tests {
 
     #[test]
     fn uptime_lets_hours_exceed_24() {
-        // 日数表記にすると幅が変わってヘッダが動く。時間を伸ばすほうを選ぶ。
+        // A day count would change the width and move the header. Growing the hours is the chosen
+        // option.
         assert_eq!(uptime(Duration::from_secs(90_000)), "25:00:00");
     }
 
@@ -163,9 +160,9 @@ mod tests {
 
     #[test]
     fn truncate_path_keeps_the_tail() {
-        // 収まるものはそのまま。
+        // What fits stays as is.
         assert_eq!(truncate_path("/usr/bin/firefox", 30), "/usr/bin/firefox");
-        // 溢れるときは先頭を削る。末尾のファイル名のほうが識別に効く。
+        // When it overflows, the head is cut. The trailing file name identifies a file better.
         assert_eq!(
             truncate_path("/usr/lib/x86_64/libxul.so", 12),
             "…4/libxul.so"
@@ -187,9 +184,9 @@ mod tests {
 
     #[test]
     fn truncate_path_handles_multibyte() {
-        // マルチバイトのマウント名（例: /media/user/ボリューム）で
-        // バイト境界を割らないこと。
-        let path = "/media/user/ボリューム/game/data.bin";
+        // A multibyte mount name (e.g. /media/user/Données) must not be
+        // cut in the middle of a character's bytes.
+        let path = "/media/user/Données/game/data.bin";
         let got = truncate_path(path, 10);
         assert_eq!(got.chars().count(), 10);
         assert!(got.starts_with('…'));

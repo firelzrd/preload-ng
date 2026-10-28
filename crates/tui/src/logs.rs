@@ -1,9 +1,9 @@
-//! tracing の出力を TUI のログ pane へ回すためのリングバッファ。
+//! A ring buffer that routes tracing output to the TUI's log pane.
 //!
-//! TUI モードでは端末を ratatui が占有するので、`tracing_subscriber::fmt` が
-//! stdout へ書くと画面が壊れる。かといってログを捨てると、prefetch の失敗や
-//! fanotify の警告といった「なぜ数字がこうなのか」の手がかりが消える。
-//! そこで stdout レイヤの代わりにこのレイヤを挿し、直近 N 行だけを保持する。
+//! In TUI mode ratatui owns the terminal, so `tracing_subscriber::fmt` writing to stdout
+//! breaks the screen. But dropping the logs loses the clues to "why the numbers look like
+//! this", such as prefetch failures and fanotify warnings. So this layer is added in place
+//! of the stdout layer and keeps only the latest N lines.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -13,7 +13,8 @@ use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
-/// 保持する行数。画面に出るのは十数行だが、スクロールできるよう余裕を持たせる。
+/// The number of lines kept. A dozen or so lines are on screen, but there is headroom for
+/// scrolling.
 const CAPACITY: usize = 512;
 
 #[derive(Debug, Clone)]
@@ -28,7 +29,7 @@ struct Buffer {
     lines: VecDeque<LogLine>,
 }
 
-/// TUI 側から読むためのハンドル。
+/// The handle the TUI side reads from.
 #[derive(Debug, Clone, Default)]
 pub struct LogBuffer {
     inner: Arc<Mutex<Buffer>>,
@@ -50,7 +51,7 @@ impl LogBuffer {
         guard.lines.push_back(line);
     }
 
-    /// 新しい順に最大 `limit` 行を返す。
+    /// Returns up to `limit` lines, newest first.
     pub fn recent(&self, limit: usize) -> Vec<LogLine> {
         let guard = match self.inner.lock() {
             Ok(g) => g,
@@ -71,7 +72,7 @@ impl LogBuffer {
         self.len() == 0
     }
 
-    /// `tracing_subscriber` に挿すレイヤを作る。
+    /// Builds the layer to add to `tracing_subscriber`.
     pub fn layer(&self) -> LogLayer {
         LogLayer {
             buffer: self.clone(),
@@ -96,10 +97,10 @@ impl<S: Subscriber> Layer<S> for LogLayer {
     }
 }
 
-/// イベントのフィールドを 1 行に畳む。
+/// Folds an event's fields into one line.
 ///
-/// `message` を先頭に置き、残りのフィールドを `key=value` で続ける。tracing の
-/// 構造化フィールドは prefetch の失敗理由などを載せているので、捨てずに残す。
+/// `message` comes first, followed by the remaining fields as `key=value`. tracing's
+/// structured fields carry things like the reason a prefetch failed, so they are kept.
 #[derive(Default)]
 struct MessageVisitor {
     message: String,
@@ -173,9 +174,13 @@ mod tests {
                 message: format!("line {i}"),
             });
         }
-        assert_eq!(buffer.len(), CAPACITY, "古い行が捨てられて上限に収まる");
+        assert_eq!(
+            buffer.len(),
+            CAPACITY,
+            "old lines are dropped so it stays within the cap"
+        );
 
-        // 残っているのは新しい側。
+        // What remains is the newer side.
         let newest = &buffer.recent(1)[0];
         assert_eq!(newest.message, format!("line {}", CAPACITY + 99));
     }
@@ -195,12 +200,12 @@ mod tests {
         assert_eq!(line.level, Level::INFO);
         assert!(
             line.message.contains("fanotify filesystem marks updated"),
-            "message が落ちている: {}",
+            "message is missing: {}",
             line.message
         );
         assert!(
             line.message.contains("marked=10"),
-            "構造化フィールドが落ちている: {}",
+            "structured fields are missing: {}",
             line.message
         );
     }

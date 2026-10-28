@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! prefetch の外側の境界。
+//! The outer boundary of prefetch.
 //!
-//! エンジンはこの trait しか知らない。実装は 2 つで、実際に読む
-//! [`ConcurrentPrefetcher`](super::ConcurrentPrefetcher)（戦略で振る舞いが決まる）と、
-//! 何もしない [`NoopPrefetcher`]。
+//! The engine knows only this trait. There are two implementations: the
+//! [`ConcurrentPrefetcher`](super::ConcurrentPrefetcher), which actually
+//! reads (its behavior is set by a strategy), and [`NoopPrefetcher`], which
+//! does nothing.
 //!
-//! `FetchStrategy` に一本化しないのは、`NoopPrefetcher` が「計画を受け取るが
-//! 何もしない」というレンジ単位の戦略では表現できない振る舞いを持つため。
+//! This is not merged into `FetchStrategy` because `NoopPrefetcher` has a
+//! behavior, "accept the plan but do nothing", that a per-range strategy
+//! cannot express.
 
 use crate::prefetch::{PrefetchPlan, PrefetchReport};
 use crate::stores::Stores;

@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! 二重起動ガードの実証。
+//! Demonstrates the single-instance guard.
 //!
-//! 状態の保存は「全部 DELETE してから書き直す」一括トランザクションなので、同じ
-//! 状態 DB を二つのインスタンスに書かせると、後から保存した側の学習結果だけが
-//! 残る。後から起動したほうを明確なエラーで止め、しかも先手が死ぬと次は通ること
-//! （ロックが死体として残らないこと）をここで確かめる。
+//! Saving the state is one transaction that "DELETEs everything, then rewrites", so if
+//! two instances write the same state DB, only the learning of the one that saved last
+//! survives. This checks that the later instance is stopped with a clear error, and that
+//! once the first one dies the next one gets through (the lock is not left behind as a corpse).
 //!
-//! `--no-persist` と `--once` は状態を書かないのでロックしない。それは
-//! `shutdown.rs` / `signals.rs` のほうが通ることで分かる。
+//! `--no-persist` and `--once` do not write the state, so they do not lock. That is shown
+//! by `shutdown.rs` / `signals.rs` passing.
 
 #![cfg(unix)]
 
@@ -81,7 +81,7 @@ fn a_second_instance_on_the_same_state_is_refused() -> io::Result<()> {
     write_config(&config_path, &state_path)?;
 
     let first = spawn_daemon(&config_path)?;
-    // 起動してロックを握るまで待つ。
+    // Wait until it starts and holds the lock.
     sleep(Duration::from_millis(800));
 
     let second = spawn_daemon(&config_path)?;
@@ -90,28 +90,28 @@ fn a_second_instance_on_the_same_state_is_refused() -> io::Result<()> {
 
     assert!(
         !output.status.success(),
-        "二つ目は失敗して終わること: {text}"
+        "the second one fails and exits: {text}"
     );
     assert!(
         text.contains("another preload-ng instance"),
-        "理由が明示されること: {text}"
+        "the reason is stated: {text}"
     );
     assert!(
         text.contains("state database"),
-        "なぜ駄目なのかを書くこと: {text}"
+        "it says why this is not allowed: {text}"
     );
 
-    // 先手を畳む。SIGINT で通常終了（終了時保存）させる。
+    // Shut down the first one. SIGINT makes it exit normally (with the save on exit).
     let pid = Pid::from_raw(first.id() as i32);
     kill(pid, Signal::SIGINT).ok();
     let first_output = wait_for_exit(first, Duration::from_secs(10))?;
     assert!(
         first_output.status.success(),
-        "先手は正常終了: {}",
+        "the first one exits cleanly: {}",
         text_of(&first_output)
     );
 
-    // ロックは死体として残らない。次は通る。
+    // The lock is not left behind as a corpse. The next one gets through.
     let mut third = spawn_daemon(&config_path)?;
     sleep(Duration::from_millis(800));
     assert!(
@@ -119,18 +119,18 @@ fn a_second_instance_on_the_same_state_is_refused() -> io::Result<()> {
             .try_wait()
             .map(|status| status.is_none())
             .unwrap_or(true),
-        "三つ目は起動したままのはず"
+        "the third one should still be running"
     );
     kill(Pid::from_raw(third.id() as i32), Signal::SIGINT).ok();
     let third_output = wait_for_exit(third, Duration::from_secs(10))?;
     let text = text_of(&third_output);
     assert!(
         third_output.status.success(),
-        "先手が消えれば起動できる: {text}"
+        "once the first one is gone, it can start: {text}"
     );
     assert!(
         !text.contains("another preload-ng instance"),
-        "もう先手はいない: {text}"
+        "the first one is no longer there: {text}"
     );
 
     Ok(())
@@ -138,8 +138,8 @@ fn a_second_instance_on_the_same_state_is_refused() -> io::Result<()> {
 
 #[test]
 fn no_persist_does_not_take_the_lock() -> io::Result<()> {
-    // ベンチやテストが本体のデーモンと同じ状態を読めること。状態を書かないなら
-    // 二重起動を止める理由はない。
+    // Benchmarks and tests can read the same state as the main daemon. If they do not
+    // write the state, there is no reason to stop a second instance.
     let dir = tempdir()?;
     let config_path = dir.path().join("config.toml");
     let state_path = dir.path().join("state.db");
@@ -161,7 +161,7 @@ fn no_persist_does_not_take_the_lock() -> io::Result<()> {
     let text = text_of(&output);
     assert!(
         output.status.success(),
-        "--no-persist --once は本体が動いていても通る: {text}"
+        "--no-persist --once gets through even while the main daemon runs: {text}"
     );
 
     kill(Pid::from_raw(first.id() as i32), Signal::SIGINT).ok();

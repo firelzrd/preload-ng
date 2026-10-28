@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! 外部プロセスを観測の情報源として扱う。
+//! Treats an external process as an observation source.
 //!
-//! デーモンがプラグインを子プロセスとして起動し、stdout から NDJSON を読み続ける。
-//! `collect()` は溜まった分を引き取るだけで、`FanotifySource` と同じ形になる。
+//! The daemon starts the plugin as a child process and keeps reading NDJSON from its stdout.
+//! `collect()` only takes what has accumulated, which gives it the same shape as
+//! `FanotifySource`.
 //!
-//! # 落ちても止まらない
+//! # It does not stop when the plugin crashes
 //!
-//! プラグインは第三者のコードで、落ちることを前提にする。子が死んだら
-//! 指数バックオフで起動し直し、その間 `collect()` は空を返す。デーモンは
-//! 他の情報源で走り続ける。監視が 1 つ止まることと prefetch が止まることは
-//! 別の事故で、前者を後者に昇格させない。
+//! Plugins are third-party code and are assumed to crash. When the child dies it is
+//! restarted with exponential backoff, and meanwhile `collect()` returns nothing. The daemon
+//! keeps running on the other sources. One monitor stopping and prefetch stopping are
+//! separate accidents, and the former is not escalated into the latter.
 
 use super::protocol::{Hello, PROTOCOL_VERSION, PluginMessage, PluginOrigin, to_event};
 use crate::error::Error;
@@ -26,39 +27,40 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-/// 再起動のバックオフ。連続で落ちるプラグインで CPU を焼かないための下限と、
-/// 復旧を諦めないための上限。
+/// Restart backoff. A lower bound so that a plugin that keeps crashing does not burn CPU,
+/// and an upper bound so that recovery is never given up.
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-/// 1 回の `collect` で引き取るイベント数の上限。
+/// Upper bound on the number of events taken in one `collect`.
 ///
-/// 暴走したプラグインが 1 tick でメモリを食い潰すのを防ぐ。超えた分は
-/// 取りこぼしとして数える。
+/// Prevents a runaway plugin from eating up memory in one tick. Anything beyond it is
+/// counted as dropped.
 const MAX_BUFFERED: usize = 100_000;
 
-/// 1 行の長さの上限（stdout と stderr）。
+/// Upper bound on the length of one line (stdout and stderr).
 ///
-/// 1 メッセージに載るパスは高々 2 本で、`PATH_MAX` は 4096。改行を送らずに
-/// 書き続けるプラグインでメモリが伸びないための上限で、超えた行は捨てて
-/// 取りこぼしとして数える。
+/// One message carries at most two paths, and `PATH_MAX` is 4096. This bound keeps memory
+/// from growing with a plugin that keeps writing without sending a newline; lines that
+/// exceed it are discarded and counted as dropped.
 const MAX_LINE: usize = 64 * 1024;
 
-/// 1 回の `collect` で引き取る警告の上限。
+/// Upper bound on the warnings taken in one `collect`.
 ///
-/// 警告はイベントと別のバッファに溜まるので、[`MAX_BUFFERED`] は効かない。
-/// 超えた分は `warnings_dropped` として数える。
+/// Warnings accumulate in a buffer separate from events, so [`MAX_BUFFERED`] does not apply.
+/// Anything beyond it is counted as `warnings_dropped`.
 const MAX_WARNINGS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct PluginConfig {
-    /// 起動するコマンド。
+    /// The command to start.
     pub command: std::path::PathBuf,
     pub args: Vec<String>,
-    /// exec 前に降格するユーザ（uid, gid）。`None` ならデーモンと同じ特権。
+    /// The user (uid, gid) to drop to before exec. `None` means the same privileges as the
+    /// daemon.
     ///
-    /// デーモンは root + `CAP_SYS_ADMIN` で動くので、第三者のコードを同じ特権で
-    /// 走らせないことがプロセス外にする主な理由のひとつ。
+    /// The daemon runs as root + `CAP_SYS_ADMIN`, and not running third-party code with the
+    /// same privileges is one of the main reasons to keep it out of process.
     pub drop_to: Option<(u32, u32)>,
 }
 
@@ -67,13 +69,14 @@ struct Counters {
     events_emitted: AtomicU64,
     events_dropped: AtomicU64,
     restarts: AtomicU64,
-    /// 受け取った警告の累計（捨てたものも含む）。
+    /// Cumulative warnings received (including discarded ones).
     warnings: AtomicU64,
-    /// [`MAX_WARNINGS`] を超えて捨てた警告。
+    /// Warnings discarded beyond [`MAX_WARNINGS`].
     warnings_dropped: AtomicU64,
-    /// `ready` より前に届いて捨てたイベント。`events_dropped` にも含まれる。
+    /// Events that arrived before `ready` and were discarded. Also included in
+    /// `events_dropped`.
     events_before_ready: AtomicU64,
-    /// プラグインが名乗った出所。`Ready` を受け取るまでは未確定。
+    /// The origin the plugin claimed. Undetermined until `Ready` is received.
     origin_is_file_open: AtomicBool,
     ready: AtomicBool,
 }
@@ -90,21 +93,21 @@ pub struct PluginSource {
     buffer: Arc<Mutex<Buffer>>,
     counters: Arc<Counters>,
     stop: Arc<AtomicBool>,
-    /// 走っている子プロセス。停止時に殺すために共有する。
+    /// The running child process. Shared so that it can be killed on shutdown.
     ///
-    /// 停止フラグだけでは足りない。リーダースレッドは子の stdout を読んで
-    /// ブロックしており、子が終わるまで戻ってこない。子を殺して stdout を
-    /// 閉じさせるのが、確実にリーダーを起こす唯一の方法。これが無いと
-    /// デーモンの終了がプラグインの寿命だけ待たされる。
+    /// The stop flag alone is not enough. The reader thread is blocked reading the child's
+    /// stdout and does not return until the child ends. Killing the child so that its stdout
+    /// closes is the only sure way to wake the reader. Without this, daemon shutdown would
+    /// wait for as long as the plugin lives.
     child: Arc<Mutex<Option<Child>>>,
     reader: Option<JoinHandle<()>>,
 }
 
 impl PluginSource {
-    /// プラグインを起動する。
+    /// Start the plugin.
     ///
-    /// 起動できなくても `Err` にはしない。プラグインが 1 つ動かないことで
-    /// デーモンの起動を止めない。バックオフ後に再試行される。
+    /// Failing to start is not an `Err`. One plugin not running does not stop the daemon
+    /// from starting. It is retried after backoff.
     pub fn spawn(name: impl Into<String>, config: PluginConfig) -> Self {
         let name = name.into();
         let buffer = Arc::new(Mutex::new(Buffer::default()));
@@ -170,8 +173,8 @@ impl ObservationSource for PluginSource {
         for message in messages {
             match to_event(message, origin, time) {
                 Some(event) => events.push(event),
-                // 変換できないものは取りこぼしとして数える。プラグインが
-                // 相対パスを送り続けている、といった状況を数字で見せる。
+                // What cannot be converted is counted as dropped. This shows situations such
+                // as a plugin that keeps sending relative paths as a number.
                 None => dropped += 1,
             }
         }
@@ -242,8 +245,9 @@ impl std::fmt::Debug for PluginSource {
 impl Drop for PluginSource {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // 子を殺して stdout を閉じさせる。これがリーダースレッドを起こす。
-        // 順序が逆（先に join）だと、子が自分から終わるまで戻らない。
+        // Kill the child so that its stdout closes. That is what wakes the reader thread.
+        // In the opposite order (join first), it would not return until the child ended on
+        // its own.
         reap(&self.child);
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
@@ -251,16 +255,17 @@ impl Drop for PluginSource {
     }
 }
 
-/// 走っている子プロセスがあれば止めて回収する。
+/// Stop and reap the running child process, if there is one.
 ///
-/// **プロセスグループごと殺す。** 直接の子だけを殺すのでは足りない。プラグインが
-/// 別のプロセスを起こしていると（シェルの薄いラッパは典型的にそうなる）、その孫が
-/// 同じ stdout パイプの書き込み端を握ったまま生き残る。パイプが閉じないので
-/// リーダースレッドの `lines()` は EOF を受け取れず、`join` が孫の寿命だけ待つ。
+/// **The whole process group is killed.** Killing only the direct child is not enough. If
+/// the plugin started another process (thin shell wrappers typically do), that grandchild
+/// survives holding the write end of the same stdout pipe. The pipe does not close, so the
+/// reader thread's `lines()` never sees EOF and `join` waits for as long as the grandchild
+/// lives.
 ///
-/// 実際にこれで詰まった: `sh -c 'echo ...; sleep 300'` を殺しても `sleep` が
-/// 残り、`Drop` が 300 秒返らなかった。デーモンの停止がプラグインの寿命に
-/// 引きずられることになる。
+/// This actually got stuck: killing `sh -c 'echo ...; sleep 300'` left `sleep` behind, and
+/// `Drop` did not return for 300 seconds. Daemon shutdown would be dragged along by the
+/// plugin's lifetime.
 fn reap(slot: &Arc<Mutex<Option<Child>>>) {
     let child = {
         let mut guard = match slot.lock() {
@@ -273,21 +278,21 @@ fn reap(slot: &Arc<Mutex<Option<Child>>>) {
         return;
     };
 
-    // `process_group(0)` で起動しているので、pgid は子の pid に等しい。
+    // It was started with `process_group(0)`, so the pgid equals the child's pid.
     let pid = child.id() as i32;
     if pid > 0 {
         use nix::sys::signal::{Signal, killpg};
         use nix::unistd::Pid;
-        // 失敗しても続ける。グループが既に消えているだけのことが多い。
+        // Carry on even if it fails. Usually the group is just already gone.
         let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
     }
-    // グループへの送信が効かなかった場合の保険。
+    // A fallback in case sending to the group did not work.
     let _ = child.kill();
-    // 回収しないとゾンビが残る。再起動を繰り返すプラグインで積み上がる。
+    // Without reaping, a zombie is left. They pile up with a plugin that keeps restarting.
     let _ = child.wait();
 }
 
-/// 子プロセスを起動し、死んだら起動し直し続ける。
+/// Start the child process, and keep restarting it when it dies.
 fn supervise(
     name: String,
     config: PluginConfig,
@@ -312,14 +317,14 @@ fn supervise(
         counters.restarts.fetch_add(1, Ordering::Relaxed);
         counters.ready.store(false, Ordering::Relaxed);
 
-        // しばらく動いていたなら一過性の失敗とみなしてバックオフを戻す。
-        // 起動直後に落ち続けるものだけを間引きたい。
+        // If it ran for a while, treat it as a transient failure and reset the backoff.
+        // Only those that keep crashing right after start should be throttled.
         if started.elapsed() >= BACKOFF_MAX {
             backoff = BACKOFF_MIN;
         }
         warn!(plugin = %name, ?backoff, "restarting plugin");
 
-        // 停止要求に素早く反応するため、待ちは細かく刻む。
+        // Wait in small slices so as to react quickly to a stop request.
         let deadline = Instant::now() + backoff;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100).min(backoff));
@@ -330,7 +335,7 @@ fn supervise(
     debug!(plugin = %name, "plugin supervisor stopped");
 }
 
-/// 1 回起動して、stdout が終わるまで読む。
+/// Start once and read until stdout ends.
 fn run_once(
     name: &str,
     config: &PluginConfig,
@@ -347,20 +352,21 @@ fn run_once(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // 自分のプロセスグループを持たせる。停止時にグループごと殺せるように
-        // するため（`reap` 参照）。端末のシグナルがプラグインへ流れなくなる
-        // 副作用もあるが、デーモンの子としては望ましい。
+        // Give it its own process group, so that the whole group can be killed on shutdown
+        // (see `reap`). A side effect is that terminal signals no longer reach the plugin,
+        // but that is desirable for a daemon's child.
         .process_group(0);
 
     if let Some((uid, gid)) = config.drop_to {
-        // gid を先に落とす。uid を先に落とすと gid を変える権限が無くなる。
+        // Drop the gid first. Dropping the uid first would lose the privilege to change the
+        // gid.
         command.gid(gid).uid(uid);
     }
 
     let mut child = command.spawn()?;
 
-    // stderr はデーモンのログへ転送する。プラグインの診断が消えると、
-    // 「動かない」以上のことが分からなくなる。
+    // Forward stderr to the daemon's log. If the plugin's diagnostics were lost, nothing
+    // beyond "it does not work" could be known.
     if let Some(stderr) = child.stderr.take() {
         let name = name.to_string();
         let _ = std::thread::Builder::new()
@@ -386,7 +392,8 @@ fn run_once(
             serde_json::to_string(&Hello::observation_source()).map_err(std::io::Error::other)?;
         writeln!(stdin, "{hello}")?;
         stdin.flush()?;
-        // 明示的に閉じる。プラグインが EOF を待って始まる作りでも進むように。
+        // Close it explicitly, so that a plugin designed to wait for EOF before starting
+        // still proceeds.
         drop(stdin);
     }
 
@@ -395,7 +402,8 @@ fn run_once(
         .take()
         .ok_or_else(|| std::io::Error::other("plugin stdout was not captured"))?;
 
-    // 読み始める前に共有する。ここより後で停止要求が来ても確実に殺せる。
+    // Share it before starting to read. A stop request arriving after this point can surely
+    // kill it.
     {
         let mut guard = match slot.lock() {
             Ok(guard) => guard,
@@ -404,17 +412,17 @@ fn run_once(
         *guard = Some(child);
     }
 
-    // ここより前に停止要求が来ていたら、`Drop` は空の `slot` を見て素通りし、
-    // `join` で待っている。このまま読み始めると、何も書かないプラグインでは
-    // `join` が返らない。`Drop` は `stop` を立ててから `slot` を取るので、
-    // 上のロックを経たここでは確実に見える。
+    // If a stop request came before this point, `Drop` saw an empty `slot`, passed through,
+    // and is waiting in `join`. Starting to read now, `join` would never return with a plugin
+    // that writes nothing. `Drop` sets `stop` before taking `slot`, so after going through
+    // the lock above it is surely visible here.
     if stop.load(Ordering::Relaxed) {
         reap(slot);
         return Ok(());
     }
 
     let result = read_messages(name, stdout, buffer, counters, stop);
-    // Drop が先に取っていれば None。その場合は既に回収済み。
+    // None if Drop took it first. In that case it has already been reaped.
     reap(slot);
     result
 }
@@ -432,7 +440,8 @@ fn read_messages(
         }
         let line = match line? {
             Line::Text(line) => line,
-            // 1 行使えなくても接続ごと畳まない。壊れた JSON と同じく数えて次へ。
+            // One unusable line does not tear down the whole connection. Count it like broken
+            // JSON and move on.
             bad @ (Line::TooLong | Line::NotUtf8) => {
                 counters.events_dropped.fetch_add(1, Ordering::Relaxed);
                 debug!(plugin = %name, ?bad, "unusable line from plugin");
@@ -446,7 +455,8 @@ fn read_messages(
         let message: PluginMessage = match serde_json::from_str(&line) {
             Ok(message) => message,
             Err(err) => {
-                // 1 行壊れていても接続ごと畳まない。数えて次へ進む。
+                // One broken line does not tear down the whole connection. Count it and move
+                // on.
                 counters.events_dropped.fetch_add(1, Ordering::Relaxed);
                 debug!(plugin = %name, ?err, "unparseable line from plugin");
                 continue;
@@ -460,8 +470,8 @@ fn read_messages(
                 origin,
             } => {
                 if protocol != PROTOCOL_VERSION {
-                    // 版が違うものは受け取らない。読めたつもりで意味が違うと、
-                    // 精度メトリクスが黙って狂う。
+                    // Do not accept a different version. If it seems readable but means
+                    // something different, the accuracy metrics silently go wrong.
                     return Err(std::io::Error::other(format!(
                         "plugin speaks protocol {protocol}, daemon speaks {PROTOCOL_VERSION}"
                     )));
@@ -482,14 +492,14 @@ fn read_messages(
                     counters.warnings_dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                // ログにはここで出す。`ScanWarning` は `ObsEnd` に載るが、
-                // それを読んでログに出す消費者はいない。上限の内側だけ出すので、
-                // 警告を連打するプラグインでもログは 1 サイクル 64 行まで。
+                // Log it here. `ScanWarning` goes into `ObsEnd`, but no consumer reads it and
+                // logs it. Only those within the cap are logged, so even a plugin that spams
+                // warnings produces at most 64 log lines per cycle.
                 warn!(plugin = %name, "{message}");
                 guard.warnings.push(message);
             }
-            // `ready` の前は出所（origin）が決まっていない。仮の出所で記帳すると、
-            // `file_open` のイベントが的中判定から漏れたり、その逆が起きたりする。
+            // Before `ready` the origin is not decided. Accounting with a provisional origin
+            // would let `file_open` events slip out of hit judgement, or the reverse.
             _ if !counters.ready.load(Ordering::Relaxed) => {
                 counters.events_dropped.fetch_add(1, Ordering::Relaxed);
                 counters.events_before_ready.fetch_add(1, Ordering::Relaxed);
@@ -500,8 +510,8 @@ fn read_messages(
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                // 暴走したプラグインでメモリを食い潰さない。溢れた分は
-                // 取りこぼしとして数え、数字として見えるようにする。
+                // Do not let a runaway plugin eat up memory. Overflow is counted as dropped
+                // so that it is visible as a number.
                 if guard.messages.len() >= MAX_BUFFERED {
                     counters.events_dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -518,12 +528,12 @@ mod tests {
     use super::*;
     use crate::observation::ObservationEvent;
 
-    /// 与えた行を出力して終わるプラグインを作る。
+    /// Build a plugin that prints the given lines and exits.
     ///
-    /// スクリプトを**ファイルに書かない**。書いた直後に exec すると、他スレッドの
-    /// `fork` がその書き込み用 fd を継承している窓で `ETXTBSY` になり、初回の起動が
-    /// 失敗して再起動が 1 回数えられる（`restarts == 0` を見るテストが落ちた）。
-    /// 予測器のテストと同じく `sh -c` に渡してファイルを介在させない。
+    /// The script is **not written to a file**. Exec'ing right after writing it hits
+    /// `ETXTBSY` in the window where another thread's `fork` has inherited the write fd, so
+    /// the first start fails and one restart is counted (a test checking `restarts == 0`
+    /// failed). As in the predictor tests, it is passed to `sh -c` with no file in between.
     fn script_plugin(_dir: &std::path::Path, body: &str) -> PluginConfig {
         PluginConfig {
             command: std::path::PathBuf::from("/bin/sh"),
@@ -532,7 +542,7 @@ mod tests {
         }
     }
 
-    /// プラグインが ready になるか、時間切れになるまで待つ。
+    /// Wait until the plugin becomes ready, or time runs out.
     fn wait_ready(source: &PluginSource, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -575,18 +585,18 @@ sleep 30"#,
         let mut source = PluginSource::spawn("demo", config);
         assert!(
             wait_ready(&source, Duration::from_secs(5)),
-            "ready が来ない"
+            "ready did not arrive"
         );
         assert!(
             wait_buffered(&source, 2, Duration::from_secs(5)),
-            "イベントが来ない"
+            "events did not arrive"
         );
 
         let output = source.collect(11, 1).expect("collect");
         assert_eq!(output.events.len(), 2);
         assert!(output.warnings.is_empty());
 
-        // ready で file_open を名乗ったので、的中判定に使える出所になる。
+        // It claimed file_open in ready, so the origin is usable for hit judgement.
         let origins: Vec<_> = output
             .events
             .iter()
@@ -600,7 +610,7 @@ sleep 30"#,
 
     #[test]
     fn the_declared_origin_decides_how_events_are_tagged() {
-        // proc_maps を名乗ったプラグインのイベントは的中判定に使われない。
+        // Events from a plugin that claimed proc_maps are not used for hit judgement.
         let dir = tempfile::tempdir().unwrap();
         let config = script_plugin(
             dir.path(),
@@ -635,7 +645,7 @@ sleep 30"#,
         let mut source = PluginSource::spawn("demo", config);
         assert!(wait_ready(&source, Duration::from_secs(5)));
 
-        // 警告はイベントではないので、バッファ長ではなく warnings に現れる。
+        // Warnings are not events, so they show up in warnings, not in the buffer length.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let output = source.collect(0, 1).expect("collect");
@@ -643,7 +653,7 @@ sleep 30"#,
                 assert_eq!(reason, "ring buffer overflow");
                 break;
             }
-            assert!(Instant::now() < deadline, "警告が届かない");
+            assert!(Instant::now() < deadline, "the warning did not arrive");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -662,17 +672,20 @@ sleep 30"#,
         let source = PluginSource::spawn("demo", config);
         assert!(
             wait_buffered(&source, 1, Duration::from_secs(5)),
-            "後続が届く"
+            "the following line arrives"
         );
 
         let stats = source.stats().expect("stats");
-        assert!(stats.events_dropped >= 1, "壊れた行を数える: {stats:?}");
+        assert!(
+            stats.events_dropped >= 1,
+            "the broken line is counted: {stats:?}"
+        );
     }
 
     #[test]
     fn an_overlong_line_is_counted_and_reading_continues() {
-        // 改行を送らずに書き続けるプラグインでメモリを伸ばさない。超えた行は
-        // 捨てて数え、後続の行は普通に読む。
+        // Do not grow memory with a plugin that keeps writing without sending a newline. The
+        // overlong line is discarded and counted, and following lines are read normally.
         let dir = tempfile::tempdir().unwrap();
         let config = script_plugin(
             dir.path(),
@@ -689,25 +702,25 @@ sleep 30"#,
         let mut source = PluginSource::spawn("demo", config);
         assert!(
             wait_buffered(&source, 1, Duration::from_secs(5)),
-            "長すぎる行の後の行が届かない"
+            "the line after the overlong line did not arrive"
         );
 
         let stats = source.stats().expect("stats");
         assert_eq!(
             stats.events_dropped, 1,
-            "長すぎる行を 1 行と数える: {stats:?}"
+            "the overlong line counts as one line: {stats:?}"
         );
         assert_eq!(source.collect(0, 1).expect("collect").events.len(), 1);
         assert_eq!(
             source.counters.restarts.load(Ordering::Relaxed),
             0,
-            "接続は畳まない"
+            "the connection is not torn down"
         );
     }
 
     #[test]
     fn a_line_that_is_not_utf8_does_not_end_the_run() {
-        // `lines()` はここで Err を返し、接続ごと畳んで再起動していた。
+        // `lines()` used to return Err here, tearing down the connection and restarting.
         let dir = tempfile::tempdir().unwrap();
         let config = script_plugin(
             dir.path(),
@@ -720,7 +733,7 @@ sleep 30"#,
         let source = PluginSource::spawn("demo", config);
         assert!(
             wait_buffered(&source, 1, Duration::from_secs(5)),
-            "UTF-8 でない行の後の行が届かない"
+            "the line after the non-UTF-8 line did not arrive"
         );
         assert_eq!(source.counters.restarts.load(Ordering::Relaxed), 0);
         assert_eq!(source.stats().expect("stats").events_dropped, 1);
@@ -728,7 +741,7 @@ sleep 30"#,
 
     #[test]
     fn a_flood_of_warnings_is_capped_and_counted() {
-        // 警告はイベントと別に溜まるので、イベントの上限は効かない。
+        // Warnings accumulate separately from events, so the event cap does not apply.
         let dir = tempfile::tempdir().unwrap();
         let config = script_plugin(
             dir.path(),
@@ -748,7 +761,7 @@ sleep 30"#,
         let mut source = PluginSource::spawn("demo", config);
         assert!(
             wait_buffered(&source, 1, Duration::from_secs(5)),
-            "警告の後のイベントが届かない"
+            "the event after the warnings did not arrive"
         );
 
         let output = source.collect(0, 1).expect("collect");
@@ -761,7 +774,7 @@ sleep 30"#,
                 .get("warnings")
                 .copied(),
             Some(MAX_WARNINGS as u64 + 10),
-            "捨てた分も含めて受け取った数を数える"
+            "the count of received warnings includes the discarded ones"
         );
         assert_eq!(
             source
@@ -776,7 +789,7 @@ sleep 30"#,
 
     #[test]
     fn events_before_ready_are_dropped_and_counted() {
-        // ready の前は出所が決まらない。仮の出所で記帳しない。
+        // Before ready the origin is not decided. Do not account with a provisional origin.
         let dir = tempfile::tempdir().unwrap();
         let config = script_plugin(
             dir.path(),
@@ -794,7 +807,7 @@ sleep 30"#,
             [ObservationEvent::ExeSeen { path, .. }] => {
                 assert_eq!(&**path, std::path::Path::new("/usr/bin/demo"))
             }
-            other => panic!("ready の後のイベントだけが残る: {other:?}"),
+            other => panic!("only the events after ready remain: {other:?}"),
         }
         let stats = source.stats().expect("stats");
         assert_eq!(stats.events_dropped, 1, "{stats:?}");
@@ -803,9 +816,10 @@ sleep 30"#,
 
     #[test]
     fn a_stop_requested_before_reading_does_not_wait_for_the_plugin() {
-        // 回帰テスト: `Drop` が `slot` を見たのが子の格納より前だと、子は殺されず、
-        // 何も書かないプラグインの stdout を読み続けて `join` が返らなかった。
-        // 停止要求が先に立っている状態で `run_once` を直接呼んで再現する。
+        // Regression test: if `Drop` looked at `slot` before the child was stored, the child
+        // was not killed, the stdout of a plugin that writes nothing kept being read, and
+        // `join` did not return. Reproduced by calling `run_once` directly with the stop
+        // request already set.
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let dir = tempfile::tempdir().unwrap();
@@ -818,16 +832,17 @@ sleep 30"#,
             let _ = done_tx.send((result.is_ok(), slot.lock().unwrap().is_none()));
         });
 
-        let (ok, reaped) = done_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("run_once が返らない（停止要求を見ずに読み始めている）");
+        let (ok, reaped) = done_rx.recv_timeout(Duration::from_secs(10)).expect(
+            "run_once did not return (it started reading without checking the stop request)",
+        );
         assert!(ok);
-        assert!(reaped, "子を回収してから戻る");
+        assert!(reaped, "it returns after reaping the child");
     }
 
     #[test]
     fn a_protocol_mismatch_stops_the_run() {
-        // 読めたつもりで意味が違うと精度メトリクスが黙って狂う。
+        // If it seems readable but means something different, the accuracy metrics silently
+        // go wrong.
         let dir = tempfile::tempdir().unwrap();
         let config = script_plugin(
             dir.path(),
@@ -837,7 +852,8 @@ sleep 30"#,
         );
 
         let source = PluginSource::spawn("demo", config);
-        // 版違いは失敗扱いなので再起動が起きる。ready にはならない。
+        // A version mismatch counts as a failure, so a restart happens. It never becomes
+        // ready.
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if source.counters.restarts.load(Ordering::Relaxed) > 0 {
@@ -847,7 +863,7 @@ sleep 30"#,
         }
         assert!(
             source.counters.restarts.load(Ordering::Relaxed) > 0,
-            "版違いのプラグインは受け入れない"
+            "a plugin with a different version is not accepted"
         );
         assert!(!source.counters.ready.load(Ordering::Relaxed));
     }
@@ -868,12 +884,12 @@ sleep 30"#,
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("再起動されていない");
+        panic!("it was not restarted");
     }
 
     #[test]
     fn a_command_that_does_not_exist_does_not_stop_the_daemon() {
-        // プラグインが 1 つ動かないことでデーモンの起動を止めない。
+        // One plugin not running does not stop the daemon from starting.
         let mut source = PluginSource::spawn(
             "absent",
             PluginConfig {
@@ -883,7 +899,7 @@ sleep 30"#,
             },
         );
 
-        let output = source.collect(0, 1).expect("collect は成功する");
+        let output = source.collect(0, 1).expect("collect succeeds");
         assert!(output.events.is_empty());
         assert!(source.stats().is_some());
     }
@@ -899,7 +915,7 @@ sleep 300"#,
 
         let source = PluginSource::spawn("demo", config);
         assert!(wait_ready(&source, Duration::from_secs(5)));
-        // Drop が返ってくること自体が検証。返らなければテストが時間切れになる。
+        // Drop returning is itself the check. If it does not return, the test times out.
         drop(source);
     }
 }

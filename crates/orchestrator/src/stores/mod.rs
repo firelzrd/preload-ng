@@ -13,7 +13,7 @@ pub use map_store::MapStore;
 use crate::domain::{ExeId, ExeKey, MapId, MapSegment};
 use rustc_hash::FxHashSet;
 
-/// 1 回の忘却で外れた数。
+/// The number removed by one round of forgetting.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Forgotten {
     pub exes: usize,
@@ -26,12 +26,12 @@ impl Forgotten {
     }
 }
 
-/// 観測の記帳。
+/// The observation ledger.
 ///
-/// 「何が存在し、何が何を使い、今どれが動いているか」だけを持つ。**予測モデルの
-/// 状態はここに入らない。** Markov のエッジが以前ここにあったのは、訓練側と推論側の
-/// 2 者が共有していたからだが、その 2 者は 1 つのモデルの両面であって、モデルが
-/// まとめて持つのが正しい（`prediction::MarkovModel`）。
+/// Holds only "what exists, what uses what, and what is running now". **Prediction model
+/// state does not go here.** Markov edges used to live here because two parties, the
+/// training side and the inference side, shared them, but those two are two faces of one
+/// model, and the right owner is the model itself (`prediction::MarkovModel`).
 #[derive(Debug, Default)]
 pub struct Stores {
     pub exes: ExeStore,
@@ -70,30 +70,30 @@ impl Stores {
         self.active.exes()
     }
 
-    /// `retention` のあいだ観測されなかった exe と map を外す。
+    /// Remove exes and maps that were not observed for `retention`.
     ///
-    /// これが無いと記帳は増える一方だった。落ちるのは「ディスクから消えた」か
-    /// 「`mapprefix` が禁じた」ものだけで、**古くなったから落とす経路が無かった**。
-    /// 結果として観測済みの exe は永久に正のスコアを持ち、観測済みの map は
-    /// 永久に prefetch の候補に残る。
+    /// Without this the ledger only ever grew. The only things dropped were those that
+    /// "disappeared from disk" or "were forbidden by `mapprefix`"; **there was no path for
+    /// dropping something because it had gone stale**. As a result an observed exe kept a
+    /// positive score forever, and an observed map stayed a prefetch candidate forever.
     ///
-    /// 判断材料:
+    /// What the decision is based on:
     ///
-    /// - exe は `last_seen_time`。毎 tick 更新される。`None`（一度も見た記録が
-    ///   無い）は外す対象。
-    /// - map は `update_time`。**どれか 1 つの exe がマップしていれば更新される**
-    ///   ので、まだ誰かが使っているファイルは残る。誰も使わなくなって初めて古びる。
-    /// - exe を外した結果どの exe からも参照されなくなった map も外す。参照が
-    ///   無い map はスコアが必ず 0 になり、二度と予測されない。
+    /// - For an exe, `last_seen_time`. It is updated every tick. `None` (no record of ever
+    ///   being seen) is removed.
+    /// - For a map, `update_time`. **It is updated whenever any one exe maps it**, so files
+    ///   someone still uses are kept. They only go stale once nobody uses them.
+    /// - Maps that are no longer referenced by any exe after exes are removed are removed
+    ///   too. A map with no references always scores 0 and is never predicted again.
     ///
-    /// 活動集合に居る exe は対象外。`retention` を `active_window` より短く
-    /// 設定しても、走っている exe が消えることはない。
+    /// Exes in the active set are exempt. Even if `retention` is set shorter than
+    /// `active_window`, a running exe is never removed.
     ///
-    /// `retention == 0` は何もしない。
+    /// `retention == 0` does nothing.
     ///
-    /// これは**エンティティ単位**の忘却で、辺単位ではない。exe E と map M が
-    /// 一度でも一緒に観測されれば、M が他の exe に使われ続けるかぎり
-    /// (E, M) の辺は残る。辺の重みを減衰させるのは予測モデルの仕事。
+    /// This is forgetting **per entity**, not per edge. Once exe E and map M have been
+    /// observed together, the (E, M) edge stays as long as M keeps being used by other exes.
+    /// Decaying edge weights is the prediction model's job.
     pub fn forget_stale(&mut self, now: u64, retention: u64) -> Forgotten {
         if retention == 0 {
             return Forgotten::default();

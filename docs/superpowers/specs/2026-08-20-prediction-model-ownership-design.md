@@ -1,175 +1,182 @@
-# 予測モデルに訓練・推論・永続化を集める
+# Gather training, inference and persistence into the prediction model
 
 Date: 2026-08-20
 Status: Accepted
 Related: `docs/superpowers/specs/2026-08-20-predictor-plugin-design.md`
 
-## 経緯
+## Background
 
-プラグイン API（4 分割）の完了後、「永続化とマップ重みはデータ型に紐付いている
-のだから予測モデルの責務ではないか」という指摘を受けた。調べた結果、**指摘が
-正しく、それ以前の私の説明は誤りだった**。本書はその是正。
+After the plugin API (the 4-way split) was finished, someone pointed out: "persistence
+and map weights are tied to the data types, so aren't they the prediction model's
+responsibility?" On investigation, **the point was correct, and my earlier explanation
+was wrong**. This document corrects it.
 
-以前私はこう論じた — 「Markov エッジが `Stores` にあるのは `ModelUpdater` と
-`Predictor` の 2 者が共有するためで、2 者が共有する状態はどちらの持ち物にも
-できない」。しかしその 2 者は **1 つのモデルの訓練側と推論側**である。共有は
-分割の結果であって、分割を正当化する理由にはならない。論証が循環していた。
+Earlier I argued: "the Markov edges live in `Stores` because two parties,
+`ModelUpdater` and `Predictor`, share them, and state shared by two parties cannot
+belong to either." But those two parties are **the training side and the inference
+side of one model**. The sharing is a result of the split, not a reason to justify
+it. The argument was circular.
 
-## 検証済みの事実
+## Verified facts
 
-現行コード（`df40eae`）で確認済み。
+Checked against the current code (`df40eae`).
 
-1. **マップ重みの置き場が無い。** `ExeMapIndex` は
-   `FxHashMap<ExeId, FxHashSet<MapId>>` の双方向集合で、辺に値を持てない
-   （`stores/exe_map_index.rs:7-10`）。
-2. **にもかかわらずスキーマには重みがある。** `ExeMapRecord.prob: f32`
-   （`persistence/snapshot.rs:51`）は SQLite に書かれ（`repo.rs:157,163`）
-   読み戻される（`repo.rs:274`）が、エンジンは常に `prob: 1.0` を書き
-   （`engine.rs:512`）、読み戻した値は `ExeMapIndex` が保持できないので捨てられる。
-   **定数 1.0 を往復するだけで誰も使わない列**。
-3. **`derive_map_scores` はモデルの仮定を機械的変換として偽装している。**
-   `map_score = 1 - Π(1 - exe_score)`（`prediction/predictor.rs`）は
-   `P(map が必要 | exe が必要) = 1.0` を暗黙に仮定する。重みがあれば
-   `1 - Π(1 - exe_score × edge_prob)` になり、`edge_prob` は学習される値。
-   **プラグイン予測器は map ごとの重みを表現できない。**
-4. **`DefaultModelUpdater` は Markov の訓練をしている。**
-   `prune_inactive`（`:165`）、活動中 exe 間の辺生成（`:167-184`）、
-   `both_running_time` 加算と `edge.update_state(.., self.decay)`（`:198-206`）。
-   名前は汎用だが中身はモデル固有。
-5. **`ModelDelta.new_edges` は書かれるだけで誰も読まない。** 定義
-   （`model_updater.rs:19`）と `push`（`:181`）以外に参照が無い。
-6. `stores.markov` の参照は 13 箇所で、内訳は推論 2・訓練 2・status 1・
-   dump 1・スナップショット 5・テスト 2。移設は追跡可能な範囲。
+1. **There is nowhere to put map weights.** `ExeMapIndex` is a bidirectional set of
+   `FxHashMap<ExeId, FxHashSet<MapId>>` and cannot hold a value on an edge
+   (`stores/exe_map_index.rs:7-10`).
+2. **Yet the schema has a weight.** `ExeMapRecord.prob: f32`
+   (`persistence/snapshot.rs:51`) is written to SQLite (`repo.rs:157,163`) and
+   read back (`repo.rs:274`), but the engine always writes `prob: 1.0`
+   (`engine.rs:512`), and the value read back is discarded because `ExeMapIndex`
+   cannot hold it. **A column that only round-trips the constant 1.0 and that
+   nobody uses.**
+3. **`derive_map_scores` disguises a model assumption as a mechanical transform.**
+   `map_score = 1 - Π(1 - exe_score)` (`prediction/predictor.rs`) implicitly assumes
+   `P(map is needed | exe is needed) = 1.0`. With weights it would be
+   `1 - Π(1 - exe_score × edge_prob)`, where `edge_prob` is a learned value.
+   **A plugin predictor cannot express per-map weights.**
+4. **`DefaultModelUpdater` trains Markov.**
+   `prune_inactive` (`:165`), edge creation between active exes (`:167-184`),
+   adding `both_running_time` and `edge.update_state(.., self.decay)`
+   (`:198-206`). The name is generic but the contents are model-specific.
+5. **`ModelDelta.new_edges` is written but never read.** There are no references
+   besides its definition (`model_updater.rs:19`) and the `push` (`:181`).
+6. There are 13 references to `stores.markov`: 2 inference, 2 training, 1 status,
+   1 dump, 5 snapshot, 2 tests. Moving it is a traceable amount of work.
 
-## 目的
+## Goals
 
-- 訓練・推論・永続化を 1 つのモデルに集め、モデルを差し替えたときに全部が
-  一緒に入れ替わるようにする。
-- マップ重みを**表現できる**ようにする（学習させるかは別の判断）。
-- 永続化スキーマからモデル固有の形を追い出す。
-- 死んだフィールド（`ExeMapRecord.prob`、`ModelDelta.new_edges`）を消す。
+- Gather training, inference and persistence into one model, so that swapping the
+  model swaps all of them together.
+- Make map weights **expressible** (whether to learn them is a separate decision).
+- Drive model-specific shapes out of the persistence schema.
+- Delete the dead fields (`ExeMapRecord.prob`, `ModelDelta.new_edges`).
 
-## 非スコープ
+## Out of scope
 
-- **マップ重みを実際に学習させること。** 表現可能にするのは構造の是正だが、
-  学習させるのは予測の振る舞いの変更であり、`bench accuracy` で測ってから
-  入れるべき別の変更。現行の Markov モデルは重み 1.0 のまま据え置く。
-- 予測アルゴリズムそのものの改良。
-- プラグインプロトコルの版上げ。exe スコアのみの契約は v1 として据え置き、
-  map 重みは後方互換な任意フィールドとして後から足せる。
+- **Actually learning map weights.** Making them expressible is a structural fix,
+  but learning them is a change in prediction behaviour, a separate change that
+  should go in only after measuring with `bench accuracy`. The current Markov model
+  stays at weight 1.0.
+- Improving the prediction algorithm itself.
+- Bumping the plugin protocol version. The exe-scores-only contract stays as v1;
+  map weights can be added later as a backward-compatible optional field.
 
-## 設計
+## Design
 
-### 責務の再配置
+### Reassigning responsibilities
 
-| 種類 | 内容 | 現在地 | 移動先 |
+| Kind | Contents | Current location | Moves to |
 |---|---|---|---|
-| 観測の記帳 | どの exe / map が存在するか、exe→map 辺、active set | `Stores` | 変更なし |
-| モデルの訓練 | Markov エッジ、（将来の）map 重み | `ModelUpdater` | **モデル** |
-| モデルの推論 | スコア付け | `Predictor` | **モデル** |
-| モデルの永続化 | `MarkovRecord` | エンジン + 固定スキーマ | **モデル** |
+| Bookkeeping of observations | which exes / maps exist, exe->map edges, active set | `Stores` | unchanged |
+| Model training | Markov edges, (future) map weights | `ModelUpdater` | **model** |
+| Model inference | scoring | `Predictor` | **model** |
+| Model persistence | `MarkovRecord` | engine + fixed schema | **model** |
 
 ### `PredictionModel`
 
-`Predictor` を置き換える。
+Replaces `Predictor`.
 
 ```rust
 pub trait PredictionModel: Send {
-    /// 観測から学ぶ。今 `DefaultModelUpdater` が markov に対してしていること。
+    /// Learn from observations. What `DefaultModelUpdater` does to markov today.
     fn learn(&mut self, ctx: LearnContext<'_>);
 
-    /// スコアを出す。
+    /// Produce scores.
     ///
-    /// exe と map の両方を返す。map スコアの導出を trait の外に固定しないのは、
-    /// 一様重み（`derive_map_scores`）がモデルの仮定であってアルゴリズム非依存の
-    /// 変換ではないから。重みを持つモデルはここで自分の式を使える。
+    /// Returns both exe and map scores. Map score derivation is not fixed outside the
+    /// trait because uniform weighting (`derive_map_scores`) is a model assumption, not
+    /// an algorithm-independent transform. A model with weights can use its own formula here.
     fn predict(&mut self, ctx: PredictContext<'_>) -> Prediction;
 
-    /// 永続化する状態。行が空なら保存しない。
+    /// State to persist. Nothing is saved if there are no rows.
     fn save_state(&self, stores: &Stores) -> ModelState {
         ModelState::default()
     }
 
-    /// 保存された状態から復元する。名前と版の照合は実装側でする。
+    /// Restore from saved state. The implementation checks the name and version.
     fn load_state(&mut self, state: ModelState, stores: &Stores) {}
 
-    /// 診断用の名前。**永続化の照合キーには使わない。**
+    /// Name for diagnostics. **Not used as the persistence matching key.**
     fn name(&self) -> &str;
 
-    /// 保持している要素数。数えられないなら `None`。
+    /// Number of elements held. `None` if it cannot be counted.
     fn size(&self) -> Option<usize>;
 
-    /// プロセス外モデルの状態。内蔵モデルは `None`。
+    /// State of an out-of-process model. `None` for built-in models.
     fn status(&self) -> Option<PredictorStatus> {
         None
     }
 }
 ```
 
-**訂正 1（実装中に判明）**: 当初は `snapshot() -> Vec<ModelRow>` と
-`snapshot_version()` を分け、呼び出し側が `name()` を保存キーに使う想定だった。
-これは壊れる。プロセス外モデルは**退避先の状態**を保存するが、その `name()` は
-実際に動いている実装の名前（退避すると変わる）なので、走っているプラグインの
-名前で内蔵モデルの行を書いてしまう。名前と版は**書いた主体が名乗る**必要が
-あり、`ModelState` ごと受け渡す形にした。
+**Correction 1 (found during implementation)**: The original plan split
+`snapshot() -> Vec<ModelRow>` and `snapshot_version()`, with the caller using
+`name()` as the storage key. That breaks. An out-of-process model saves **its
+fallback's state**, but its `name()` is the name of the implementation actually
+running (which changes on fallback), so the built-in model's rows would be written
+under the running plugin's name. The name and version must be **declared by
+whoever wrote them**, so the whole `ModelState` is passed instead.
 
-**訂正 2（実装中に判明）**: `learn` と `predict` を分ける理由として
-「update 段と predict 段のあいだの 18〜24 ms をプラグインが使える」と書いたが、
-これは誤り。`learn` は `updater.apply` の結果を必要とするので、その 18〜24 ms
-より**後**にしか置けない。実際の間隔はごくわずかで、意味のあるパイプライン化は
-起きない。
+**Correction 2 (found during implementation)**: As a reason to split `learn` and
+`predict`, I wrote that "the plugin can use the 18-24 ms between the update stage and
+the predict stage", but that is wrong. `learn` needs the result of `updater.apply`,
+so it can only be placed **after** those 18-24 ms. The actual gap is tiny and no
+meaningful pipelining happens.
 
-分ける本当の理由は、**`dopredict = false` の間も学習を続けられること**。
-`learn` は設定によらず毎 tick 呼ばれるので、prefetch を止めているあいだも
-内蔵モデルは訓練され、プラグインには tick が届き続ける。1 つの
-`score_exes` に畳んでいると、prefetch を止めた瞬間にモデルが冷え始める。
+The real reason to split them is that **learning can continue while
+`dopredict = false`**. `learn` is called every tick regardless of configuration, so
+while prefetch is stopped the built-in model keeps training and the plugin keeps
+receiving ticks. If they were folded into a single `score_exes`, the model would
+start going cold the moment prefetch was stopped.
 
-### 永続化
+### Persistence
 
-モデルは行の**形**を決め、リポジトリは**保管**だけを担う。
+The model decides the **shape** of the rows; the repository only **stores** them.
 
 ```rust
-/// モデルが永続化する 1 行。
+/// One row a model persists.
 pub struct ModelRow {
-    /// 主キー。単項モデルなら 1 つ、対を扱うモデルなら 2 つ。
+    /// Primary key. One for a unary model, two for a model over pairs.
     pub keys: Vec<PathBuf>,
-    /// 値。並びの意味はモデルが決める。
+    /// Values. The model decides what the order means.
     pub values: Vec<f32>,
 }
 ```
 
-SQLite 側は 1 テーブル。
+On the SQLite side, one table.
 
 ```sql
 CREATE TABLE model_state (
     model_name TEXT NOT NULL,
     version    INTEGER NOT NULL,
     key_a      TEXT NOT NULL,
-    key_b      TEXT,           -- 単項モデルは NULL
-    values     TEXT NOT NULL,  -- JSON の数値配列
+    key_b      TEXT,           -- NULL for unary models
+    values     TEXT NOT NULL,  -- JSON array of numbers
     PRIMARY KEY (model_name, key_a, key_b)
 );
 ```
 
-決めごと:
+Decisions:
 
-- **値は JSON の数値配列**。現行の `markovs` テーブルは `time_to_leave` と
-  `transition_prob` を rkyv の BLOB として持っており、`sqlite3` で開いても
-  中身が読めない。JSON にするのは現状の維持ではなく**改善**で、値の並びが
-  目で確認できるようになる。Markov なら 1 行 21 個の数値（`time_to_leave` 4 +
-  `transition_prob` 16 + `both_running_time` 1）で、行数は現行の
-  `markovs` テーブルと同じ。
-- **数値は f64 で持つ**。`both_running_time` は u64 の秒数で、f32 では
-  2^24 秒（約 194 日のモデル時間）を超えたところで刻みが 1 秒より粗くなる。
-  JSON のテキスト表現では f64 にしても費用が変わらないので、精度の崖を
-  作らない側を選ぶ。
-- **`model_name` と `version` が一致しない行は読み込み時に捨てる。** 位置で
-  詰めた値の並びは、レイアウトを変えると黙って誤読される。既に
-  `PreloadEngine::load` は「今の `mapprefix` が許さない map を起動時に捨てる」
-  方針を持っており、それをモデルへ広げる形になる。
-- 捨てたときは `info!` で件数を報告する。黙って学習をやり直させない。
+- **Values are a JSON array of numbers.** The current `markovs` table holds
+  `time_to_leave` and `transition_prob` as rkyv BLOBs, so their contents cannot be
+  read when opened with `sqlite3`. JSON is not keeping the status quo but an
+  **improvement**: the order of values can be checked by eye. For Markov, a row has
+  21 numbers (`time_to_leave` 4 + `transition_prob` 16 + `both_running_time` 1),
+  and the row count is the same as the current `markovs` table.
+- **Numbers are held as f64.** `both_running_time` is a u64 count of seconds, and in
+  f32 the step becomes coarser than 1 second past 2^24 seconds (about 194 days of
+  model time). In a JSON text representation f64 costs no more, so we choose the
+  side that creates no precision cliff.
+- **Rows whose `model_name` and `version` do not match are discarded on load.** A
+  positionally packed sequence of values is silently misread when the layout
+  changes. `PreloadEngine::load` already has a policy of "discarding at startup the
+  maps the current `mapprefix` does not allow", and this extends it to the model.
+- When rows are discarded, the count is reported with `info!`. Learning is not
+  silently restarted.
 
-`StateSnapshot` から `markov_edges` が消え、`ExeMapRecord.prob` も消える。
+`markov_edges` disappears from `StateSnapshot`, and so does `ExeMapRecord.prob`.
 
 ```rust
 pub struct StateSnapshot {
@@ -177,8 +184,8 @@ pub struct StateSnapshot {
     pub last_accounting_time: u64,
     pub exes: Vec<ExeRecord>,
     pub maps: Vec<MapRecord>,
-    pub exe_maps: Vec<ExeMapRecord>,   // prob 削除
-    pub model: ModelState,             // 追加
+    pub exe_maps: Vec<ExeMapRecord>,   // prob removed
+    pub model: ModelState,             // added
 }
 
 pub struct ModelState {
@@ -190,99 +197,106 @@ pub struct ModelState {
 
 ### `MarkovModel`
 
-`MarkovPredictor` と `DefaultModelUpdater` の markov 部分を統合する。
-`MarkovGraph` と `EdgeKey` は `stores/` から `prediction/markov/` へ移る。
+Merges `MarkovPredictor` and the markov part of `DefaultModelUpdater`.
+`MarkovGraph` and `EdgeKey` move from `stores/` to `prediction/markov/`.
 
-- `learn` — `prune_inactive`、活動中 exe 間の辺生成、`both_running_time` 加算、
-  `update_state`。
-- `predict` — 現行の `score_exes` に `derive_map_scores` を続けたもの。
-- `snapshot` / `restore` — `keys: [exe_a, exe_b]`、`values` は 21 個。
+- `learn` - `prune_inactive`, edge creation between active exes, adding
+  `both_running_time`, `update_state`.
+- `predict` - the current `score_exes` followed by `derive_map_scores`.
+- `snapshot` / `restore` - `keys: [exe_a, exe_b]`, 21 `values`.
 
-`ExeId` は slotmap のキーで再起動をまたげないので、`restore` は
-`stores.exes.id_by_key()` でパスから引き直す。現行の
-`stores_from_snapshot` と同じ扱い。
+`ExeId` is a slotmap key and does not survive restarts, so `restore` looks it up
+again from the path with `stores.exes.id_by_key()`. This is the same handling as the
+current `stores_from_snapshot`.
 
-### 影響の受け止め
+### Absorbing the impact
 
-- `Counts::markov_edges` → `Counts::model_entries`（`model.size()`）。特定
-  モデルの語彙を汎用の型から追い出す。
-- `ModelDelta.new_edges` を削除（事実 5）。
-- `Services.predictor: Box<dyn Predictor + Send>` →
-  `Services.model: Box<dyn PredictionModel + Send>`。
-- `PluginPredictor` → `PluginModel`。`learn` で退避先を訓練してから tick を
-  送り、`predict` で応答を待つ。**永続化は退避先へ委譲する** — プラグインの
-  モデルは別プロセスの持ち物で中身が見えないが、退避先の状態は保存する価値が
-  ある（プラグインを外したときに冷えたモデルにならない）。
-- `ModelDelta` に `period`（この tick が記帳したモデル時間の秒数）を足す。
-  `learn` が `updater.apply` の後に走るので、`last_accounting_time` からは
-  もう計算し直せない。
-- `TickTimings` に `learn` を足す。学習と推論は別の段として測る。
-- `STATUS_SCHEMA_VERSION` を 2 へ。`counts.markov_edges` が
-  `counts.model_entries: Option<usize>` になり、名前も型も変わる。
-- rkyv への依存が消える。`markovs` テーブルの BLOB 以外に使い道が無かった。
+- `Counts::markov_edges` -> `Counts::model_entries` (`model.size()`). Drives a
+  specific model's vocabulary out of a generic type.
+- Delete `ModelDelta.new_edges` (fact 5).
+- `Services.predictor: Box<dyn Predictor + Send>` ->
+  `Services.model: Box<dyn PredictionModel + Send>`.
+- `PluginPredictor` -> `PluginModel`. In `learn` it trains the fallback and then
+  sends the tick; in `predict` it waits for the reply. **Persistence is delegated to
+  the fallback** - the plugin's model belongs to another process and its contents
+  are not visible, but the fallback's state is worth saving (removing the plugin
+  does not leave a cold model).
+- Add `period` (the number of seconds of model time this tick accounted for) to
+  `ModelDelta`. Since `learn` runs after `updater.apply`, it can no longer be
+  recomputed from `last_accounting_time`.
+- Add `learn` to `TickTimings`. Learning and inference are measured as separate
+  stages.
+- `STATUS_SCHEMA_VERSION` to 2. `counts.markov_edges` becomes
+  `counts.model_entries: Option<usize>`; both the name and the type change.
+- The dependency on rkyv goes away. It had no use other than the BLOBs in the
+  `markovs` table.
 
-### 移行
+### Migration
 
-**訂正 3（実装後に検証）**: 当初「版が違うスナップショットは捨てて空から
-始める」と書いたが、実際に v1 の DB を作って試したところ**そうする必要が
-無かった**。SQL のマイグレーションが `markovs` を落とし `exe_maps.prob` を
-外すので、exe / map / exe-map 辺はそのまま意味を保って移行する。失われるのは
-学習済みの Markov 状態だけで、それは運転し直せば再構築される。
+**Correction 3 (verified after implementation)**: I originally wrote "discard
+snapshots of a different version and start from empty", but when I actually built a
+v1 DB and tried it, **that was not necessary**. The SQL migration drops `markovs` and
+removes `exe_maps.prob`, so exes / maps / exe-map edges migrate with their meaning
+intact. Only the learned Markov state is lost, and it is rebuilt by running again.
 
-つまり `SNAPSHOT_SCHEMA_VERSION` は 2 へ上げるが、**v1 の DB は読める**。
-観測の記帳まで捨てるのは、移行できるものを捨てるだけ損だった。
+So `SNAPSHOT_SCHEMA_VERSION` goes up to 2, but **a v1 DB can be read**. Discarding
+even the observation bookkeeping would only have thrown away what could be migrated.
 
-## 結果
+## Results
 
-全段階を一括で実施した（利用者の選択）。
+All stages were carried out at once (the user's choice).
 
-- テスト 316 → 327（全て通過）、`xtask gate` 通過。
-- 実機（非 root、`--no-prefetch`）で確認したこと:
-  - 保存後の DB に `markovs` が無く、`exe_maps.prob` も無く、`model_state` が
-    4095 行（`markov` / version 1）。
-  - 1 行が `sqlite3` で読める:
-    `[0.0,...,0.0,11.0]`（末尾が `both_running_time`）。
-  - 再起動で復元して学習が継続する（同じ辺の `both_running_time` が 11 → 19）。
-  - `model_name` を書き換えた DB、`version` を書き換えた DB のどちらも、
-    行数付きの `info!` を出して捨てる。
-  - プラグイン（`recency.py`）を設定して起動すると、退避 0 回でプラグインが
-    答えつつ、保存される状態は `markov` 名義。プラグインを外して再起動すると
-    その状態を引き継ぐ（7 → 15、破棄なし）。
+- Tests 316 -> 327 (all passing), `xtask gate` passes.
+- Confirmed on a real machine (non-root, `--no-prefetch`):
+  - After saving, the DB has no `markovs`, no `exe_maps.prob`, and `model_state`
+    has 4095 rows (`markov` / version 1).
+  - A row is readable in `sqlite3`:
+    `[0.0,...,0.0,11.0]` (the last one is `both_running_time`).
+  - After a restart the state is restored and learning continues
+    (`both_running_time` of the same edge goes 11 -> 19).
+  - A DB with `model_name` rewritten and a DB with `version` rewritten are both
+    discarded with an `info!` that includes the row count.
+  - Starting with a plugin (`recency.py`) configured, the plugin answers with 0
+    fallbacks, while the saved state is under the `markov` name. Removing the plugin
+    and restarting carries that state over (7 -> 15, nothing discarded).
 
-## 段階と検証
+## Stages and verification
 
-| 段階 | 内容 | 完了条件 |
+| Stage | Contents | Done when |
 |---|---|---|
-| A | `PredictionModel` trait と `ModelRow` を定義。`MarkovModel` に markov を集約（`Stores` から移設） | 既存 316 テストが通る |
-| B | 永続化を `model_state` テーブルへ。`prob` と `markov_edges` を削除 | 往復テスト。名前・版の不一致で捨てることのテスト |
-| C | `PluginPredictor` → `PluginModel`。`learn`/`predict` へ分割 | 既存のプラグインテストが通る |
-| D | `Counts::model_entries`、TUI 反映、死んだフィールド削除 | 描画テスト |
-| E | 実機確認 | `xtask gate`、デーモンが状態を保存・復元できること |
+| A | Define the `PredictionModel` trait and `ModelRow`. Gather markov into `MarkovModel` (moved from `Stores`) | The existing 316 tests pass |
+| B | Move persistence to the `model_state` table. Delete `prob` and `markov_edges` | Round-trip test. Tests that rows are discarded on name / version mismatch |
+| C | `PluginPredictor` -> `PluginModel`. Split into `learn`/`predict` | The existing plugin tests pass |
+| D | `Counts::model_entries`, reflect in the TUI, delete dead fields | Rendering tests |
+| E | Check on a real machine | `xtask gate`, the daemon can save and restore state |
 
-### テスト
+### Tests
 
-新規に必要なもの:
+Newly needed:
 
-- `MarkovModel` の `snapshot` → `restore` 往復で、エッジの値が保たれること。
-- `restore` が別の `model_name` の行を捨てること。
-- `restore` が別の `version` の行を捨てること。
-- `restore` が `Stores` に無い exe の行を捨てること（パスから ID を引けない）。
-- `learn` が現行の `DefaultModelUpdater` と同じエッジ状態を作ること（段階 A の
-  回帰）。
-- `predict` が分割前と同じスコアを出すこと。
+- A `MarkovModel` `snapshot` -> `restore` round trip preserves the edge values.
+- `restore` discards rows with a different `model_name`.
+- `restore` discards rows with a different `version`.
+- `restore` discards rows for exes not in `Stores` (the ID cannot be looked up from
+  the path).
+- `learn` produces the same edge state as the current `DefaultModelUpdater` (stage A
+  regression).
+- `predict` produces the same scores as before the split.
 
-## 未解決の懸念
+## Open concerns
 
-- **値の位置依存。** 21 個の並びの意味はモデルの中にしかない。`version`
-  で誤読は防げるが、`sqlite3` で覗いたときに何番目が何かは分からない。行数を
-  保つこととの引き換えとして受け入れる（EAV にすると 21 倍の行数になる）。
-  現行の rkyv BLOB も同じ位置依存を持ちつつ版の照合が無いので、後退では
-  なく前進。
-- **キーは 2 本まで。** `key_a` / `key_b` の 2 列に固定する。3 つ以上のキーを
-  要求するモデルはテーブルの移行が要る。今のところ単項（exe ごと）と対
-  （exe ペア）以外の形が必要になる見込みが無いので、汎用性より
-  `WHERE key_a = '/usr/bin/vim'` で引ける形を採る。
-- **マップ重みは表現可能になるだけで、学習はしない。** 構造の是正と振る舞いの
-  変更を混ぜないため。学習を入れるかは `bench accuracy` で測ってから決める。
-- **既存の状態 DB を捨てる。** マイグレーションを書く価値より、明示的に
-  捨てて再学習させるほうが単純で安全と判断した。
+- **Values depend on position.** The meaning of the order of the 21 values exists
+  only inside the model. `version` prevents misreading, but when peeking with
+  `sqlite3` you cannot tell which position is what. This is accepted as the trade-off
+  for keeping the row count (EAV would mean 21 times as many rows). The current rkyv
+  BLOB has the same positional dependence with no version check, so this is a step
+  forward, not back.
+- **At most two keys.** Fixed to the two columns `key_a` / `key_b`. A model that
+  needs three or more keys requires a table migration. For now no shapes other than
+  unary (per exe) and pair (exe pair) are expected to be needed, so we take the shape
+  that can be queried with `WHERE key_a = '/usr/bin/vim'` over generality.
+- **Map weights only become expressible; they are not learned.** To avoid mixing a
+  structural fix with a behaviour change. Whether to add learning is decided after
+  measuring with `bench accuracy`.
+- **Discard the existing state DB.** We judged that explicitly discarding it and
+  relearning is simpler and safer than the value of writing a migration.

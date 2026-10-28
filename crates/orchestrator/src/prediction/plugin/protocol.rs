@@ -1,54 +1,54 @@
 #![forbid(unsafe_code)]
 
-//! 予測器プラグインとの通信の契約。
+//! Contract for communicating with predictor plugins.
 //!
-//! 観測プラグイン（`observation::plugin`）と同じ NDJSON だが、こちらは**双方向**。
-//! tick ごとにデーモンが状態の差分を送り、プラグインがスコアを返す。
+//! The same NDJSON as observation plugins (`observation::plugin`), but **bidirectional**. Each
+//! tick the daemon sends a delta of the state and the plugin returns scores.
 //!
-//! # なぜ差分だけ送るのか
+//! # Why only deltas are sent
 //!
-//! `Stores` は実測で 13693 map・15225 エッジある。毎 tick 全量を線に載せるのは
-//! 現実的でない。`ModelDelta` は既に「この tick で何が変わったか」をパス基準で
-//! 持っているので、プラグインは自分の側に累積を組み立てられる。
+//! `Stores` measured 13693 maps and 15225 edges. Sending all of it over the wire every tick is
+//! not realistic. `ModelDelta` already holds "what changed in this tick" keyed by path, so the
+//! plugin can build up the accumulated state on its own side.
 //!
-//! # なぜ exe のスコアだけ返させるのか
+//! # Why plugins return only exe scores
 //!
-//! map のスコアは `derive_map_scores` が exe スコアから機械的に導く。予測
-//! アルゴリズムに依存しない変換なので、プラグインに返させると全実装が同じ式を
-//! 書き直すことになり、しかも `MapKey`（パス + オフセット + 長さ）を線に載せる
-//! 必要が出る。
+//! Map scores are derived mechanically from exe scores by `derive_map_scores`. It is a transform
+//! that does not depend on the prediction algorithm, so having plugins return them would make
+//! every implementation rewrite the same formula, and would also require sending `MapKey` (path
+//! + offset + length) over the wire.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// プロトコルの版。互換性を壊す変更のときだけ上げる。
+/// Protocol version. Bumped only for incompatible changes.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// デーモンからプラグインへ。
+/// From the daemon to the plugin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonMessage {
-    /// 起動直後に 1 度だけ。
+    /// Sent once, right after startup.
     Hello { protocol: u32, role: String },
-    /// tick ごとの状態差分。これに対して [`PluginMessage::Scores`] を返す。
+    /// State delta for each tick. Answered with [`PluginMessage::Scores`].
     Tick {
         scan_id: u64,
-        /// モデル内部の論理時刻（秒）。
+        /// Logical time inside the model (seconds).
         model_time: u64,
         cycle_secs: u64,
-        /// 現在走っている exe。
+        /// Exes currently running.
         running: Vec<PathBuf>,
-        /// この tick で走り始めた exe。
+        /// Exes that started running in this tick.
         started: Vec<PathBuf>,
-        /// この tick で止まった exe。
+        /// Exes that stopped in this tick.
         stopped: Vec<PathBuf>,
-        /// 初めて観測された exe。
+        /// Exes observed for the first time.
         new_exes: Vec<PathBuf>,
-        /// この周期にどれかの情報源が観測した exe（走っているかは問わない）。
+        /// Exes observed by any source in this period (whether running or not).
         ///
-        /// fanotify でしか見えない短命なプログラムは `running` にも `started` にも
-        /// 入らない。「何が使われたか」はこれで分かる。後から足した欄なので、
-        /// 受け取る側は無いものとして扱えるようにしておくこと（既定は空）。
+        /// Short-lived programs visible only through fanotify appear in neither `running` nor
+        /// `started`. This tells "what was used". The field was added later, so receivers must
+        /// be able to treat it as absent (the default is empty).
         #[serde(default)]
         seen: Vec<PathBuf>,
     },
@@ -63,45 +63,45 @@ impl DaemonMessage {
     }
 }
 
-/// プラグインからデーモンへ。
+/// From the plugin to the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PluginMessage {
-    /// 起動完了。スコアより前に 1 度だけ。
+    /// Startup finished. Sent once, before any scores.
     Ready { name: String, protocol: u32 },
-    /// [`DaemonMessage::Tick`] への応答。
+    /// Response to [`DaemonMessage::Tick`].
     Scores {
-        /// 対応する tick の `scan_id`。一致しないものは捨てられる。
+        /// `scan_id` of the tick being answered. Responses that do not match are discarded.
         scan_id: u64,
-        /// (exe のパス, 次のサイクルで必要になる確率 0.0..=1.0)。
+        /// (exe path, probability 0.0..=1.0 that it is needed in the next cycle).
         exes: Vec<(PathBuf, f32)>,
     },
-    /// プラグイン側の異常。デーモンのログへ転送される。
+    /// A problem on the plugin side. Forwarded to the daemon's log.
     Warning { message: String },
 }
 
-/// 応答を受け入れるかどうかの判定結果。
+/// Result of deciding whether to accept a response.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScoreVerdict {
-    /// 使える。範囲外だった要素は落としてある。
+    /// Usable. Out-of-range entries have been removed.
     Accepted {
         exes: Vec<(PathBuf, f32)>,
-        /// 範囲外で落とした要素数。
+        /// Number of entries removed for being out of range.
         rejected: usize,
     },
-    /// 求めた tick の応答ではない。捨てる。
+    /// Not the response to the requested tick. Discarded.
     StaleScanId { expected: u64, got: u64 },
 }
 
-/// 応答を検査する。
+/// Checks a response.
 ///
-/// `scan_id` の照合を必須にするのは、タイムアウトした tick の応答が次の tick に
-/// 届いたときに、古いスコアで prefetch してしまうのを防ぐため。往復が 1 対 1 で
-/// ある保証は、遅い相手がいる以上プロトコル側で作るしかない。
+/// Matching `scan_id` is mandatory so that when the response to a timed-out tick arrives during
+/// the next tick, prefetch does not run on stale scores. With a slow peer, the only way to
+/// guarantee that round trips are one-to-one is in the protocol.
 ///
-/// 範囲外のスコアは**クランプせず、その要素だけ落とす**。クランプすると壊れた
-/// 予測器が正常に見えてしまい、`bench accuracy` の比較が意味を失う。落とした数は
-/// 呼び出し側が数えて表に出す。
+/// Out-of-range scores are **not clamped; only those entries are dropped**. Clamping would make a
+/// broken predictor look healthy and make `bench accuracy` comparisons meaningless. The caller
+/// counts the dropped entries and makes the number visible.
 pub fn verify_scores(
     expected_scan_id: u64,
     scan_id: u64,
@@ -118,7 +118,7 @@ pub fn verify_scores(
     let exes: Vec<(PathBuf, f32)> = exes
         .into_iter()
         .filter(|(path, score)| {
-            // NaN は比較で常に false になるので、この条件が同時に弾く。
+            // NaN always compares false, so this condition rejects it as well.
             (0.0..=1.0).contains(score) && path.has_root()
         })
         .collect();
@@ -161,8 +161,8 @@ mod tests {
 
     #[test]
     fn a_response_for_another_tick_is_rejected() {
-        // タイムアウトした tick の応答が次の tick に届く状況。古いスコアで
-        // prefetch させない。
+        // The response to a timed-out tick arrives during the next tick. Do not let prefetch
+        // run on stale scores.
         let verdict = scores(41, &[("/usr/bin/a", 0.9)]);
         assert_eq!(
             verdict,
@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn out_of_range_scores_are_dropped_not_clamped() {
-        // クランプすると壊れた予測器が正常に見え、比較が意味を失う。
+        // Clamping would make a broken predictor look healthy and the comparison meaningless.
         let verdict = scores(
             42,
             &[
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn nan_is_dropped() {
-        // NaN をそのまま入れると f16 変換を経て並べ替えが壊れる。
+        // Passing NaN through would break sorting after the f16 conversion.
         let verdict = scores(42, &[("/usr/bin/a", f32::NAN), ("/usr/bin/b", 0.5)]);
         match verdict {
             ScoreVerdict::Accepted { exes, rejected } => {
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn an_empty_response_is_accepted() {
-        // 「今回は何も予測しない」は正当な応答。退避と区別する。
+        // "Predict nothing this time" is a valid response. Keep it distinct from a fallback.
         match scores(42, &[]) {
             ScoreVerdict::Accepted { exes, rejected } => {
                 assert!(exes.is_empty());
@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn a_tick_without_seen_still_parses() {
-        // `seen` は後から足した欄。無い tick（古いデーモンの記録など）も読める。
+        // `seen` was added later. Ticks without it (records from older daemons, etc.) still parse.
         let line = r#"{"type":"tick","scan_id":1,"model_time":0,"cycle_secs":20,"running":[],"started":[],"stopped":[],"new_exes":[]}"#;
         match serde_json::from_str::<DaemonMessage>(line).unwrap() {
             DaemonMessage::Tick { seen, .. } => assert!(seen.is_empty()),

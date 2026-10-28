@@ -1,6 +1,6 @@
-//! 稼働中デーモンの status ソケットから状態を読む [`StatusSource`]。
+//! [`StatusSource`] that reads the state from the running daemon's status socket.
 //!
-//! `preload-ng top` の供給元。プロトコルは NDJSON（1 行 1 スナップショット）。
+//! What feeds `preload-ng top`. The protocol is NDJSON (one snapshot per line).
 
 use crate::source::{ControlHandle, StatusSource};
 use orchestrator::StatusSnapshot;
@@ -10,10 +10,11 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tracing::warn;
 
-/// 1 行の上限。壊れた相手から無限に読み続けてメモリを食い潰さないための保険。
+/// Cap on one line. A safeguard so that a broken peer cannot make it read forever and exhaust
+/// memory.
 ///
-/// スナップショットは上位 32 件の exe パスを含むので、数十 KiB には収まる。
-/// 1 MiB は十分な余裕を見た値。
+/// A snapshot contains the top 32 exe paths, so it fits in a few tens of KiB.
+/// 1 MiB leaves ample headroom.
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 
 pub struct SocketSource {
@@ -23,11 +24,11 @@ pub struct SocketSource {
 }
 
 impl SocketSource {
-    /// ソケットへ接続する。
+    /// Connects to the socket.
     ///
-    /// 失敗の理由（存在しない／権限がない）は呼び出し側でそのまま利用者へ出す。
-    /// 「接続できません」だけでは、デーモンが動いていないのか権限が足りないのか
-    /// 分からない。
+    /// The reason for failure (does not exist / no permission) is passed on to the user as is
+    /// by the caller. "Cannot connect" alone does not say whether the daemon is not running
+    /// or permission is missing.
     pub async fn connect(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let stream = UnixStream::connect(&path).await?;
@@ -38,11 +39,11 @@ impl SocketSource {
         })
     }
 
-    /// 版違いを 1 回だけ警告する。
+    /// Warns about a version mismatch only once.
     ///
-    /// 不一致は握り潰さない。一部フィールドが既定値で埋まったまま表示されると、
-    /// 古い値を現状と誤読する。毎行やるとログが埋まるので 1 回だけ（画面には
-    /// 常時表示される）。
+    /// A mismatch is not swallowed. If some fields are shown filled with defaults, old values
+    /// get misread as the current state. Doing it on every line floods the log, so only once
+    /// (the screen shows it all the time).
     fn warn_on_schema_mismatch(&mut self, daemon: u32) {
         if daemon == orchestrator::STATUS_SCHEMA_VERSION || self.warned_schema {
             return;
@@ -55,7 +56,7 @@ impl SocketSource {
         );
     }
 
-    /// 接続できなかったときに利用者へ出す説明。
+    /// The explanation shown to the user when the connection failed.
     pub fn explain_failure(path: &Path, err: &io::Error) -> String {
         match err.kind() {
             io::ErrorKind::NotFound => format!(
@@ -83,7 +84,8 @@ impl StatusSource for SocketSource {
         loop {
             let line = match self.lines.next_line().await {
                 Ok(Some(line)) => line,
-                // 接続断。デーモンが終了したか、書き込みが詰まって切られた。
+                // Disconnected. The daemon exited, or the connection was cut because writes got
+                // stuck.
                 Ok(None) => return None,
                 Err(err) => {
                     warn!(?err, "status socket read failed");
@@ -95,13 +97,13 @@ impl StatusSource for SocketSource {
                 continue;
             }
 
-            // 版を先に見る。
+            // Check the version first.
             //
-            // `StatusSnapshot` 側には `#[serde(default)]` を付けてあるので、フィールドが
-            // 減ったくらいではパースは壊れない。それでも型そのものを変えられた行は
-            // 落ちる。それを「1 行壊れていた」として捨てると、TUI は最初の 1 行を
-            // 待ったまま固まる（画面には "waiting for the first snapshot" が出るだけ）。
-            // 版が違っているなら、版違いだと分かる形で見せる。
+            // `StatusSnapshot` has `#[serde(default)]`, so losing a few fields does not break
+            // parsing. Lines where a type itself changed still fail, though. Discarding those
+            // as "one broken line" leaves the TUI stuck waiting for the first line (the screen
+            // only shows "waiting for the first snapshot").
+            // If the version differs, show it in a way that makes the mismatch clear.
             let reported_version = serde_json::from_str::<serde_json::Value>(&line)
                 .ok()
                 .and_then(|value| {
@@ -123,7 +125,8 @@ impl StatusSource for SocketSource {
                         self.warn_on_schema_mismatch(daemon);
                         continue;
                     }
-                    // 1 行壊れていても接続ごと畳む必要はない。次の行を待つ。
+                    // One broken line is no reason to close the whole connection. Wait for the next
+                    // line.
                     warn!(?err, "failed to parse status snapshot; skipping line");
                     continue;
                 }
@@ -132,8 +135,8 @@ impl StatusSource for SocketSource {
     }
 
     fn control(&self) -> Option<&ControlHandle> {
-        // ソケット経由は読み取り専用。書き戻す経路を用意していないので、
-        // 操作できるように見せてはいけない。
+        // Over the socket it is read-only. There is no path for writing back, so it must
+        // not look controllable.
         None
     }
 
@@ -179,7 +182,7 @@ mod tests {
         assert_eq!(source.next().await.unwrap().scan_id, 1);
         assert_eq!(source.next().await.unwrap().scan_id, 2);
         assert_eq!(source.next().await.unwrap().scan_id, 3);
-        assert!(source.next().await.is_none(), "書き手が閉じたら終端");
+        assert!(source.next().await.is_none(), "ends when the writer closes");
 
         let _ = server.await;
     }
@@ -199,7 +202,7 @@ mod tests {
         assert_eq!(
             source.next().await.unwrap().scan_id,
             2,
-            "壊れた 1 行で接続ごと畳まない"
+            "one broken line does not close the whole connection"
         );
 
         let _ = server.await;
@@ -214,17 +217,17 @@ mod tests {
         let source = SocketSource::connect(&path).await.expect("connect");
         assert!(
             source.control().is_none(),
-            "操作を送る経路がないので、送れるように見せてはいけない"
+            "there is no path for sending commands, so it must not look as if they can be sent"
         );
         assert_eq!(source.describe(), path.display().to_string());
 
         let _ = server.await;
     }
 
-    /// 相手が知らないフィールドを欠いた行を送ってきても読めること。
+    /// A line that lacks fields the peer does not know about can still be read.
     ///
-    /// `StatusSnapshot` に `#[serde(default)]` が無いと、フィールドを 1 つ消しただけで
-    /// 全行がパース失敗になり、TUI は "waiting for the first snapshot" のまま固まる。
+    /// Without `#[serde(default)]` on `StatusSnapshot`, removing a single field makes every
+    /// line fail to parse, and the TUI stays stuck at "waiting for the first snapshot".
     #[tokio::test]
     async fn a_snapshot_missing_fields_still_parses() {
         let dir = tempfile::tempdir().unwrap();
@@ -237,25 +240,31 @@ mod tests {
         let server = serve_lines(path.clone(), vec![sparse, foreign]).await;
 
         let mut source = SocketSource::connect(&path).await.expect("connect");
-        let snapshot = source.next().await.expect("欠けた行でも読める");
+        let snapshot = source
+            .next()
+            .await
+            .expect("a line with missing fields can still be read");
         assert_eq!(snapshot.scan_id, 7);
         assert_eq!(snapshot.app_version, "0.0.1");
         assert_eq!(snapshot.counts, orchestrator::Counts::default());
         assert!(snapshot.top_exes.is_empty());
-        assert!(!source.warned_schema, "版が合っているなら警告しない");
+        assert!(!source.warned_schema, "no warning when the version matches");
 
-        // 版が違っていても捨てずに返す。表示はして、警告を 1 回出す。
-        let other = source.next().await.expect("版違いも返す");
+        // Even with a different version, return it rather than discard it. Show it, and warn once.
+        let other = source
+            .next()
+            .await
+            .expect("a version mismatch is returned too");
         assert_eq!(other.scan_id, 9);
-        assert!(source.warned_schema, "版違いを警告すること");
+        assert!(source.warned_schema, "warns about the version mismatch");
 
         let _ = server.await;
     }
 
-    /// 型まで違う行が版違いで送られてきたとき、版違いとして扱う。
+    /// A line from a different version whose types differ too is treated as a version mismatch.
     ///
-    /// パース失敗を「壊れた 1 行」として黙って捨てると、原因が版違いでも
-    /// 分からない。ここでは警告を出したうえで次の行へ進む。
+    /// Silently discarding a parse failure as "one broken line" hides the cause even when it is
+    /// a version mismatch. Here it warns and then moves on to the next line.
     #[tokio::test]
     async fn an_unparsable_line_from_another_version_is_reported_as_a_mismatch() {
         let dir = tempfile::tempdir().unwrap();
@@ -265,11 +274,18 @@ mod tests {
 
         let mut source = SocketSource::connect(&path).await.expect("connect");
         assert_eq!(
-            source.next().await.expect("次の行は読める").scan_id,
+            source
+                .next()
+                .await
+                .expect("the next line can be read")
+                .scan_id,
             2,
-            "読み取れない行は飛ばして次へ進む"
+            "an unreadable line is skipped and it moves on"
         );
-        assert!(source.warned_schema, "版違いを「壊れた行」に混ぜない");
+        assert!(
+            source.warned_schema,
+            "a version mismatch is not lumped in with \"broken lines\""
+        );
 
         let _ = server.await;
     }
@@ -286,7 +302,7 @@ mod tests {
         let message = SocketSource::explain_failure(&path, &err);
         assert!(
             message.contains("Is preload-ng running"),
-            "「繋がりません」だけでは原因が分からない: {message}"
+            "\"cannot connect\" alone does not tell the cause: {message}"
         );
     }
 }

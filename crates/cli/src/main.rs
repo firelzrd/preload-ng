@@ -26,11 +26,11 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 use tui::{ControlHandle, EmbeddedSource, LogBuffer, SocketSource, TuiCommand};
 
-/// 状態パスが決まらなかったときに出す警告。
+/// The warning printed when no state path could be resolved.
 ///
-/// in-memory は「学習した内容を保存しない」を意味する。沈黙して学習を失わせる
-/// 構成にしないため、`StateDirectory=`（systemd）を第一の対処として明示的に勧める。
-/// 文言は `main.rs` 下のテストで照合する。
+/// In-memory means "learned state is not saved". To avoid a setup that silently loses
+/// learning, it explicitly recommends `StateDirectory=` (systemd) as the first remedy.
+/// The wording is checked by the tests at the bottom of `main.rs`.
 const NO_STATE_PATH_WARNING: &str = "no persistence path resolved (HOME not set?); \
     using in-memory state only — learned model state will NOT be saved. \
     Set StateDirectory=preload-ng in the systemd unit (the daemon then uses \
@@ -41,28 +41,28 @@ const NO_STATE_PATH_WARNING: &str = "no persistence path resolved (HOME not set?
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    // `top` はデーモンを起動しない。優先度も下げないし設定も読まない。
+    // `top` does not start the daemon. It neither lowers the priority nor reads the config.
     if let Some(Command::Top { socket }) = &cli.command {
         init_tracing(cli.verbose, None);
         return run_top(socket.clone()).await;
     }
 
-    // TUI モードでは ratatui が端末を占有するので、stdout へ書くレイヤは挿さない。
-    // 代わりにリングバッファへ溜め、ログ pane に出す。
+    // In TUI mode ratatui owns the terminal, so no layer that writes to stdout is added.
+    // Instead logs are collected in a ring buffer and shown in the log pane.
     let logs = cli.tui.then(LogBuffer::new);
     init_tracing(cli.verbose, logs.clone());
 
     priority::lower_process_priority();
     let config = load_config_from_cli(&cli)?;
 
-    // 二重起動ガード。状態の保存は「全部 DELETE してから書き直し」なので、同じ
-    // 状態 DB を二つのインスタンスが使うと、後から保存した側の学習結果だけが
-    // 残り、もう一方が覚えた分は黙って消える。先客がいるなら後から来たほうを
-    // 明確なエラーで止める（握りつぶして続行、はしない）。
+    // Single-instance guard. Saving the state is "DELETE everything, then rewrite", so if
+    // two instances use the same state DB, only the learning of the one that saved last
+    // survives and what the other learned silently disappears. If someone is already
+    // running, stop the newcomer with a clear error (do not swallow it and carry on).
     //
-    // `--no-persist` は状態に触らない。`--once` は保存せずに 1 tick するだけ
-    // なので、どちらもロックしない。ベンチマークやテストが同じ DB を読むために
-    // 本体のデーモンと並走することがある。
+    // `--no-persist` does not touch the state. `--once` runs a single tick without
+    // saving. Neither takes the lock. Benchmarks and tests sometimes run alongside the
+    // main daemon to read the same DB.
     let _instance_lock = if cli.no_persist || cli.once {
         None
     } else if let Some(path) = &config.persistence.state_path {
@@ -107,8 +107,8 @@ async fn main() -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
     let status_rx = engine.status_rx();
 
-    // status ソケットは失敗しても致命的ではない。状態が見えないだけで prefetch
-    // は動くので、起動そのものは止めない。
+    // A failing status socket is not fatal. The state just is not visible; prefetch
+    // still works, so startup itself is not stopped.
     let status_task = if config.system.status_socket {
         match cli
             .status_socket
@@ -127,8 +127,8 @@ async fn main() -> anyhow::Result<()> {
 
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     install_signal_handlers(cli.clone(), control_tx.clone());
-    // TUI 付きでも入れる。画面を出していても `systemctl stop` は届くし、
-    // そのとき保存されないのは同じ問題。
+    // Installed with the TUI too. `systemctl stop` still arrives while the screen is up,
+    // and not saving at that point is the same problem.
     signals::install_shutdown(cancel.clone());
 
     let result = if cli.tui {
@@ -154,10 +154,10 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
-/// エンジンを別タスクで回しつつ、前面で TUI を描く。
+/// Runs the engine in a separate task while drawing the TUI in the foreground.
 ///
-/// TUI が終了したらエンジンも畳む。逆にエンジンが落ちた場合は `watch` の Sender が
-/// 消えて `EmbeddedSource::next` が `None` を返すので、TUI 側も自然に抜ける。
+/// When the TUI exits, the engine shuts down too. Conversely, if the engine dies, the `watch`
+/// Sender goes away and `EmbeddedSource::next` returns `None`, so the TUI exits on its own.
 async fn run_with_tui(
     mut engine: PreloadEngine,
     cli: Cli,
@@ -171,8 +171,8 @@ async fn run_with_tui(
     let engine_task =
         tokio::spawn(async move { engine.run_until(engine_cancel, control_rx).await });
 
-    // TUI の操作意図を ControlEvent へ翻訳する。Reload は設定の読み直しと
-    // サービス構築を伴い、それは CLI 側の責務なので TUI からは意図だけが届く。
+    // Translate the TUI's intents into ControlEvents. Reload involves rereading the config
+    // and building services, which is the CLI's job, so only the intent comes from the TUI.
     let (tui_tx, mut tui_rx) = mpsc::unbounded_channel::<TuiCommand>();
     let bridge_cli = cli.clone();
     tokio::spawn(async move {
@@ -201,8 +201,8 @@ async fn run_with_tui(
 
     let ui_result = tui::run(source, logs).await;
 
-    // 利用者が抜けたらデーモンも畳む。`--tui` は「見ながら動かす」ためのモードで、
-    // 画面を閉じた後も裏で走り続けるのは意図に反する。
+    // When the user quits, the daemon shuts down too. `--tui` is a mode for "running it
+    // while watching", and continuing in the background after the screen closes defeats that.
     cancel.cancel();
     match engine_task.await {
         Ok(Ok(())) => {}
@@ -212,7 +212,7 @@ async fn run_with_tui(
     ui_result.map_err(Into::into)
 }
 
-/// 稼働中デーモンの status ソケットに接続して TUI を出す。
+/// Connects to the running daemon's status socket and shows the TUI.
 async fn run_top(socket: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     let path = match socket.or_else(status_server::default_socket_path) {
         Some(path) => path,
@@ -224,8 +224,8 @@ async fn run_top(socket: Option<std::path::PathBuf>) -> anyhow::Result<()> {
 
     let source = match SocketSource::connect(&path).await {
         Ok(source) => source,
-        // 「繋がりません」だけでは、デーモンが動いていないのか権限が足りないのか
-        // 分からない。理由ごとに対処を出す。
+        // "Cannot connect" alone does not say whether the daemon is not running or
+        // permission is missing. Give a remedy for each reason.
         Err(err) => anyhow::bail!("{}", SocketSource::explain_failure(&path, &err)),
     };
 
@@ -233,11 +233,11 @@ async fn run_top(socket: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// tracing を初期化する。
+/// Initialises tracing.
 ///
-/// `logs` が `Some` のときは stdout へ書かず、リングバッファへ溜める。TUI モードで
-/// stdout に書くと ratatui の描画と混ざって画面が壊れるが、ログを捨てると
-/// 「なぜこの数字なのか」の手がかりが失われるため、行き先を替えるだけにする。
+/// When `logs` is `Some`, logs go to a ring buffer instead of stdout. In TUI mode, writing
+/// to stdout mixes with ratatui's drawing and breaks the screen, but dropping the logs
+/// loses the clues to "why this number", so only the destination changes.
 fn init_tracing(verbosity: u8, logs: Option<LogBuffer>) {
     let default_level = match verbosity {
         0 => "info",
@@ -274,8 +274,8 @@ fn load_config_from_cli(cli: &Cli) -> anyhow::Result<Config> {
         Config::load_multiple(config_paths)?
     };
 
-    // 明示的な指定が最優先（CLI `--state` は設定より強い）。明示が無いときだけ
-    // `StateDirectory=` → `XDG_CACHE_HOME` → `HOME/.cache` の既定解決へ進む。
+    // An explicit setting wins (CLI `--state` beats the config). Only without one does it fall
+    // through to the default resolution `StateDirectory=` -> `XDG_CACHE_HOME` -> `HOME/.cache`.
     let explicit_state = cli
         .state
         .clone()
@@ -288,21 +288,21 @@ fn load_config_from_cli(cli: &Cli) -> anyhow::Result<Config> {
     Ok(config)
 }
 
-/// 状態 DB のパスを「設定 → systemd → 環境変数」の順で決める純関数。
+/// A pure function that picks the state DB path in the order "config -> systemd -> environment".
 ///
-/// 優先順位（番号が小さいほど強い）:
-///   1. 明示的な `state_path`（CLI `--state` または設定の `[persistence] state_path`）
-///   2. systemd の `StateDirectory=` が与える `$STATE_DIRECTORY`
+/// Precedence (a lower number wins):
+///   1. An explicit `state_path` (CLI `--state` or `[persistence] state_path` in the config)
+///   2. `$STATE_DIRECTORY`, set by systemd's `StateDirectory=`
 ///   3. `$XDG_CACHE_HOME`
 ///   4. `$HOME/.cache`
-///   5. どれからも決まらなければ `None`（呼び出し側が in-memory に落として警告する）
+///   5. If none of these yields a path, `None` (the caller falls back to in-memory and warns)
 ///
-/// 環境変数を引数で受ける。`std::env` を読まないためテストがプロセス環境を
-/// 汚さず、並列実行される他テストに干渉しない。
+/// Environment variables are taken as arguments. Because `std::env` is not read, tests do
+/// not pollute the process environment or interfere with other tests running in parallel.
 ///
-/// `StateDirectory=` が渡すのは `/var/lib/<name>` という**ディレクトリ**なので、
-/// 現行既定のファイルパス `<dir>/preload-ng/state.db` と同じ形に組み立てるため
-/// ここでは `<STATE_DIRECTORY の先頭>/state.db` を返す（末尾の読み替えはしない）。
+/// `StateDirectory=` passes a **directory**, `/var/lib/<name>`, so to build the same shape
+/// as the current default file path `<dir>/preload-ng/state.db`, this returns
+/// `<first entry of STATE_DIRECTORY>/state.db` (the tail is not rewritten).
 fn resolve_state_path(
     explicit: Option<std::path::PathBuf>,
     state_directory: Option<&std::ffi::OsStr>,
@@ -313,9 +313,9 @@ fn resolve_state_path(
         return Some(path);
     }
 
-    // systemd は `StateDirectory=` が設定されると `STATE_DIRECTORY` を
-    // コロン区切りリストで生やす。先頭が unit 自身の状態ディレクトリ。
-    // 空・相対パスは採用しない（現行挙動と同じく次の候補へ落ちる）。
+    // When `StateDirectory=` is set, systemd provides `STATE_DIRECTORY` as a
+    // colon-separated list. The first entry is the unit's own state directory.
+    // Empty and relative paths are not used (as before, it falls through to the next candidate).
     if let Some(dir) = state_directory
         .map(|raw| {
             raw.to_string_lossy()
@@ -338,8 +338,8 @@ fn resolve_state_path(
     Some(cache_dir.join("preload-ng").join("state.db"))
 }
 
-/// 設定に明示が無いときの既定パス。環境変数を読むだけの薄い皮で、
-/// 実際の順序決定は `resolve_state_path()` が行う。
+/// The default path when the config sets none. A thin shell that only reads environment
+/// variables; the actual ordering is decided by `resolve_state_path()`.
 fn default_state_path() -> Option<std::path::PathBuf> {
     resolve_state_path(
         None,
@@ -349,12 +349,12 @@ fn default_state_path() -> Option<std::path::PathBuf> {
     )
 }
 
-/// 設定に従って観測の情報源を組み立てる。
+/// Builds the observation sources according to the config.
 ///
-/// procfs と fanotify は対等な情報源で、どちらか一方だけの構成も成立する。
-/// `doscan = false` + `fanotify = true` は「プロセス走査はせず、open の監視だけ
-/// する」という意味を持つようになった（以前はこの組み合わせで観測そのものが
-/// 飛ばされ、fanotify が動いていてもイベントが捨てられていた）。
+/// procfs and fanotify are peer sources, and a setup with only one of them works.
+/// `doscan = false` + `fanotify = true` now means "do not scan processes, only watch
+/// opens" (previously this combination skipped observation altogether, and events
+/// were thrown away even though fanotify was running).
 fn build_scanner(config: &Config) -> CompositeScanner {
     let mut sources: Vec<Box<dyn ObservationSource>> = Vec::new();
 
@@ -365,7 +365,7 @@ fn build_scanner(config: &Config) -> CompositeScanner {
     if config.system.fanotify {
         match FanotifySource::try_new() {
             Some(source) => sources.push(Box::new(source)),
-            // try_new が理由をログに出している。ここで重ねて言わない。
+            // try_new logs the reason. Do not repeat it here.
             None => info!("fanotify unavailable; continuing without open monitoring"),
         }
     }
@@ -374,8 +374,8 @@ fn build_scanner(config: &Config) -> CompositeScanner {
         let drop_to = match resolve_user(spec.user.as_deref()) {
             Ok(drop_to) => drop_to,
             Err(err) => {
-                // 権限を落とせないなら起動しない。指定を無視して root のまま
-                // 走らせるのは、設定を書いた人の意図と正反対になる。
+                // If privileges cannot be dropped, do not start. Ignoring the setting and
+                // running as root is the exact opposite of what the config's author intended.
                 warn!(
                     plugin = %spec.name,
                     user = ?spec.user,
@@ -404,11 +404,11 @@ fn build_scanner(config: &Config) -> CompositeScanner {
     CompositeScanner::new(sources)
 }
 
-/// ユーザ名を (uid, gid) へ解決する。
+/// Resolves a user name to (uid, gid).
 ///
-/// 指定が無ければ `None`（デーモンと同じ特権のまま）。名前が引けなければエラーに
-/// する。「落とせなかったので root のまま動かす」のは設定の意図と正反対なので、
-/// 呼び出し側はこれを見てプラグインの起動を諦める。
+/// With no name given, `None` (same privileges as the daemon). If the name cannot be looked
+/// up, it is an error. "Could not drop, so run as root" is the exact opposite of the config's
+/// intent, so the caller gives up on starting the plugin when it sees this.
 fn resolve_user(user: Option<&str>) -> anyhow::Result<Option<(u32, u32)>> {
     let Some(name) = user else {
         return Ok(None);
@@ -430,12 +430,12 @@ fn build_reload_bundle(config: Config, no_prefetch: bool) -> ReloadBundle {
     }
 }
 
-/// 設定に従って予測モデルを組み立てる。
+/// Builds the prediction model according to the config.
 ///
-/// 内蔵モデルは `model.kind` で選ぶ。プラグインが指定されていれば、その内蔵
-/// モデルを退避先として包む。応答が来ない tick は退避先が使われ、その事実は
-/// status に出る。永続化されるのも退避先の状態で、プラグインは自分の状態を
-/// 自分で持つ。
+/// The built-in model is chosen with `model.kind`. If a plugin is configured, it wraps that
+/// built-in model as the fallback. Ticks with no response use the fallback, and that fact
+/// shows up in status. The fallback's state is also what gets persisted; the plugin keeps
+/// its own state itself.
 fn build_model(config: &Config) -> Box<dyn PredictionModel + Send> {
     let builtin: Box<dyn PredictionModel + Send> = match config.model.kind {
         ModelKind::Markov => Box::new(MarkovModel::new(config)),
@@ -448,8 +448,8 @@ fn build_model(config: &Config) -> Box<dyn PredictionModel + Send> {
     let drop_to = match resolve_user(spec.user.as_deref()) {
         Ok(drop_to) => drop_to,
         Err(err) => {
-            // 権限を落とせないなら起動しない。指定を無視して root のまま
-            // 走らせるのは、設定を書いた人の意図と正反対になる。
+            // If privileges cannot be dropped, do not start. Ignoring the setting and
+            // running as root is the exact opposite of what the config's author intended.
             warn!(
                 user = ?spec.user,
                 %err,
@@ -459,7 +459,8 @@ fn build_model(config: &Config) -> Box<dyn PredictionModel + Send> {
         }
     };
 
-    // 既定は cycle の 1/4。tick 全体の予算を予測モデルが食い潰さないための上限。
+    // Defaults to 1/4 of cycle. A cap that keeps the prediction model from eating the whole tick
+    // budget.
     let timeout = spec
         .timeout_ms
         .map(std::time::Duration::from_millis)
@@ -479,21 +480,21 @@ fn build_model(config: &Config) -> Box<dyn PredictionModel + Send> {
             args: spec.args.clone(),
             drop_to,
             timeout,
-            // 起動待ちも同じ値。長くすると、その分だけ tick が止まる。
+            // The startup wait uses the same value. Making it longer stalls the tick by that much.
             ready_timeout: timeout,
         },
         builtin,
     ))
 }
 
-/// 設定に従って prefetch バックエンドを選ぶ。
+/// Picks the prefetch backend according to the config.
 ///
-/// 名前の解決は [`PrefetchRegistry`] が行う。第三者のクレートを足す場合は、
-/// ここで `registry.register_strategy(..)` を呼べば組み込みと同列に並ぶ。
+/// Name resolution is done by [`PrefetchRegistry`]. To add a third-party crate, call
+/// `registry.register_strategy(..)` here and it sits alongside the built-in ones.
 ///
-/// 解決に失敗したら prefetch を止める（`NoopPrefetcher`）。黙って別の
-/// バックエンドに差し替えると、設定に書いたものが動いているつもりのまま
-/// 別物が動くことになる。
+/// If resolution fails, prefetch is stopped (`NoopPrefetcher`). Silently swapping in another
+/// backend would leave something else running while the user believes what they configured
+/// is running.
 fn build_prefetcher(config: &Config, no_prefetch: bool) -> Box<dyn Prefetcher + Send + Sync> {
     if no_prefetch {
         return Box::new(NoopPrefetcher);
@@ -502,11 +503,11 @@ fn build_prefetcher(config: &Config, no_prefetch: bool) -> Box<dyn Prefetcher + 
     let concurrency = match config.system.prefetch_concurrency {
         Some(0) => return Box::new(NoopPrefetcher),
         Some(value) => value,
-        // `None` は TOML からは作れない。`System` はコンテナに `#[serde(default)]`
-        // が付いていて、キーを省略すると `System::default()` の `Some(1)` が
-        // 入る（docs/config.example.toml と GUIDE.md も同じ説明）。ここが
-        // 通るのはプログラムから `System` を組み立てたときだけで、そのときだけ
-        // 「このマシンのコア数」に退避する。
+        // `None` cannot come from TOML. The `System` container has `#[serde(default)]`,
+        // so omitting the key gives `Some(1)` from `System::default()` (docs/config.example.toml
+        // and GUIDE.md say the same). This path is reached only when `System` is built
+        // programmatically, and only then does it fall back to
+        // "the number of cores on this machine".
         None => std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1),
@@ -515,8 +516,8 @@ fn build_prefetcher(config: &Config, no_prefetch: bool) -> Box<dyn Prefetcher + 
     let registry = PrefetchRegistry::with_builtins();
     match registry.build(&config.system.prefetch_backend, concurrency) {
         Ok(prefetcher) => {
-            // 解決後の名前を出す。`auto` のとき設定値は「何が動いているか」を
-            // 答えないので、実装が名乗る名前のほうを報告する。
+            // Report the resolved name. With `auto` the configured value does not answer
+            // "what is running", so report the name the implementation gives itself.
             info!(
                 backend = prefetcher.name(),
                 requested = %config.system.prefetch_backend,
@@ -606,11 +607,11 @@ fn install_signal_handlers(cli: Cli, control_tx: mpsc::UnboundedSender<ControlEv
 
 #[cfg(test)]
 mod state_path_tests {
-    //! 状態パス解決のテスト。
+    //! Tests for state path resolution.
     //!
-    //! `resolve_state_path()` は環境変数を引数で受ける純関数なので、ここで
-    //! `std::env::set_var()` は使わない。プロセス環境を汚さないため、
-    //! 他テストと並列実行しても干渉しない。
+    //! `resolve_state_path()` is a pure function that takes environment variables as
+    //! arguments, so `std::env::set_var()` is not used here. The process environment stays
+    //! clean, so running in parallel with other tests causes no interference.
 
     use super::{NO_STATE_PATH_WARNING, resolve_state_path};
     use std::ffi::{OsStr, OsString};
@@ -620,8 +621,9 @@ mod state_path_tests {
         OsString::from(s)
     }
 
-    /// base `038eef4` 時点の `default_state_path()` を、環境変数を注入する形に
-    /// 書き直した基準実装。`STATE_DIRECTORY` を見ない旧挙動との照合に使う。
+    /// A reference implementation: `default_state_path()` as of base `038eef4`, rewritten to take
+    /// injected environment variables. Used to compare with the old behaviour, which ignores
+    /// `STATE_DIRECTORY`.
     fn legacy_state_path(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
         let cache_dir = xdg
             .map(PathBuf::from)
@@ -630,8 +632,8 @@ mod state_path_tests {
         Some(cache_dir.join("preload-ng").join("state.db"))
     }
 
-    // (a) `StateDirectory=` は `/var/lib/<name>` という**ディレクトリ**を渡す。
-    //     現行既定と同じ「ファイルパス」に組み立てると `<dir>/state.db`。
+    // (a) `StateDirectory=` passes a **directory**, `/var/lib/<name>`.
+    //     Built into a "file path" like the current default, it is `<dir>/state.db`.
     #[test]
     fn state_directory_resolves_to_dir_plus_state_db() {
         let dir = os("/var/lib/preload-ng");
@@ -641,7 +643,7 @@ mod state_path_tests {
         );
     }
 
-    // systemd は `STATE_DIRECTORY` をコロン区切りリストにすることがある。先頭を使う。
+    // systemd may make `STATE_DIRECTORY` a colon-separated list. The first entry is used.
     #[test]
     fn state_directory_uses_the_first_entry_of_the_colon_list() {
         let dirs = os("/var/lib/preload-ng:/var/lib/other");
@@ -651,7 +653,8 @@ mod state_path_tests {
         );
     }
 
-    // 末尾の読み替えはしない: `state.db` を足すだけ。`preload-ng` サブディレクトリは挟まない。
+    // The tail is not rewritten: only `state.db` is appended. No `preload-ng` subdirectory is
+    // inserted.
     #[test]
     fn state_directory_appends_only_state_db() {
         let dir = os("/var/lib/preload-ng");
@@ -664,9 +667,9 @@ mod state_path_tests {
         );
     }
 
-    // (b) 明示指定（CLI `--state` → 設定の `[persistence] state_path`）は
-    //     `STATE_DIRECTORY` に勝つ。本番の `config.toml` と `ExecStart=--state` は
-    //     この経路で動くので、移植後も状態パスは `/var/lib/preload-ng/state.db` のまま。
+    // (b) An explicit setting (CLI `--state` -> `[persistence] state_path` in the config)
+    //     beats `STATE_DIRECTORY`. The production `config.toml` and `ExecStart=--state` take
+    //     this path, so after the port the state path stays `/var/lib/preload-ng/state.db`.
     #[test]
     fn explicit_state_path_beats_state_directory() {
         let explicit = PathBuf::from("/etc/preload-ng/custom.db");
@@ -684,7 +687,7 @@ mod state_path_tests {
         );
     }
 
-    // (c) `STATE_DIRECTORY` 未設定なら従来と同一（`XDG_CACHE_HOME` → `HOME/.cache`）。
+    // (c) With `STATE_DIRECTORY` unset, identical to before (`XDG_CACHE_HOME` -> `HOME/.cache`).
     #[test]
     fn without_state_directory_xdg_cache_home_wins_over_home() {
         let xdg = os("/tmp/xdg-cache");
@@ -704,7 +707,8 @@ mod state_path_tests {
         );
     }
 
-    // 絶対パスでない `XDG_CACHE_HOME` は旧実装どおり無視して `HOME` へ落ちる。
+    // A non-absolute `XDG_CACHE_HOME` is ignored as in the old implementation, falling through to
+    // `HOME`.
     #[test]
     fn relative_xdg_cache_home_is_ignored_as_before() {
         let xdg = os("relative/cache");
@@ -715,8 +719,8 @@ mod state_path_tests {
         );
     }
 
-    // (c 補強) `STATE_DIRECTORY` が「未設定 / 空 / 相対」のとき、旧挙動と
-    //     **完全一致**することを入力の全組み合わせで照合する。
+    // (c, reinforced) When `STATE_DIRECTORY` is "unset / empty / relative", check over every
+    //     combination of inputs that the result **exactly matches** the old behaviour.
     #[test]
     fn unusable_state_directory_keeps_base_behaviour_exactly() {
         let cases: [(Option<&str>, Option<&str>); 10] = [
@@ -739,19 +743,19 @@ mod state_path_tests {
             let xdg_ref = xdg_os.as_deref();
             let home_ref = home_os.as_deref();
             let base = legacy_state_path(xdg_ref, home_ref);
-            // 未設定: `STATE_DIRECTORY` を渡さない構成は旧実装そのもの。
+            // Unset: a setup that passes no `STATE_DIRECTORY` is the old implementation itself.
             assert_eq!(
                 resolve_state_path(None, None, xdg_ref, home_ref),
                 base,
                 "unset STATE_DIRECTORY (xdg={xdg:?} home={home:?})"
             );
-            // 相対: 採用せず旧挙動。
+            // Relative: not used; old behaviour.
             assert_eq!(
                 resolve_state_path(None, Some(relative.as_os_str()), xdg_ref, home_ref),
                 base,
                 "relative STATE_DIRECTORY (xdg={xdg:?} home={home:?})"
             );
-            // 空: 採用せず旧挙動。
+            // Empty: not used; old behaviour.
             assert_eq!(
                 resolve_state_path(None, Some(empty.as_os_str()), xdg_ref, home_ref),
                 base,
@@ -760,14 +764,14 @@ mod state_path_tests {
         }
     }
 
-    // (d) HOME 未設定かつ `STATE_DIRECTORY` も無い → `None`（呼び出し側が in-memory 化）。
+    // (d) HOME unset and no `STATE_DIRECTORY` either -> `None` (the caller goes in-memory).
     #[test]
     fn no_home_and_no_state_directory_resolves_to_none() {
         assert_eq!(resolve_state_path(None, None, None, None), None);
     }
 
-    // 同じ状況の警告文が `StateDirectory=` を勧めていること。沈黙して学習を
-    // 失わせる構成にしないための検査。
+    // The warning for the same situation recommends `StateDirectory=`. A check against
+    // a setup that silently loses learning.
     #[test]
     fn in_memory_warning_recommends_state_directory() {
         assert!(

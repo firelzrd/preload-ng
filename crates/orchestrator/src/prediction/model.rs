@@ -1,23 +1,23 @@
 #![forbid(unsafe_code)]
 
-//! 予測モデル。訓練・推論・永続化を 1 つの実装が持つ。
+//! Prediction models. One implementation owns training, inference and persistence.
 //!
-//! # なぜ 3 つを 1 つにするのか
+//! # Why the three are one
 //!
-//! 以前は訓練が `ModelUpdater`、推論が `Predictor`、永続化が固定スキーマに
-//! 散っていた。Markov エッジは `Stores` に置かれ、訓練側と推論側の両方から
-//! 触られていた。分けた結果として共有が必要になり、共有しているから分けられ
-//! ない、という循環になっていた。
+//! Previously training lived in `ModelUpdater`, inference in `Predictor` and persistence in a
+//! fixed schema. The Markov edges were kept in `Stores` and touched by both the training and
+//! the inference side. Splitting them made sharing necessary, and the sharing made them
+//! impossible to separate: a cycle.
 //!
-//! モデルを差し替えるとは、**何を覚え、それをどう使い、どう保存するか**を
-//! まとめて差し替えることに他ならない。3 つを別々の抽象にすると、差し替えの
-//! たびに 3 か所を辻褄が合うように直す必要が出る。
+//! Replacing a model means nothing other than replacing, together, **what it remembers, how it
+//! uses that and how it saves it**. With three separate abstractions, every replacement would
+//! require fixing three places so that they stay consistent.
 //!
-//! # 呼ばれる順番
+//! # Call order
 //!
-//! 1 tick につき [`PredictionModel::learn`] が先、[`PredictionModel::predict`]
-//! が後。`learn` は `dopredict` の設定によらず必ず呼ばれる — prefetch を止めて
-//! いる間もモデルは冷やさない。
+//! Per tick, [`PredictionModel::learn`] comes first and [`PredictionModel::predict`] second.
+//! `learn` is always called regardless of the `dopredict` setting: the model is not left to go
+//! cold while prefetch is stopped.
 
 use crate::domain::{ExeId, MapId};
 use crate::observation::ModelDelta;
@@ -27,147 +27,147 @@ use half::f16;
 use rustc_hash::FxHashMap;
 use std::path::PathBuf;
 
-/// 予測モデル。
+/// Prediction model.
 ///
-/// `Sync` を要求しない。`&mut self` を取り、エンジンが排他的に所有するので、
-/// 参照を複数スレッドで共有する経路がそもそも無い。プロセス外のモデルはパイプの
-/// 受信端（`Sync` でない）を持つため、使いもしない境界のために Mutex を挟む
-/// ことになる。境界は実際に必要なものだけ書く。
+/// `Sync` is not required. It takes `&mut self` and the engine owns it exclusively, so there is
+/// no path that shares a reference across threads in the first place. Out-of-process models hold
+/// the receiving end of a pipe (not `Sync`), so requiring it would mean wrapping a Mutex around
+/// them for a bound that is never used. Only bounds that are actually needed are written.
 pub trait PredictionModel: Send {
-    /// 観測から学ぶ。1 tick に 1 回、`predict` より先に呼ばれる。
+    /// Learns from observations. Called once per tick, before `predict`.
     ///
-    /// `dopredict = false` でも呼ばれる。prefetch を止めている間に学習まで
-    /// 止めると、再開したときのモデルが観測の空白を挟んだものになる。
+    /// Also called when `dopredict = false`. If learning stopped too while prefetch is stopped,
+    /// the model on resumption would have a gap in its observations.
     fn learn(&mut self, ctx: ModelContext<'_>);
 
-    /// スコアを出す。
+    /// Produces scores.
     ///
-    /// exe と map の両方を返す。map スコアの導出を trait の外に固定しないのは、
-    /// 一様重み（[`derive_map_scores`]）が**モデルの仮定**であって、アルゴリズム
-    /// 非依存の変換ではないから。`map = 1 - Π(1 - exe)` は
-    /// 「その exe が要るならその map も必ず要る」を意味する。辺に重みを持つ
-    /// モデルはここで自分の式を使える。
+    /// Returns both exe and map scores. Deriving map scores is not fixed outside the trait
+    /// because uniform weights ([`derive_map_scores`]) are **an assumption of the model**, not an
+    /// algorithm-independent transform. `map = 1 - Π(1 - exe)` means "if the exe is needed, its
+    /// maps are always needed too". A model with weighted edges can use its own formula here.
     ///
-    /// 重みを持たないモデルは [`derive_map_scores`] をそのまま使えばよい。
+    /// A model without weights can use [`derive_map_scores`] as is.
     fn predict(&mut self, ctx: ModelContext<'_>) -> Prediction;
 
-    /// 永続化する状態。行が空なら何も保存されない。
+    /// State to persist. Nothing is saved if there are no rows.
     ///
-    /// 名前と版を**自分で名乗る**ところが肝。呼び出し側が [`Self::name`] を
-    /// 保存キーに使うと、退避先の状態を保存するプロセス外モデル
-    /// （[`crate::prediction::PluginModel`]）が、走っているプラグインの名前で
-    /// 内蔵モデルの行を書くことになる。書いた主体が名乗るなら食い違わない。
+    /// The key point is that it **names itself**, name and version. If the caller used
+    /// [`Self::name`] as the storage key, an out-of-process model
+    /// ([`crate::prediction::PluginModel`]) saving the state of its fallback would write
+    /// built-in model rows under the name of the running plugin. When whoever wrote the rows names them, they cannot disagree.
     ///
-    /// `ExeId` は slotmap のキーで再起動をまたげないので、パスで書き出す。
-    /// そのために `Stores` を渡す。
+    /// `ExeId` is a slotmap key and does not survive a restart, so rows are written by path.
+    /// That is why `Stores` is passed.
     ///
-    /// 既定は「何も保存しない」。状態を持たないモデルはこれでよい。
+    /// The default is "save nothing", which is fine for stateless models.
     fn save_state(&self, _stores: &Stores) -> ModelState {
         ModelState::default()
     }
 
-    /// 保存された状態から復元する。
+    /// Restores from saved state.
     ///
-    /// 名前と版の照合は**実装側**でする（[`ModelState::take_for`]）。呼び出し側が
-    /// 判定できないのは、どの名前で書かれているべきかを知っているのが実装だけ
-    /// だから。
+    /// Name and version are checked **by the implementation** ([`ModelState::take_for`]). The
+    /// caller cannot decide, because only the implementation knows under which name the rows
+    /// should have been written.
     ///
-    /// 既定は「何もしない」。
+    /// The default is "do nothing".
     fn load_state(&mut self, _state: ModelState, _stores: &Stores) {}
 
-    /// 診断用の名前。
+    /// Name for diagnostics.
     ///
-    /// プロセス外の実装では、実際にスコアを出した実装の名前になる（退避すると
-    /// 変わる）。**永続化の照合キーには使わない** — そちらは
-    /// [`Self::save_state`] が名乗る。
+    /// For out-of-process implementations it is the name of the implementation that actually
+    /// produced the scores (it changes on fallback). **Not used as the persistence key**; that
+    /// one is named by [`Self::save_state`].
     fn name(&self) -> &str;
 
-    /// 覚えている項目の数。status に出す。
+    /// Number of items remembered. Shown in status.
     ///
-    /// `None` は「観測できない」。プロセス外のモデルは自分の状態を自分で持って
-    /// いるので、デーモンからは数えられない。0 を返すと「空のモデル」と区別が
-    /// つかなくなるので、分からないことを分からないと言う。
+    /// `None` means "not observable". Out-of-process models keep their own state, so the daemon
+    /// cannot count it. Returning 0 would be indistinguishable from "an empty model", so what is
+    /// unknown is reported as unknown.
     fn size(&self) -> Option<usize>;
 
-    /// プロセス外の実装だけが意味のある値を返す。
+    /// Only out-of-process implementations return a meaningful value.
     ///
-    /// 退避したことを表に出すための口。設定したモデルと実際に動いている実装が
-    /// 食い違っていることに気づけないと、利用者は自分のモデルを評価している
-    /// つもりでベンチの数字を読むことになる。
+    /// The outlet for making a fallback visible. If users cannot notice that the configured
+    /// model and the implementation actually running differ, they read benchmark numbers
+    /// believing they are evaluating their own model.
     fn status(&self) -> Option<PredictorStatus> {
         None
     }
 }
 
-/// 1 tick 分の文脈。`learn` と `predict` の両方に同じものを渡す。
+/// Context for one tick. The same value is passed to both `learn` and `predict`.
 ///
-/// 引数を並べずに構造体にするのは、`Stores` を読める実装と読めない実装で必要な
-/// ものが違い、今後も増えうるため。呼び出し側で位置を取り違える余地も消える。
+/// It is a struct rather than a list of arguments because implementations that can read
+/// `Stores` and those that cannot need different things, and more may be added. It also removes
+/// any room for the caller to mix up positions.
 ///
-/// `learn` と `predict` で型を分けていないのは、同じ tick の同じ `Stores` を
-/// 見るから。分けても中身が同じものを 2 つ保守することになる。
+/// `learn` and `predict` do not get separate types because they look at the same `Stores` of the
+/// same tick. Separate types would mean maintaining two things with the same contents.
 #[derive(Clone, Copy)]
 pub struct ModelContext<'a> {
-    /// 累積された全体状態。プロセス外の実装は読めない。
+    /// Accumulated global state. Out-of-process implementations cannot read it.
     pub stores: &'a Stores,
-    /// この tick で何が変わったか。
+    /// What changed in this tick.
     ///
-    /// `Stores` を読めない実装（プロセス外のモデル）が自前の状態を保つための
-    /// 唯一の入力。`&Stores` を読める実装は無視してよい。
+    /// The only input from which implementations that cannot read `Stores` (out-of-process
+    /// models) maintain their own state. Implementations that can read `&Stores` may ignore it.
     pub delta: &'a ModelDelta,
-    /// この tick の連番。
+    /// Sequence number of this tick.
     ///
-    /// プロセス外の実装が要求と応答を対応づけるのに使う。`model_time` を代用
-    /// できないのは、`cycle` が 1 秒未満のとき `as_secs()` が 0 になり
-    /// `model_time` が進まないため。
+    /// Out-of-process implementations use it to match requests with responses. `model_time`
+    /// cannot stand in for it, because when `cycle` is under one second `as_secs()` is 0 and
+    /// `model_time` does not advance.
     pub scan_id: u64,
-    /// サイクル長。モデルが減衰などの時間換算に使う。
+    /// Cycle length. Models use it to convert time, for example for decay.
     pub cycle: std::time::Duration,
 }
 
-/// モデルが永続化する 1 行。
+/// One row persisted by a model.
 ///
-/// 形はモデルが決め、保管はリポジトリが担う。SQLite 側は
-/// `model_state(model_name, version, key_a, key_b, values_json)` の 1 テーブルで、
-/// `keys` が `key_a` / `key_b` に、`values` が JSON の数値配列になる。
+/// The model decides the shape and the repository stores it. On the SQLite side it is the
+/// single table `model_state(model_name, version, key_a, key_b, values_json)`, where `keys`
+/// become `key_a` / `key_b` and `values` a JSON array of numbers.
 ///
-/// 値を BLOB ではなく JSON にするのは、`sqlite3` で開いて中身が読めるように
-/// するため。1 行ごとの並びの意味はモデルの中にしかないが、少なくとも数値は
-/// 目で確認できる。
+/// Values are JSON rather than a BLOB so that the contents are readable when opened with
+/// `sqlite3`. What the order within a row means is known only inside the model, but at least the
+/// numbers can be checked by eye.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRow {
-    /// 主キー。単項のモデルなら 1 つ、対を扱うモデルなら 2 つ。
+    /// Primary key. One for a unary model, two for a model over pairs.
     ///
-    /// 3 つ以上は保管側が受け付けない。`WHERE key_a = '/usr/bin/vim'` で
-    /// 引ける形を優先した結果で、必要になればテーブルの移行が要る。
+    /// Storage does not accept three or more. This favours a shape that can be queried with
+    /// `WHERE key_a = '/usr/bin/vim'`; needing more would require a table migration.
     pub keys: Vec<PathBuf>,
-    /// 値。並びの意味はモデルが決める。
+    /// Values. The model decides what their order means.
     ///
-    /// f32 ではなく f64 なのは、秒数のような大きい整数を通すため。f32 は
-    /// 2^24 秒（約 194 日のモデル時間）で刻みが 1 秒より粗くなる。
+    /// f64 rather than f32 so that large integers such as seconds pass through. With f32 the
+    /// step becomes coarser than one second at 2^24 seconds (about 194 days of model time).
     pub values: Vec<f64>,
 }
 
-/// 永続化されたモデル状態のひとかたまり。
+/// A batch of persisted model state.
 ///
-/// 既定（空）は「保存するものが無い」を表す。リポジトリは行が空なら何も
-/// 書かない。
+/// The default (empty) means "nothing to save". The repository writes nothing if there are no
+/// rows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelState {
-    /// 書いたモデルの名前。
+    /// Name of the model that wrote it.
     pub name: String,
-    /// 値の並びの版。並びを変えたら上げること。上げれば古い行は読み込み時に
-    /// 捨てられる。上げ忘れると黙って誤読する。
+    /// Version of the value layout. Bump it when the layout changes; old rows are then discarded
+    /// on load. Forgetting to bump it makes them silently misread.
     pub version: u32,
     pub rows: Vec<ModelRow>,
 }
 
 impl ModelState {
-    /// 今のモデルが読んでよい行だけを取り出す。
+    /// Extracts only the rows the current model may read.
     ///
-    /// 名前か版が食い違ったら**捨てる**。値は位置で意味が決まるので、別の
-    /// モデルが書いた行や古い並びの行を読むと、失敗せずに間違った値になる。
-    /// 静かに壊れるより、学習をやり直すほうがよい。
+    /// If the name or version differs, the rows are **discarded**. Values get their meaning from
+    /// their position, so reading rows written by another model or in an old layout does not
+    /// fail but yields wrong values. Relearning is better than breaking silently.
     pub fn take_for(self, name: &str, version: u32) -> Vec<ModelRow> {
         if self.name == name && self.version == version {
             return self.rows;
@@ -186,18 +186,18 @@ impl ModelState {
     }
 }
 
-/// exe スコアから map スコアを導く既定の式。
+/// Default formula for deriving map scores from exe scores.
 ///
-/// `map_score = 1 - Π(1 - exe_score)` を、その map を使う exe 全体で畳む
-/// （「どれか 1 つでも必要になる確率」）。
+/// Folds `map_score = 1 - Π(1 - exe_score)` over all exes that use the map ("the probability
+/// that at least one of them is needed").
 ///
-/// **これはモデル非依存の変換ではない。** `P(map が要る | その map を使う exe が
-/// 要る) = 1` を仮定している。辺に重み `w` を持つモデルなら
-/// `1 - Π(1 - exe_score × w)` になる。今の [`crate::stores::ExeMapIndex`] は
-/// 辺に値を持てないので重みは常に 1 で、その仮定の下ではこの式が正しい。
+/// **This is not a model-independent transform.** It assumes `P(map is needed | an exe using the
+/// map is needed) = 1`. A model with edge weights `w` would use `1 - Π(1 - exe_score × w)`. The
+/// current [`crate::stores::ExeMapIndex`] cannot hold values on edges, so the weight is always
+/// 1, and under that assumption this formula is correct.
 ///
-/// 4 レーンの並列アキュムレータを使うのは、多数の exe に紐づく map で
-/// コンパイラが自動ベクトル化できるようにするため。
+/// It uses a 4-lane parallel accumulator so that the compiler can auto-vectorize it for maps
+/// tied to many exes.
 pub fn derive_map_scores(
     stores: &Stores,
     exe_scores: &FxHashMap<ExeId, f16>,
@@ -248,8 +248,8 @@ mod tests {
 
     #[test]
     fn a_different_model_name_discards_the_rows() {
-        // 別のモデルが書いた値を今のモデルの並びとして読むと、失敗せずに
-        // 間違った値になる。捨てるのが正しい。
+        // Reading values written by another model as the current model's layout does not fail
+        // but yields wrong values. Discarding them is correct.
         let state = ModelState {
             name: "recency".into(),
             version: 1,

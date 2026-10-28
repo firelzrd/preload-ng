@@ -87,10 +87,10 @@ impl SqliteRepository {
         sqlx::query!("DELETE FROM exe_maps")
             .execute(&mut *tx)
             .await?;
-        // 全部消してから書き直す。つまり **読み直せなかった行はここで消える**。
-        // 起動時に隔離した行（壊れた JSON・別モデル名の行）は `model.rows` に
-        // 入っていないので、この 1 回の保存で DB から無くなる。残るのは
-        // sidecar ファイルだけ（[`Self::quarantine`]）。
+        // Delete everything, then write it back. That means **rows that could not be read
+        // back are lost here**. Rows quarantined at startup (broken JSON, rows from a
+        // different model name) are not in `model.rows`, so this one save removes them from
+        // the DB. Only the sidecar file keeps them ([`Self::quarantine`]).
         sqlx::query!("DELETE FROM model_state")
             .execute(&mut *tx)
             .await?;
@@ -168,8 +168,9 @@ impl SqliteRepository {
         let model_name = model.name.clone();
         let version = model.version as i64;
         for row in &model.rows {
-            // キーは 2 本まで。単項のモデルは `key_b` を空にする。3 本以上は
-            // テーブルの形が受け付けないので、静かに切り詰めずに落とす。
+            // At most two keys. A unary model leaves `key_b` empty. The table's shape does
+            // not accept three or more, so such rows are rejected rather than silently
+            // truncated.
             let mut keys = row.keys.iter();
             let Some(key_a) = keys.next().map(|p| p.to_string_lossy().to_string()) else {
                 return Err(Error::ModelRowShape("a model row carried no key".into()));
@@ -283,15 +284,16 @@ impl SqliteRepository {
         )
         .fetch_all(&self.pool)
         .await?;
-        // 1 つの DB には 1 つのモデルの状態しか入らない（保存時に全消しして
-        // 書き直す）。それでも最初の行の名乗りを採って残りを検査するのは、
-        // 手で書き足された DB を黙って混ぜないため。
+        // One DB only ever holds one model's state (a save deletes everything and writes
+        // it back). The first row's claimed identity is still taken and the rest are
+        // checked against it, so that a DB with hand-added rows is not silently mixed in.
         let mut model = ModelState::default();
         let mut mismatched = 0usize;
-        // 捨てた行の退避先。読み取りの途中でプロセスを落とすのが最悪の選択
-        // だったので、行を落とすときは必ずここへ写す。**DB には残らない。**
-        // 次の保存が `DELETE FROM model_state`（`save_snapshot`）で書き直した
-        // とき、この行たちは DB 側から消える。sidecar が唯一の残存物になる。
+        // Where discarded rows go. Taking the process down in the middle of the read was
+        // the worst option, so whenever a row is dropped it is always copied here. **It
+        // does not stay in the DB.** When the next save rewrites with
+        // `DELETE FROM model_state` (`save_snapshot`), these rows disappear from the DB.
+        // The sidecar becomes the only thing that remains.
         let mut quarantined: Vec<QuarantinedRow> = Vec::new();
         for row in rows {
             if model.rows.is_empty() && model.name.is_empty() {
@@ -300,9 +302,10 @@ impl SqliteRepository {
             }
             if row.model_name != model.name || row.version as u32 != model.version {
                 mismatched += 1;
-                // 件数だけ出して中身を捨てると、この行は sidecar にすら残らず
-                // 最初の保存で消える（一番サイレントな欠損だった）。別モデル名・
-                // 別版は「意図的な乗り換え」でもない限り事故なので、退避する。
+                // If only the count were reported and the contents thrown away, the row
+                // would not even reach the sidecar and would vanish on the first save (this
+                // was the most silent loss). A different model name or version is an
+                // accident unless it is "a deliberate switch", so the row is set aside.
                 quarantined.push(QuarantinedRow {
                     reason: "model-mismatch",
                     model_name: row.model_name.clone(),
@@ -317,8 +320,8 @@ impl SqliteRepository {
                 });
                 continue;
             }
-            // 1 行の JSON が壊れているだけで起動を諦めると、状態ファイルが
-            // 壊れた瞬間に prefetch が全停止する。行を隔離して続ける。
+            // Giving up on startup because one row's JSON is broken would stop all prefetch
+            // the moment the state file got corrupted. Quarantine the row and carry on.
             let values: Vec<f64> = match serde_json::from_str(&row.values_json) {
                 Ok(values) => values,
                 Err(err) => {
@@ -356,24 +359,26 @@ impl SqliteRepository {
         Ok(StoresSnapshot { meta, state })
     }
 
-    /// 捨てた `model_state` の行をよそへ書き出す。
+    /// Write discarded `model_state` rows somewhere else.
     ///
-    /// **サイレントに捨てない。** 捨てた行と同じ内容を `sidecar` ファイル
-    /// （`<state>.corrupt-model-rows.jsonl`）に追記する。
+    /// **They are not discarded silently.** The same contents as the discarded rows are
+    /// appended to a `sidecar` file (`<state>.corrupt-model-rows.jsonl`).
     ///
-    /// **DB には残らない。** 読み取りの時点では DB の行そのものには触らないが、
-    /// 次の保存が `DELETE FROM model_state`（[`Self::save_snapshot`]）で
-    /// 読み直せた行だけを書き直すので、隔離行も mismatch 行もその時点で DB から
-    /// 消える。実態として「移動」なので、sidecar が唯一の残存物になる。
-    /// 後から中身を確認できるようにするためで、読み直して直せる保証はない。
+    /// **They do not stay in the DB.** At read time the DB rows themselves are not touched,
+    /// but the next save rewrites only the rows that could be read back, with
+    /// `DELETE FROM model_state` ([`Self::save_snapshot`]), so quarantined rows and
+    /// mismatched rows both disappear from the DB at that point. In effect this is a
+    /// "move", so the sidecar becomes the only thing that remains. This is so that the
+    /// contents can be inspected later; there is no guarantee they can be read back and
+    /// repaired.
     ///
-    /// 権限は **0600**。中身は exe/map のパスと `values_json`（学習内容そのもの）
-    /// なので、既定（0666 & ~umask → systemd 配下では 0644）では他ユーザから
-    /// 読めてしまう。umask に頼らず明示的に張る（`.mode()` は新規作成時にしか
-    /// 効かないので、過去版が 0644 で作った既存ファイルは `set_permissions` で
-    /// 寄せる）。
+    /// Permissions are **0600**. The contents are exe/map paths and `values_json` (the
+    /// learned state itself), so with the default (0666 & ~umask -> 0644 under systemd)
+    /// other users could read them. They are set explicitly instead of relying on the umask
+    /// (`.mode()` only takes effect on creation, so existing files that older versions
+    /// created as 0644 are brought in line with `set_permissions`).
     ///
-    /// 書き出しに失敗しても起動は止めない。ログに出すだけ出す。
+    /// A failure to write does not stop startup. It is only logged.
     fn quarantine(&self, rows: &[QuarantinedRow]) {
         let path = quarantine_path(&self.path);
         let report = (|| -> std::io::Result<()> {
@@ -411,14 +416,14 @@ impl SqliteRepository {
     }
 }
 
-/// 捨てた `model_state` の行。
+/// A discarded `model_state` row.
 ///
-/// DB の行そのもの（`values_json` を含む）をそのまま写す。直せるかもしれないし、
-/// 少なくとも「何を捨てたか」は残す。
+/// Copies the DB row itself as is (including `values_json`). It might be repairable, and at
+/// the least it keeps a record of "what was discarded".
 #[derive(Debug, Serialize)]
 struct QuarantinedRow {
-    /// なぜ捨てたか。`unparsable-values`（JSON が壊れている）か
-    /// `model-mismatch`（別モデル名・別版が書いた行）。
+    /// Why it was discarded. `unparsable-values` (the JSON is broken) or
+    /// `model-mismatch` (a row written by a different model name or version).
     reason: &'static str,
     model_name: String,
     version: i64,
@@ -428,8 +433,8 @@ struct QuarantinedRow {
     error: String,
 }
 
-/// 隔離ファイルの場所。DB の隣に置く。権限は継がず、常に 0600 で作る
-/// （[`SqliteRepository::quarantine`] を参照）。
+/// Location of the quarantine file. It sits next to the DB. Permissions are not inherited;
+/// it is always created as 0600 (see [`SqliteRepository::quarantine`]).
 fn quarantine_path(db: &Path) -> PathBuf {
     let name = db
         .file_name()

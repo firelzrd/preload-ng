@@ -1,35 +1,37 @@
-//! 実アプリのコールドスタート I/O コストを測る。
+//! Measures the cold-start I/O cost of real applications.
 //!
-//! 測るのは 2 条件の差:
-//!   - **cold**: `drop_caches` 直後にそのまま起動する。
-//!   - **preheated**: `drop_caches` 後、実行ファイルと全共有ライブラリを prefetch
-//!     してから起動する。
+//! It measures the difference between two conditions:
+//!   - **cold**: launch as is, right after `drop_caches`.
+//!   - **preheated**: after `drop_caches`, prefetch the executable and all its shared
+//!     libraries, then launch.
 //!
-//! preheated 側は「prefetch が理屈上稼げる上限」であって、preload-ng の予測精度
-//! ではない。予測がこの上限のどれだけを実際に captured できるかは `bench accuracy`
-//! が別に答える。両者を混ぜると、モデルが悪いのか prefetch 機構が悪いのかが
-//! 分からなくなる。
+//! The preheated side is "the upper bound prefetching can gain in theory", not preload-ng's
+//! prediction accuracy. How much of this upper bound the prediction actually captures is
+//! answered separately by `bench accuracy`. Mixing the two makes it impossible to tell
+//! whether the model or the prefetch mechanism is at fault.
 //!
-//! 起動の完了は「プロセスが終了するまで」で測る。対象は `--version` のように
-//! すぐ終わるモードで起動するが、それでも本体と全共有ライブラリはページフォルト
-//! で読み込まれるので、コールドスタートの I/O コストの代理として妥当。
+//! Launch completion is measured as "until the process exits". Targets are launched in a
+//! mode that finishes immediately, such as `--version`, but even then the binary and all
+//! its shared libraries are read in through page faults, so it is a reasonable proxy for
+//! the cold-start I/O cost.
 //!
-//! # 冷やしきれない部分がある
+//! # Some parts cannot be cooled
 //!
-//! `drop_caches` の直後でも、libc・ld-linux のようにシステム全体で共有される
-//! ライブラリは数マイクロ秒で戻ってくる。計測機構自身（`sync`・`sysctl`・`sudo`・
-//! この xtask）がそれらをリンクしているため、drop した瞬間に再フォルトされる。
-//! 実測では `/usr/bin/ls` の依存のうち本体だけが 0%、libc は 92%、ld-linux は
-//! 100% 常駐のままだった。
+//! Even right after `drop_caches`, libraries shared across the whole system, such as libc
+//! and ld-linux, come back within microseconds. The measurement machinery itself (`sync`,
+//! `sysctl`, `sudo`, this xtask) links them, so they are faulted back in the moment they
+//! are dropped. In measurements, of the dependencies of `/usr/bin/ls` only the binary
+//! itself was at 0%; libc stayed 92% resident and ld-linux 100%.
 //!
-//! これは計測の不備ではなく、**現実の記述**である。稼働中のシステムで `ls` を
-//! 起動するとき libc は常に載っているので、prefetch は `ls` の起動を速くできない。
-//! したがって冷却できないことを失敗にせず、**各試行で実際にどこまで冷えたかを
-//! 測って結果に併記する**。冷えなかった対象は「prefetch の効果がない」ではなく
-//! 「prefetch に出番がない」対象として読むべきで、その区別がつくよう cold 列を出す。
+//! This is not a flaw in the measurement but **a description of reality**. When `ls` is
+//! launched on a running system, libc is always loaded, so prefetching cannot make `ls`
+//! start faster. Therefore failing to cool is not treated as a failure; instead **each
+//! trial measures how cold it actually got and reports it alongside the result**. A target
+//! that did not cool should be read not as "prefetching has no effect" but as "prefetching
+//! has nothing to do", and the cold column is shown so the two can be told apart.
 //!
-//! 意味のある差が出るのは、大きく専有的な依存を持つアプリ（ブラウザ、IDE、
-//! 画像処理系）である。
+//! Meaningful differences show up for applications with large, exclusive dependencies
+//! (browsers, IDEs, image processing).
 
 use crate::cache;
 use crate::prefetch_harness::{Corpus, build_prefetcher, shared_object_closure};
@@ -39,18 +41,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-/// 計測対象。
+/// A measurement target.
 #[derive(Debug, Clone)]
 pub struct Target {
     pub binary: PathBuf,
-    /// すぐ終了させるための引数。
+    /// Arguments that make it exit immediately.
     pub args: Vec<String>,
 }
 
-/// 対象になりうるバイナリを探す。
+/// Looks for binaries that can be targets.
 ///
-/// `--version` を受け付けないものは除外する。除外したことは呼び出し側が
-/// レポートへ明記すること — 黙って落とすと、測った対象が分からなくなる。
+/// Those that do not accept `--version` are excluded. The caller must state the exclusions
+/// in the report — dropping them silently makes it unclear what was measured.
 pub fn discover(candidates: &[&str]) -> (Vec<Target>, Vec<String>) {
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
@@ -80,7 +82,7 @@ fn which(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// `--version` で正常終了するかを、キャッシュが温かいうちに確かめる。
+/// Checks, while the cache is still warm, whether it exits successfully with `--version`.
 fn accepts_version_flag(binary: &Path) -> bool {
     Command::new(binary)
         .arg("--version")
@@ -92,10 +94,10 @@ fn accepts_version_flag(binary: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// これ以上常駐していると「冷えた計測」とは呼べない、という目安。
+/// Rule of thumb: with more than this resident, it cannot be called a "cold measurement".
 ///
-/// 超えていても計測は続ける（超えること自体が知見なので）。表示で区別できれば
-/// よく、止める理由にはならない。
+/// The measurement continues even if it is exceeded (exceeding it is itself a finding). It
+/// only needs to be distinguishable in the output; it is not a reason to stop.
 const MEANINGFULLY_COLD: f64 = 0.50;
 
 #[derive(Debug, Clone)]
@@ -103,8 +105,8 @@ pub struct TargetResult {
     pub name: String,
     pub files: usize,
     pub bytes: u64,
-    /// `drop_caches` 直後に実際どこまで冷えたか。共有ライブラリは戻ってくるので
-    /// 0 にはならない。
+    /// How cold it actually got right after `drop_caches`. Shared libraries come back, so
+    /// it does not reach 0.
     pub achieved_cold: Summary,
     pub cold_wall: Summary,
     pub cold_majflt: Summary,
@@ -113,27 +115,28 @@ pub struct TargetResult {
 }
 
 impl TargetResult {
-    /// 予熱によって何倍速くなったか。
+    /// How many times faster preheating made it.
     pub fn speedup(&self) -> Option<f64> {
         self.cold_wall.speedup_over(&self.preheated_wall)
     }
 
-    /// 差がノイズを超えているか。
+    /// Whether the difference exceeds the noise.
     pub fn significant(&self) -> bool {
         self.cold_wall.differs_from(&self.preheated_wall)
     }
 
-    /// 「冷えた状態からの起動」を実際に測れたか。
+    /// Whether "launch from a cold state" was actually measured.
     pub fn was_cold(&self) -> bool {
         self.achieved_cold.median < MEANINGFULLY_COLD
     }
 
-    /// 結果をどう読むべきか。
+    /// How the result should be read.
     ///
-    /// 「冷えきらなかった」は効果の有無とは別の軸である。冷えなかった分だけ
-    /// cold 側が実際より速く出るので、速度向上は**過小評価**になる。実測でも
-    /// `ls` は 85% が常駐したままでなお 5.28 倍速くなった。「出番がない」とは
-    /// 言えないので、効果の判定とは分けて表示する。
+    /// "Did not cool completely" is a separate axis from whether there is an effect. The
+    /// part that did not cool makes the cold side look faster than it really is, so the
+    /// speedup is **underestimated**. In measurements, `ls` still got 5.28x faster with 85%
+    /// staying resident. That cannot be called "nothing to do", so it is shown separately
+    /// from the effect verdict.
     pub fn verdict(&self) -> &'static str {
         let effect = if !self.significant() {
             "within noise"
@@ -145,8 +148,8 @@ impl TargetResult {
 
         match (self.was_cold(), effect) {
             (true, effect) => effect,
-            // 冷えきらなかった場合、真のコールドスタートはもっと遅いはずなので、
-            // ここに出ている速度向上は下限。
+            // If it did not cool completely, a true cold start should be even slower, so
+            // the speedup shown here is a lower bound.
             (false, "faster") => "faster (lower bound)",
             (false, "within noise") => "within noise (partly warm)",
             (false, _) => "slower (partly warm)",
@@ -183,9 +186,10 @@ pub async fn run(
         for _ in 0..trials {
             // --- cold ---
             cache::drop_caches()?;
-            // 冷えきらないことを失敗にしない。libc のような共有ライブラリは計測
-            // 機構自身が即座に再フォルトするので 0 にはならない。どこまで冷えたかを
-            // 測って結果に併記し、読み手が判断できるようにする。
+            // Not cooling completely is not a failure. Shared libraries such as libc are
+            // faulted back in immediately by the measurement machinery itself, so it does
+            // not reach 0. Measure how cold it got and report it alongside the result so
+            // readers can judge.
             achieved_cold.push(cache::weighted_residency(&corpus.paths)?);
             let (wall, majflt) = time_run(target)?;
             cold_wall.push(wall);
@@ -195,8 +199,8 @@ pub async fn run(
             cache::drop_caches()?;
             let prefetcher = build_prefetcher("readahead", concurrency)?;
             let _ = corpus.prefetch_with(prefetcher.as_ref()).await;
-            // 非同期バックエンドの読み込み完了を待ってから起動する。待たずに
-            // 起動すると、prefetch の効果とアプリ自身の読み込みが混ざる。
+            // Wait for asynchronous backends to finish reading before launching. Launching
+            // without waiting mixes the prefetch effect with the app's own reads.
             std::thread::sleep(std::time::Duration::from_millis(500));
             let (wall, majflt) = time_run(target)?;
             preheated_wall.push(wall);
@@ -222,12 +226,12 @@ pub async fn run(
     Ok(results)
 }
 
-/// 1 回起動して (wall 秒, major fault 数) を返す。
+/// Launches once and returns (wall seconds, major fault count).
 ///
-/// major fault 数を併せて採るのは、wall time が他プロセスの I/O やスケジューリング
-/// に揺さぶられるのに対し、major fault は「ディスクまで取りに行った回数」を直接
-/// 数えるため。予熱が効いていれば fault 数は確実に減る。時間だけ見ていると、
-/// 効いているのに測定ノイズで見えないことがある。
+/// The major fault count is recorded too because wall time is shaken by other processes'
+/// I/O and scheduling, while major faults directly count "how many times it went to the
+/// disk". If preheating works, the fault count reliably drops. Looking only at time, an
+/// effect can be hidden by measurement noise.
 fn time_run(target: &Target) -> Result<(f64, i64)> {
     let before = children_majflt();
 
@@ -253,7 +257,7 @@ fn time_run(target: &Target) -> Result<(f64, i64)> {
     Ok((elapsed, (after - before).max(0)))
 }
 
-/// これまでに待ち終えた子プロセスの major fault 累計。
+/// Cumulative major faults of the child processes waited for so far.
 fn children_majflt() -> i64 {
     use nix::sys::resource::{UsageWho, getrusage};
     getrusage(UsageWho::RUSAGE_CHILDREN)
@@ -289,7 +293,7 @@ pub fn render(results: &[TargetResult]) -> String {
             r.name,
             r.files,
             r.bytes,
-            // 実際にどこまで冷やせたか。100% に近いものは prefetch の出番がない。
+            // How cold it actually got. Close to 100% means prefetching has nothing to do.
             r.achieved_cold.median * 100.0,
             r.cold_wall.median * 1000.0,
             r.preheated_wall.median * 1000.0,
@@ -353,7 +357,8 @@ mod tests {
 
     #[test]
     fn a_difference_inside_the_noise_band_is_not_significant() {
-        // 予熱しても測定誤差の範囲でしか変わらないなら、改善とは言えない。
+        // If preheating changes things only within the measurement error, it is not an
+        // improvement.
         let r = result(0.100, 0.098, 0.010);
         assert!(!r.significant());
         assert!(render(std::slice::from_ref(&r)).contains("within noise"));
@@ -368,9 +373,9 @@ mod tests {
 
     #[test]
     fn a_partly_warm_run_reports_its_speedup_as_a_lower_bound() {
-        // 実測で `ls` は 85% が常駐したままでも 5.28 倍速くなった。冷えなかった
-        // ことを「効果なし」と読ませてはいけない。冷えなかった分 cold 側が
-        // 速く出るので、真の値はこれ以上になる。
+        // In measurements, `ls` got 5.28x faster even with 85% staying resident. Not
+        // cooling must not be read as "no effect". The part that did not cool makes the
+        // cold side faster, so the true value is at least this.
         let r = result_with_residency(0.010, 0.002, 0.0005, 0.85);
         assert!(!r.was_cold());
         assert_eq!(r.verdict(), "faster (lower bound)");
@@ -379,7 +384,7 @@ mod tests {
         assert!(table.contains("lower bound"), "{table}");
         assert!(
             table.contains("re-faults them within microseconds"),
-            "理由が読める形で書かれていること\n{table}"
+            "the reason is written in a readable form\n{table}"
         );
     }
 
@@ -407,13 +412,13 @@ mod tests {
         let table = render(&[result_with_residency(0.1, 0.05, 0.001, 0.02)]);
         assert!(
             !table.contains("lower bound"),
-            "不要な注記で表を埋めない\n{table}"
+            "the table is not filled with unneeded notes\n{table}"
         );
     }
 
     #[test]
     fn discovery_reports_what_it_skipped() {
-        // 黙って落とすと、何を測ったのか分からなくなる。
+        // Dropping them silently makes it unclear what was measured.
         let (targets, skipped) = discover(&["sh", "definitely-not-a-real-binary-xtask-test"]);
         assert!(
             skipped
@@ -421,15 +426,18 @@ mod tests {
                 .any(|s| s.contains("definitely-not-a-real-binary")),
             "{skipped:?}"
         );
-        // sh は --version を受け付けないので除外側に回るはず。どちらに転んでも
-        // 「黙って消えない」ことが要件。
+        // sh does not accept --version, so it should end up excluded. Either way, the
+        // requirement is that it "does not silently disappear".
         let accounted = targets.len() + skipped.len();
-        assert_eq!(accounted, 2, "全候補が採用か除外のどちらかに現れる");
+        assert_eq!(
+            accounted, 2,
+            "every candidate appears as either accepted or excluded"
+        );
     }
 
     #[test]
     fn discovery_finds_a_binary_that_accepts_version() {
-        // coreutils の ls は --version を持つ。無い環境では skip 側に回る。
+        // coreutils ls has --version. In environments without it, it ends up skipped.
         let (targets, skipped) = discover(&["ls"]);
         assert_eq!(targets.len() + skipped.len(), 1);
         if let Some(target) = targets.first() {
@@ -440,7 +448,7 @@ mod tests {
 
     #[test]
     fn major_fault_counter_is_monotonic() {
-        // getrusage(RUSAGE_CHILDREN) は累積値。減ることはない。
+        // getrusage(RUSAGE_CHILDREN) is cumulative. It never decreases.
         let before = children_majflt();
         let _ = Command::new("/bin/true").status();
         let after = children_majflt();

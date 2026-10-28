@@ -1,39 +1,44 @@
 #![forbid(unsafe_code)]
 
-//! prefetch バックエンドの名前解決。
+//! Name resolution for prefetch backends.
 //!
-//! 設定の `prefetch_backend` は名前（文字列）で、ここが実装へ解決する。組み込みの
-//! 3 つは最初から登録されており、[`PrefetchRegistry::register_strategy`] で
-//! 登録したものも同列に並ぶ。静的な登録なので、第三者の実装を使うには、
-//! そのクレートを依存に足し、レジストリを組み立てている `cli` の
-//! `PrefetchRegistry::with_builtins()` の直後で登録する 1 行を加えてビルドし直す。
+//! The config's `prefetch_backend` is a name (a string), and this module
+//! resolves it to an implementation. The three built-ins are registered from
+//! the start, and those registered with
+//! [`PrefetchRegistry::register_strategy`] sit alongside them. Registration is
+//! static, so using a third-party implementation means adding that crate as a
+//! dependency, adding one line that registers it right after
+//! `PrefetchRegistry::with_builtins()` in `cli`, which builds the registry,
+//! and rebuilding.
 //!
-//! # なぜ enum ではなく名前か
+//! # Why a name rather than an enum
 //!
-//! 以前 `prefetch_backend` は `enum PrefetchBackend` で、値を増やすには config
-//! クレートを編集する必要があった。第三者が追加できないだけでなく、`cli` の
-//! `match` を直し忘れると黙って別のバックエンドが選ばれる。
+//! `prefetch_backend` used to be `enum PrefetchBackend`, and adding a value
+//! required editing the config crate. Not only could third parties not add
+//! one, but forgetting to update the `match` in `cli` silently selected a
+//! different backend.
 //!
-//! 名前にすると解析時の検証は失われるが、代わりに起動時に登録済みの名前を
-//! 列挙したエラーを出せる。`prefetch_backend = "readhead"` と綴り間違えたときに
-//! 「そんな値はない」ではなく「使えるのは auto, madvise, read, readahead」と
-//! 言えるほうが役に立つ。
+//! A name loses validation at parse time, but in exchange startup can report
+//! an error listing the registered names. When `prefetch_backend =
+//! "readhead"` is misspelled, saying "the usable ones are auto, madvise, read,
+//! readahead" is more helpful than "no such value".
 
 use crate::prefetch::strategy::{FetchStrategy, MadviseStrategy, ReadStrategy, ReadaheadStrategy};
 use crate::prefetch::{ConcurrentPrefetcher, Prefetcher};
 use std::collections::BTreeMap;
 use tracing::debug;
 
-/// 設定でこの名前を指定すると、使えるものの中から自動で選ぶ。
+/// Setting this name in the config selects automatically from the usable ones.
 pub const AUTO: &str = "auto";
 
 type Factory = Box<dyn Fn(usize) -> Box<dyn Prefetcher + Send + Sync> + Send + Sync>;
 
 struct Entry {
     factory: Factory,
-    /// この環境で使えるか。
+    /// Whether it is usable in this environment.
     probe: fn() -> bool,
-    /// [`AUTO`] での優先順位。小さいほど先に試す。`None` は自動選択の対象外。
+    /// Priority under [`AUTO`]. Smaller is tried first. `None` is excluded from
+    /// automatic selection.
     auto_rank: Option<u32>,
 }
 
@@ -66,12 +71,13 @@ impl PrefetchRegistry {
         }
     }
 
-    /// 組み込みの 3 つを登録した状態で作る。
+    /// Creates a registry with the three built-ins registered.
     ///
-    /// `auto` の優先順位は実測に基づく。同一コーパス 40 ファイルで、readahead と
-    /// madvise はどちらも常駐率 100% に達し 1450 MiB/s 前後、read は 100% だが
-    /// 341 MiB/s で CPU も多く使う。readahead と madvise の差は測定誤差の範囲
-    /// だが、madvise は範囲ごとに mmap/munmap を伴うので readahead を先にする。
+    /// The `auto` priorities are based on measurements. On the same corpus of
+    /// 40 files, readahead and madvise both reached 100% residency at around
+    /// 1450 MiB/s; read reached 100% but at 341 MiB/s and with more CPU. The
+    /// difference between readahead and madvise is within measurement error,
+    /// but madvise does an mmap/munmap per range, so readahead goes first.
     pub fn with_builtins() -> Self {
         let mut registry = Self::empty();
         registry.register_strategy(
@@ -80,19 +86,21 @@ impl PrefetchRegistry {
             ReadaheadStrategy::probe,
             Some(0),
         );
-        // `readahead(2)` が ENOSYS のカーネルでも madvise は別 syscall なので
-        // 使える。どちらも `force_page_cache_ra()` へ至るが、そこへ入る経路が
-        // 違うので、片方が無いことはもう片方が無いことを意味しない。
+        // On a kernel where `readahead(2)` is ENOSYS, madvise is a different
+        // syscall and still works. Both lead to `force_page_cache_ra()`, but
+        // the paths into it differ, so one being missing does not mean the
+        // other is.
         registry.register_strategy("madvise", MadviseStrategy, || true, Some(1));
-        // 実際に読むので必ず埋まる。最後の砦。
+        // Actually reads, so it always fills. The last resort.
         registry.register_strategy("read", ReadStrategy, || true, Some(2));
         registry
     }
 
-    /// レンジ単位の取得戦略を登録する。第三者が使うのは通常こちら。
+    /// Registers a per-range fetch strategy. This is what third parties normally use.
     ///
-    /// `probe` はこの環境で使えるかを返す。`auto_rank` は自動選択の優先順位で、
-    /// `None` を渡すと名指しでのみ選ばれる。
+    /// `probe` returns whether it is usable in this environment. `auto_rank` is
+    /// the priority for automatic selection; passing `None` means it is chosen
+    /// only by name.
     pub fn register_strategy<S>(
         &mut self,
         name: &str,
@@ -112,9 +120,10 @@ impl PrefetchRegistry {
         );
     }
 
-    /// [`Prefetcher`] を直接登録する。
+    /// Registers a [`Prefetcher`] directly.
     ///
-    /// レンジ単位では表現できない実装（計画全体をまとめて扱うもの）のための口。
+    /// The entry point for implementations a per-range strategy cannot express
+    /// (ones that handle the whole plan at once).
     pub fn register(
         &mut self,
         name: &str,
@@ -132,12 +141,12 @@ impl PrefetchRegistry {
         );
     }
 
-    /// 登録済みの名前。エラーメッセージと診断に使う。
+    /// Registered names. Used in error messages and diagnostics.
     pub fn names(&self) -> Vec<String> {
         self.entries.keys().cloned().collect()
     }
 
-    /// この環境で使える名前だけ。
+    /// Only the names usable in this environment.
     pub fn usable_names(&self) -> Vec<String> {
         self.entries
             .iter()
@@ -146,7 +155,7 @@ impl PrefetchRegistry {
             .collect()
     }
 
-    /// 名前から実装を作る。`auto` なら自動選択する。
+    /// Builds an implementation from a name. `auto` selects automatically.
     pub fn build(
         &self,
         name: &str,
@@ -166,17 +175,18 @@ impl PrefetchRegistry {
             });
         };
 
-        // 使えないものを黙って別のものに差し替えない。名指しした利用者は、
-        // 何が動いているかを知っているつもりでいる。
+        // Do not silently substitute something else for an unusable backend.
+        // A user who named one believes they know what is running.
         if !(entry.probe)() {
             return Err(RegistryError::Unavailable {
                 name: name.to_string(),
             });
         }
 
-        // ライブラリなので debug に留める。利用者へ「何が動いているか」を
-        // 報告するのはアプリ側（CLI）の役目で、そちらは起動時に 1 度だけ出す。
-        // ここを info にすると、バックエンドごとに作り直すベンチが騒がしくなる。
+        // This is a library, so keep it at debug. Reporting "what is running"
+        // to the user is the application's (the CLI's) job, and it does so
+        // once at startup. Making this info would make benchmarks, which
+        // rebuild per backend, noisy.
         debug!(backend = %name, concurrency, "prefetch backend resolved");
         Ok((entry.factory)(concurrency))
     }
@@ -190,7 +200,7 @@ impl PrefetchRegistry {
             .iter()
             .filter_map(|(name, entry)| entry.auto_rank.map(|rank| (rank, name, entry)))
             .collect();
-        // 順位が同じなら名前順。選択が実行ごとに揺れないようにする。
+        // Ties in rank go by name, so the choice does not vary between runs.
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
 
         for (_, name, entry) in candidates {
@@ -271,12 +281,16 @@ mod tests {
         registry.register_strategy("broken", FakeStrategy("broken"), || false, Some(0));
 
         let chosen = registry.build(AUTO, 1).expect("something is usable");
-        assert_eq!(chosen.name(), "fast", "使えないものは順位が上でも飛ばす");
+        assert_eq!(
+            chosen.name(),
+            "fast",
+            "unusable ones are skipped even if ranked higher"
+        );
     }
 
     #[test]
     fn auto_ignores_entries_without_a_rank() {
-        // 名指し専用のバックエンドを自動で選ばない。
+        // A backend meant only for naming is not selected automatically.
         let mut registry = PrefetchRegistry::empty();
         registry.register_strategy("manual", FakeStrategy("manual"), || true, None);
         assert!(matches!(
@@ -288,7 +302,7 @@ mod tests {
 
     #[test]
     fn auto_is_deterministic_when_ranks_tie() {
-        // 同順位が複数あるとき、実行ごとに選択が揺れると再現しない。
+        // With several of the same rank, a choice that varies per run is not reproducible.
         let mut registry = PrefetchRegistry::empty();
         registry.register_strategy("bbb", FakeStrategy("bbb"), || true, Some(0));
         registry.register_strategy("aaa", FakeStrategy("aaa"), || true, Some(0));
@@ -300,7 +314,7 @@ mod tests {
 
     #[test]
     fn an_unknown_name_lists_what_is_available() {
-        // 「そんな値はない」より「使えるのはこれ」のほうが役に立つ。
+        // "These are usable" is more helpful than "no such value".
         let registry = PrefetchRegistry::with_builtins();
         let err = match registry.build("readhead", 1) {
             Err(err) => err,
@@ -310,15 +324,18 @@ mod tests {
         assert!(message.contains("readhead"), "{message}");
         assert!(
             message.contains("readahead"),
-            "正しい綴りが候補に出る: {message}"
+            "the correct spelling appears as a candidate: {message}"
         );
-        assert!(message.contains("auto"), "auto も候補に含む: {message}");
+        assert!(
+            message.contains("auto"),
+            "auto is also a candidate: {message}"
+        );
     }
 
     #[test]
     fn a_named_but_unusable_backend_is_an_error_not_a_substitution() {
-        // 名指しした利用者は何が動いているか知っているつもりでいる。黙って
-        // 別のものに差し替えると、ベンチ結果の意味が変わる。
+        // A user who named a backend believes they know what is running.
+        // Silently substituting something else changes what benchmark results mean.
         let mut registry = PrefetchRegistry::empty();
         registry.register_strategy("absent", FakeStrategy("absent"), || false, Some(0));
         registry.register_strategy("present", FakeStrategy("present"), || true, Some(1));
@@ -341,7 +358,7 @@ mod tests {
 
     #[test]
     fn a_third_party_can_register_a_whole_plan_prefetcher() {
-        // レンジ単位で表現できない実装のための口が実際に使えること。
+        // The entry point for implementations a per-range strategy cannot express actually works.
         let mut registry = PrefetchRegistry::with_builtins();
         registry.register(
             "whole-plan",
@@ -357,18 +374,22 @@ mod tests {
         assert_eq!(
             registry.build(AUTO, 1).unwrap().name(),
             "readahead",
-            "rank なしなので auto には出てこない"
+            "it has no rank, so it does not come up under auto"
         );
     }
 
     #[test]
     fn registering_the_same_name_twice_replaces_it() {
-        // プラグインが組み込みを差し替えられること。黙って両方存在するより、
-        // 後勝ちで 1 つに決まるほうが挙動を説明しやすい。
+        // A plugin can replace a built-in. Having one decided by last-wins is
+        // easier to explain than both silently existing.
         let mut registry = PrefetchRegistry::with_builtins();
         registry.register_strategy("readahead", FakeStrategy("shim"), || true, Some(0));
         assert_eq!(registry.build("readahead", 1).unwrap().name(), "shim");
-        assert_eq!(registry.names().len(), 3, "名前は増えない");
+        assert_eq!(
+            registry.names().len(),
+            3,
+            "the number of names does not grow"
+        );
     }
 
     #[test]
@@ -381,8 +402,8 @@ mod tests {
 
     #[test]
     fn every_builtin_is_usable_on_this_host() {
-        // Linux なら 3 つとも動くはず。動かないものがあるなら probe か環境の
-        // どちらかがおかしい。
+        // On Linux all three should work. If one does not, either the probe or
+        // the environment is wrong.
         let registry = PrefetchRegistry::with_builtins();
         assert_eq!(
             registry.usable_names(),

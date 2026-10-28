@@ -49,8 +49,8 @@ fn set_nice(inc: i32) {
 /// IDLE means prefetch I/O only runs when no other process needs disk,
 /// eliminating contention with foreground applications.
 fn set_ionice_idle() {
-    // IDLE クラスの中では優先度の数値に意味がないので 0 のまま。ビット演算で
-    // 明示していた `| 0` は no-op なので落とす。
+    // Within the IDLE class the priority number has no meaning, so it stays 0. The `| 0`
+    // that spelled this out in the bit operation is a no-op, so it is dropped.
     let ioprio = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
 
     #[allow(unsafe_code)]

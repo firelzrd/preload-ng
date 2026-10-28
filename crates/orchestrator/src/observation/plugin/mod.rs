@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! 外部プロセスによる観測プラグイン。
+//! Observation plugins run as external processes.
 //!
-//! [`protocol`] が契約、[`source`] がデーモン側の実装。
+//! [`protocol`] is the contract, [`source`] is the daemon-side implementation.
 
 pub mod protocol;
 mod source;

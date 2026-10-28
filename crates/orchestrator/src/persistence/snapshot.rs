@@ -5,10 +5,10 @@ use crate::prediction::ModelState;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-/// 保存する形の版。
+/// Version of the saved format.
 ///
-/// 2 で、モデル固有の列（`markovs` テーブル、`exe_maps.prob`）が
-/// [`ModelState`] に置き換わった。1 の DB は読めない。
+/// In 2, the model-specific columns (the `markovs` table, `exe_maps.prob`) were replaced by
+/// [`ModelState`]. A version 1 DB cannot be read.
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
@@ -24,11 +24,11 @@ pub struct SnapshotMeta {
     pub created_at: Option<SystemTime>,
 }
 
-/// 保存されている全体。
+/// Everything that is saved.
 ///
-/// **観測の記帳とモデルの状態を分けている。** 前者はどのモデルを使っていても
-/// 同じ形で、後者はモデルが形を決める。以前は Markov 専用の列がここに直接
-/// 生えており、別のモデルを持ち込むと置き場が無かった。
+/// **The observation ledger and the model state are kept apart.** The former has the same
+/// shape whichever model is in use; the latter's shape is decided by the model. Markov-only
+/// columns used to sit directly here, and a different model had nowhere to put its state.
 #[derive(Debug, Clone, Default)]
 pub struct StateSnapshot {
     pub model_time: u64,
@@ -36,7 +36,7 @@ pub struct StateSnapshot {
     pub exes: Vec<ExeRecord>,
     pub maps: Vec<MapRecord>,
     pub exe_maps: Vec<ExeMapRecord>,
-    /// 予測モデルが自分で形を決めた状態。空なら保存するものが無い。
+    /// State whose shape the prediction model decided itself. Empty means nothing to save.
     pub model: ModelState,
 }
 
@@ -55,11 +55,12 @@ pub struct MapRecord {
     pub update_time: u64,
 }
 
-/// exe がこの map を使う、という辺。
+/// An edge meaning "this exe uses this map".
 ///
-/// 重みは持たない。以前は `prob: f32` があったが、[`crate::stores::ExeMapIndex`]
-/// は辺に値を持てないので、常に 1.0 を書いて読み捨てるだけの列だった。重みは
-/// モデルの持ち物なので、必要になれば [`ModelState`] 側で表現する。
+/// It carries no weight. There used to be a `prob: f32`, but [`crate::stores::ExeMapIndex`]
+/// cannot hold values on edges, so it was a column that was always written as 1.0 and
+/// discarded on read. Weights belong to the model, so if needed they are represented on the
+/// [`ModelState`] side.
 #[derive(Debug, Clone)]
 pub struct ExeMapRecord {
     pub exe_path: PathBuf,

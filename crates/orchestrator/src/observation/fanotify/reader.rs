@@ -16,7 +16,7 @@ pub(super) struct FileMeta {
     pub(super) size: u64,
     pub(super) device: u64,
     pub(super) inode: u64,
-    /// 実行形式か（`observation::executable`）。
+    /// Whether the file is an executable (`observation::executable`).
     pub(super) executable: bool,
 }
 
@@ -26,17 +26,17 @@ pub(super) struct EventBuffer {
     pub(super) exes: FxHashMap<Arc<Path>, u32>,
 }
 
-/// `/proc/<pid>/fd/<n>` の readlink 結果から観測に使えるパスを取り出す。
+/// Extracts a path usable for observation from the readlink result of `/proc/<pid>/fd/<n>`.
 ///
-/// 削除済みファイルの readlink は `"/path/to/file (deleted)"` を返す。この文字列を
-/// そのまま観測イベントに載せると、存在しないパスがモデルに入り、prefetch のたびに
-/// 失敗して stale purge を誘発する。ADR-0001 の Observation 契約
-/// （"Paths are sanitized (no deleted/prelink noise)"）が要求するのはこの除去で、
-/// `ProcfsScanner::sanitize_path` と同じ規則をここでも適用する。
+/// readlink on a deleted file returns `"/path/to/file (deleted)"`. Putting that string into an
+/// observation event as is would feed a nonexistent path into the model, which then fails on
+/// every prefetch and triggers a stale purge. This removal is what the Observation contract in
+/// ADR-0001 ("Paths are sanitized (no deleted/prelink noise)") requires, and the same rule as
+/// `ProcfsScanner::sanitize_path` is applied here.
 ///
-/// フィルタ（prefix / minsize）はここでは行わない。ADR-0001 は AdmissionPolicy を
-/// フィルタの唯一の実施箇所と定めており、reader が独自の prefix リストを持つと
-/// 設定で覆せない不可視のフィルタになる。
+/// No filtering (prefix / minsize) happens here. ADR-0001 makes the AdmissionPolicy the only
+/// place where filters are enforced; if the reader had its own prefix list, it would be an
+/// invisible filter that configuration cannot override.
 pub(super) fn sanitize_observed_path(path: &Path) -> Option<Arc<Path>> {
     if !path.has_root() {
         return None;
@@ -88,8 +88,8 @@ pub(super) fn reader_loop(
 
         for event in &events {
             let Some(fd) = event.fd() else {
-                // fd が無いイベントはキュー溢れの通知（FAN_NOFD）。ここで捨てた分だけ
-                // 観測に穴が開くので、必ず数える。
+                // An event without an fd is a queue overflow notification (FAN_NOFD). Whatever
+                // is dropped here leaves a hole in the observations, so always count it.
                 counters.record_overflow();
                 continue;
             };
@@ -122,9 +122,10 @@ pub(super) fn reader_loop(
             if !meta.is_file() || meta.len() == 0 {
                 continue;
             }
-            // イベントに付いてきた fd から読む。開き直さないので、パスが差し替わって
-            // いても開かれた実体を調べられる。fanotify の fd を読んでも新たな
-            // イベントは起きず、中身は open された直後なのでページキャッシュにある。
+            // Read from the fd that came with the event. Since the file is not reopened, the
+            // opened object can be inspected even if the path has been replaced. Reading a
+            // fanotify fd raises no new events, and the content was just opened, so it is in
+            // the page cache.
             let executable = fd
                 .try_clone_to_owned()
                 .map(|owned| is_executable(&std::fs::File::from(owned), &file_path))
@@ -172,8 +173,8 @@ mod tests {
 
     #[test]
     fn sanitize_rejects_relative_paths() {
-        // fanotify 由来の readlink は絶対パスのはずだが、pipe: や socket: のような
-        // 非パス表記が来たときにモデルへ入れないことを保証する。
+        // readlink from fanotify should give absolute paths, but this ensures that non-path
+        // notations such as pipe: or socket: never get into the model.
         assert!(sanitize_observed_path(Path::new("pipe:[12345]")).is_none());
         assert!(sanitize_observed_path(Path::new("anon_inode:[eventfd]")).is_none());
     }

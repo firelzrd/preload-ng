@@ -1,8 +1,8 @@
-//! prefetch バックエンドの正当性検証。
+//! Correctness check for the prefetch backends.
 //!
-//! 「速いが実は埋まっていない」を検出するのが目的。`readahead(2)` は非同期の
-//! ヒントなので、発行が速くてもページが載っているとは限らない。スループットだけ
-//! 見て `auto` の第一候補を決めると、何もしていないバックエンドが勝ちうる。
+//! The goal is to catch "fast, but nothing actually got filled". `readahead(2)` is an
+//! asynchronous hint, so a fast issue does not mean the pages are resident. Choosing the
+//! first `auto` candidate by throughput alone lets a backend that does nothing win.
 
 use crate::cache;
 use crate::prefetch_harness::{BENCHMARKED_BACKENDS, Corpus, build_prefetcher};
@@ -10,14 +10,14 @@ use anyhow::{Result, bail};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// prefetch 後に要求する常駐率。
+/// Residency required after prefetching.
 ///
-/// 100% を要求しないのは、`readahead(2)` が非同期で、発行直後には最後の数ページが
-/// まだ届いていないことがあるため。それでも大半が載っていなければバックエンドと
-/// して機能していない。
+/// It does not require 100% because `readahead(2)` is asynchronous and the last few pages
+/// may not have arrived yet right after issuing. Even so, a backend that does not make most
+/// of them resident is not working as a backend.
 const RESIDENT_THRESHOLD: f64 = 0.90;
 
-/// 非同期バックエンドの完了を待つ猶予。
+/// Grace period for asynchronous backends to finish.
 const SETTLE: Duration = Duration::from_millis(500);
 
 pub struct BackendResult {
@@ -29,7 +29,7 @@ pub struct BackendResult {
     pub passed: bool,
 }
 
-/// 各バックエンドについて「冷える → 温める → 載っている」を確認する。
+/// For each backend, checks "cold -> warm up -> resident".
 pub async fn run(paths: &[PathBuf], concurrency: usize) -> Result<Vec<BackendResult>> {
     let corpus = Corpus::from_paths(paths)?;
     let mut results = Vec::new();
@@ -37,8 +37,8 @@ pub async fn run(paths: &[PathBuf], concurrency: usize) -> Result<Vec<BackendRes
     for backend in BENCHMARKED_BACKENDS {
         cache::drop_caches()?;
 
-        // ここを飛ばすと、drop_caches が効いていない環境で「常駐率 100%、合格」と
-        // なり、検証がまるごと無意味になる。
+        // Skipping this would yield "residency 100%, passed" on systems where drop_caches
+        // has no effect, making the whole check meaningless.
         cache::assert_cold(&corpus.paths, cache::COLD_THRESHOLD)?;
         let cold_residency = cache::weighted_residency(&corpus.paths)?;
 
@@ -47,8 +47,8 @@ pub async fn run(paths: &[PathBuf], concurrency: usize) -> Result<Vec<BackendRes
         let report = corpus.prefetch_with(prefetcher.as_ref()).await;
         let elapsed = started.elapsed();
 
-        // 非同期バックエンドに読み終わる時間を与える。ここを待たずに測ると
-        // readahead が不当に低く出る。
+        // Give asynchronous backends time to finish reading. Measuring without waiting
+        // makes readahead look unfairly low.
         std::thread::sleep(SETTLE);
         let warm_residency = cache::weighted_residency(&corpus.paths)?;
 
@@ -87,7 +87,7 @@ pub fn render(results: &[BackendResult]) -> String {
     out
 }
 
-/// 1 つでも落ちていれば失敗として返す。
+/// Returns failure if even one backend failed.
 pub fn verdict(results: &[BackendResult]) -> Result<()> {
     let failed: Vec<&str> = results
         .iter()
@@ -129,7 +129,8 @@ mod tests {
 
     #[test]
     fn a_backend_that_leaves_pages_cold_fails() {
-        // これが本検証の目的。発行が速くても載っていなければ役に立たない。
+        // This is the purpose of the check. However fast the issue, it is useless if
+        // nothing becomes resident.
         let results = [result("readahead", 0.10, 0)];
         assert!(!results[0].passed);
         let err = verdict(&results).unwrap_err();
@@ -139,7 +140,10 @@ mod tests {
     #[test]
     fn read_failures_fail_the_backend_even_when_resident() {
         let results = [result("read", 1.0, 3)];
-        assert!(!results[0].passed, "失敗を報告しているのに合格にはしない");
+        assert!(
+            !results[0].passed,
+            "a backend that reports failures must not pass"
+        );
     }
 
     #[test]
@@ -154,7 +158,7 @@ mod tests {
         assert!(message.contains("read"), "{message}");
         assert!(
             !message.contains("readahead,"),
-            "合格したものは挙げない: {message}"
+            "backends that passed are not listed: {message}"
         );
     }
 

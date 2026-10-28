@@ -1,20 +1,22 @@
 #![deny(unsafe_code)]
 
-//! preload-ng のベンチ／検証ハーネス。
+//! Benchmark and verification harness for preload-ng.
 //!
-//! **多くのサブコマンドはページキャッシュを落とすので root が要り、実行中は
-//! システム全体が一時的に遅くなる。** そのため通常の `cargo test` からは切り離して
-//! あり、`cargo xtask <cmd>` で明示的に呼ぶ形にしてある。
+//! **Most subcommands drop the page cache, so they need root, and the whole system slows
+//! down temporarily while they run.** That is why they are kept out of the normal
+//! `cargo test` and are invoked explicitly as `cargo xtask <cmd>`.
 //!
-//! 測るものの役割分担:
+//! What each measurement is for:
 //!
-//! - `verify-residency` — 各バックエンドが本当にページキャッシュを埋めるか。
-//!   正当性の検査であって性能の比較ではない。
-//! - `bench backends` — 埋めることを確認した上で、発行時間・CPU・スループットを
-//!   比較する。`auto` の選択が妥当かを判断する材料。
-//! - `bench startup` — 実アプリのコールドスタートで prefetch が稼げる**上限**。
-//! - `bench accuracy` — preload-ng の予測がその上限のどれだけを実際に取れているか。
-//! - `bench compare` — 2 つの記録の差分。ノイズ幅を超えた変化だけを有意と呼ぶ。
+//! - `verify-residency` — whether each backend really fills the page cache. This is a
+//!   correctness check, not a performance comparison.
+//! - `bench backends` — once filling is confirmed, compares issue time, CPU and throughput.
+//!   Material for judging whether the `auto` choice is sound.
+//! - `bench startup` — the **upper bound** prefetching can gain on real application cold
+//!   starts.
+//! - `bench accuracy` — how much of that upper bound preload-ng's prediction actually gets.
+//! - `bench compare` — the difference between two records. Only changes beyond the noise are
+//!   called significant.
 
 mod bench;
 mod cache;
@@ -32,16 +34,17 @@ use stats::Summary;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// 既定の計測対象候補。`--version` を受け付けないものは自動的に除外され、
-/// 除外したことはレポートに残る。
+/// Default candidates for measurement. Those that do not accept `--version` are excluded
+/// automatically, and the exclusion is recorded in the report.
 const DEFAULT_STARTUP_CANDIDATES: &[&str] = &[
     "ls", "grep", "sed", "awk", "python3", "node", "git", "cargo", "rustc", "ffmpeg", "convert",
     "gcc", "clang", "vim", "nano",
 ];
 
-/// バックエンド比較に使う既定コーパス。ある程度の総量がないと、1 回の計測が
-/// 短すぎてノイズに埋もれる。
-/// 精度計測のワークロード。順序は毎周同じで、Markov が遷移を学習できる長さにする。
+/// Default corpus for the backend comparison. Without a reasonable total size, a single
+/// measurement is too short and gets buried in noise.
+/// Workload for the accuracy measurement. The order is the same every round, and it is long
+/// enough for Markov to learn the transitions.
 const DEFAULT_ACCURACY_APPS: &[&str] = &["git", "grep", "sed", "awk", "python3", "node"];
 
 const DEFAULT_CORPUS_DIRS: &[&str] = &["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"];
@@ -414,7 +417,7 @@ async fn bench_startup(
         bench::startup::discover(&names)
     };
 
-    // 除外を黙って落とすと、何を測ったのか後から分からなくなる。
+    // Silently dropping exclusions makes it impossible to tell later what was measured.
     for reason in &skipped {
         println!("skipped {reason}");
     }
@@ -495,16 +498,16 @@ fn bench_accuracy(
         socket,
         rounds,
         apps: targets.iter().map(|t| t.binary.clone()).collect(),
-        // **2 サイクル分待つ。** 1 サイクル + 1 秒では足りない。
+        // **Wait for two cycles.** One cycle plus one second is not enough.
         //
-        // アプリが終了した直後の tick では、fanotify が観測した open のせいで
-        // その exe は「実行中」として記帳される。実行中の exe はスコア 0 なので
-        // （既にメモリに載っているという前提）、その map は候補にならない。
-        // 次の tick で初めて「停止した」と分かり、そこで温める対象になる。
+        // On the tick right after an app exits, the open observed by fanotify gets that exe
+        // recorded as "running". A running exe scores 0 (on the assumption that it is
+        // already in memory), so its maps are not candidates. Only on the next tick is it
+        // known to have "stopped", and only then does it become something to warm.
         //
-        // 1 サイクルしか待たないと、その 2 つ目の tick が周回のあいだに入らない。
-        // モデルに予測する隙を与えないまま次の周回を始めることになり、
-        // 「予測が当たらない」ではなく「予測する機会が無い」を測ってしまう。
+        // Waiting only one cycle does not fit that second tick between rounds. The next
+        // round would start without giving the model a chance to predict, and we would be
+        // measuring "no opportunity to predict" instead of "predictions miss".
         settle: std::time::Duration::from_secs(cycle * 2 + 1),
     })?;
 
@@ -582,10 +585,10 @@ fn git_describe() -> String {
     }
 }
 
-/// バックエンド比較用のコーパスを集める。
+/// Collects the corpus for the backend comparison.
 ///
-/// 共有ライブラリのディレクトリから、大きい順に `limit` 件。小さいファイルばかりだと
-/// 1 回の計測が短すぎてノイズに埋もれる。
+/// The `limit` largest files from the shared library directories. With only small files, a
+/// single measurement is too short and gets buried in noise.
 fn collect_corpus(limit: usize) -> Result<Vec<PathBuf>> {
     let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
 
@@ -596,7 +599,8 @@ fn collect_corpus(limit: usize) -> Result<Vec<PathBuf>> {
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(meta) = entry.metadata() else { continue };
-            // シンボリックリンクは実体と二重に数えられるので除く。
+            // Symbolic links are excluded because they would be counted twice with their
+            // targets.
             if !meta.is_file() || meta.len() < 256 * 1024 {
                 continue;
             }
@@ -633,10 +637,10 @@ mod tests {
             .collect();
         let mut sorted = sizes.clone();
         sorted.sort_by(|a, b| b.cmp(a));
-        assert_eq!(sizes, sorted, "大きい順であること");
+        assert_eq!(sizes, sorted, "largest first");
         assert!(
             sizes.iter().all(|&s| s >= 256 * 1024),
-            "小さすぎるファイルはノイズに埋もれるので含めない: {sizes:?}"
+            "files that are too small get buried in noise and are left out: {sizes:?}"
         );
     }
 
@@ -644,20 +648,31 @@ mod tests {
     fn corpus_entries_are_distinct() {
         let corpus = collect_corpus(20).unwrap();
         let unique: std::collections::HashSet<_> = corpus.iter().collect();
-        assert_eq!(unique.len(), corpus.len(), "同じファイルを二重に数えない");
+        assert_eq!(
+            unique.len(),
+            corpus.len(),
+            "the same file is not counted twice"
+        );
     }
 
     #[test]
     fn timestamp_is_iso8601_utc() {
         let ts = timestamp();
-        assert_ne!(ts, "unknown-time", "date が使えない環境");
+        assert_ne!(
+            ts, "unknown-time",
+            "an environment where date is unavailable"
+        );
         assert!(ts.ends_with('Z'), "{ts}");
         assert_eq!(ts.len(), 20, "{ts}");
     }
 
     #[test]
     fn git_describe_returns_something() {
-        // リポジトリ内で走る前提。
-        assert_ne!(git_describe(), "", "空文字は保存名を壊す");
+        // Assumes it runs inside the repository.
+        assert_ne!(
+            git_describe(),
+            "",
+            "an empty string breaks the saved file name"
+        );
     }
 }

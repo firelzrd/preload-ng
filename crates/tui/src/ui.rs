@@ -1,8 +1,8 @@
-//! 描画。
+//! Drawing.
 //!
-//! [`render`] は `&App` から `Frame` へ書くだけの関数で、状態を持たず I/O も
-//! しない。`ratatui::backend::TestBackend` に対して呼べるので、端末を起動せずに
-//! 画面全体をスナップショット検証できる。
+//! [`render`] is a function that only writes from `&App` to a `Frame`; it holds no state and
+//! does no I/O. It can be called against `ratatui::backend::TestBackend`, so the whole
+//! screen can be snapshot-tested without starting a terminal.
 
 use crate::app::App;
 use crate::format;
@@ -14,11 +14,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Sparkline, Table};
 use tracing::Level;
 
-/// 画面全体を描く。
+/// Draws the whole screen.
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
 
-    // 上から: ヘッダ / メモリ / カウンタ / (所要時間 | 精度) / 上位予測 / ログ / 操作説明。
+    // From the top: header / memory / counters / (durations | accuracy) / top predictions / logs /
+    // key help.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -57,8 +58,9 @@ fn block(title: &str) -> Block<'_> {
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     let snap = app.snapshot();
 
-    // 2 行に分ける。1 行に詰めると、幅 100 の端末で右端から切れ落ちる。切れるのは
-    // 常に最後に置いたもの（実測では退避の警告）で、それは最も見せたいものだった。
+    // Split into 2 lines. Packed into 1 line, the right end gets cut off on a 100-column terminal.
+    // What gets cut is always whatever comes last (the fallback warning, as measured), which was
+    // what most needed to be seen.
     let mut identity = vec![
         Span::styled(
             "preload-ng",
@@ -83,8 +85,8 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
 
-    // スキーマ不一致は数字より先に気づかせる必要がある。フィールドが欠けたまま
-    // それらしい値が並ぶと、古い値を現状と誤読する。
+    // A schema mismatch must be noticed before the numbers. Plausible values shown with
+    // fields missing get misread, old values taken for the current state.
     if snap.scan_id > 0 && snap.schema_version != orchestrator::STATUS_SCHEMA_VERSION {
         identity.push(Span::styled(
             format!(
@@ -111,14 +113,14 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// ヘッダに出す予測器の表示。
+/// The predictor shown in the header.
 ///
-/// 退避しているとき（設定した予測器と実際に動いている実装が違うとき）を
-/// 目立たせる。これが見えないと、プラグインが死んで内蔵の Markov が動いている
-/// のに、利用者は自分の予測器を評価しているつもりでベンチの数字を読む。
+/// Highlights a fallback (when the configured predictor differs from the implementation
+/// actually running). Without this, when the plugin has died and the built-in Markov is running,
+/// the user reads the benchmark numbers believing they are evaluating their own predictor.
 fn predictor_span(snap: &StatusSnapshot) -> Span<'static> {
     let Some(status) = &snap.predictor else {
-        // プラグインを使っていない。内蔵の予測器しかありえないので特筆しない。
+        // No plugin in use. Only the built-in predictor is possible, so nothing to point out.
         return Span::raw(String::new());
     };
 
@@ -177,17 +179,17 @@ fn render_memory(frame: &mut Frame, area: Rect, app: &App) {
         Gauge::default()
             .gauge_style(Style::default().fg(Color::Green))
             .percent(format::gauge_percent(plan_ratio))
-            // 計画のうち実際にディスクから引いた分を併記する。差が大きいほど、
-            // 予算が既に常駐しているものに費やされていることになる。
+            // Show alongside how much of the plan was actually read from disk. The bigger the gap,
+            // the more of the budget is spent on things already resident.
             .label(format!(
                 "plan {} / budget {}   fetched {}   already cached {}{}",
                 format::bytes(mem.planned_bytes),
                 format::bytes(mem.budget_bytes),
                 format::bytes(p.fetched_bytes),
                 format::bytes(p.skipped_cached_bytes),
-                // 失敗を出さないと「計画は立つが 1 つも温まらない」が見えない。
-                // `O_NOATIME` が非 root で全ファイルを弾いていたとき、まさに
-                // それが起きていて `debug!` にしか痕跡が無かった。
+                // Without showing failures, "plans are made but nothing gets warmed" is invisible.
+                // That is exactly what happened when `O_NOATIME` rejected every file for non-root,
+                // and the only trace was in `debug!`.
                 if p.failures > 0 {
                     format!("   FAILED {}/{}", p.failures, p.planned_maps)
                 } else {
@@ -202,20 +204,21 @@ fn render_counters(frame: &mut Frame, area: Rect, app: &App) {
     let snap = app.snapshot();
     let c = snap.counts;
 
-    // モデルの規模と観測の状態は別種の情報なので行を分ける。1 行に詰めると
-    // 幅 100 の端末で情報源の側から切れ落ちる。
+    // Model size and observation state are different kinds of information, so they get separate
+    // lines. Packed into 1 line, the sources side gets cut off on a 100-column terminal.
     let model_line = Line::from(
         [
             labelled("exes", c.exes.to_string()),
             labelled("maps", c.maps.to_string()),
-            // 候補数と計画数を並べると、制約が予測モデルか予算かが一目で分かる。
+            // Showing candidates next to planned makes it obvious whether the limit is the
+            // prediction model or the budget.
             labelled(
                 "cand",
                 format!("{}→{}", c.scored_maps, snap.prefetch.planned_maps),
             ),
-            // モデルが覚えている項目の数。何を 1 項目と数えるかはモデルが決める
-            // （Markov なら辺の本数）。プロセス外のモデルは自分の状態を自分で
-            // 持つので数えられず、0 ではなく `-` を出す。
+            // The number of items the model remembers. What counts as 1 item is up to the model
+            // (edges for Markov). An out-of-process model keeps its own state, so it cannot be
+            // counted, and `-` is shown instead of 0.
             labelled(
                 "model",
                 c.model_entries
@@ -224,11 +227,11 @@ fn render_counters(frame: &mut Frame, area: Rect, app: &App) {
             ),
             labelled("active", c.active_exes.to_string()),
             labelled("new", format!("{}e/{}m", c.new_exes, c.new_maps)),
-            // 入ってくる数だけでなく出ていく数も出す。ここが常に 0 なら記帳は
-            // 伸びる一方で、保持期間が効いていない。
+            // Show what goes out as well as what comes in. If this is always 0, the records
+            // only grow and retention is not working.
             labelled("gone", format!("{}e/{}m", c.gone_exes, c.gone_maps)),
-            // open されたが学習しなかったデータファイル。ここが大きいのは、何かが
-            // 大量のファイルを入力として読んでいるとき（再帰 grep など）。
+            // Data files that were opened but not learned. This is large when something
+            // reads many files as input (a recursive grep and so on).
             labelled("unlearned", c.unlearned_opens.to_string()),
         ]
         .concat(),
@@ -240,8 +243,8 @@ fn render_counters(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// 情報源ごとの 1 行。procfs / fanotify / 将来のプラグインが同列に並ぶので、
-/// 情報源が増えても描画側の変更は要らない。
+/// One line per source. procfs / fanotify / future plugins sit side by side, so adding
+/// sources needs no change on the drawing side.
 fn source_line(snap: &StatusSnapshot) -> Line<'static> {
     if snap.sources.is_empty() {
         return Line::from(Span::styled(
@@ -264,8 +267,8 @@ fn source_line(snap: &StatusSnapshot) -> Line<'static> {
             source.events_emitted.to_string(),
             Style::default().add_modifier(Modifier::BOLD),
         ));
-        // 取りこぼしは観測の穴で、精度の分母が欠けている印。0 でないなら
-        // 目立たせないと、精度が低い理由を取り違える。
+        // Drops are holes in observation, a sign that part of the accuracy denominator is missing.
+        // If nonzero and not highlighted, the reason for low accuracy gets misattributed.
         if source.events_dropped > 0 {
             spans.push(Span::styled(
                 format!(" drop {}", source.events_dropped),
@@ -278,8 +281,8 @@ fn source_line(snap: &StatusSnapshot) -> Line<'static> {
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        // 読めなかったプロセス。落ちているわけではないので赤ではなく黄。
-        // 「動いているが全部は見えていない」を伝えるための欄で、0 なら出さない。
+        // Processes that could not be read. Nothing is down, so yellow rather than red.
+        // The field conveys "running, but not everything is visible"; hidden when 0.
         if let Some(hidden) = source.detail.get("unreadable_pids").filter(|n| **n > 0) {
             let of = source
                 .detail
@@ -305,18 +308,18 @@ fn render_timings(frame: &mut Frame, area: Rect, app: &App) {
     let stages = [
         ("scan", t.scan),
         ("update", t.update),
-        // 学習と推論は別の段。prefetch を切っていても学習は走るので、片方だけが
-        // 伸びているのか両方なのかが分かる形にする。
+        // Learning and inference are separate stages. Learning runs even with prefetch off,
+        // so the layout shows whether only one of them or both are growing.
         ("learn", t.learn),
         ("predict", t.predict),
         ("plan", t.plan),
         ("prefetch", t.prefetch),
-        // status の組み立て自身。ここだけ伸びるなら表示のための計算が重い。
+        // Building the status itself. If only this grows, the computation for display is heavy.
         ("status", t.status),
     ];
 
-    // 最長の段を基準に相対長のバーを引く。絶対時間でスケールすると、全段が
-    // 速いときにバーが消えて比較にならない。
+    // Bars are drawn relative to the longest stage. Scaled by absolute time, the bars vanish
+    // when every stage is fast, and nothing can be compared.
     let max = stages
         .iter()
         .map(|(_, d)| d.as_secs_f64())
@@ -357,9 +360,9 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block_inner(frame, area, "prefetch accuracy");
 
     if !acc.available {
-        // まだ 1 度も tick していない状態で「fanotify が要る」と書くと、root で
-        // 動かしていても権限の問題だと誤診させる。原因が確定するのは最初の
-        // スナップショットが届いてから。
+        // Saying "fanotify is needed" before the first tick would misdiagnose a permission
+        // problem even when running as root. The cause is known only after the first
+        // snapshot arrives.
         let lines = if is_empty_snapshot(snap) {
             vec![
                 Line::from(Span::styled(
@@ -374,7 +377,7 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
                 )),
             ]
         } else {
-            // 「測れない」を「0%」と書くと、fanotify が動いていないことに気づけない。
+            // Writing "cannot measure" as "0%" would hide that fanotify is not running.
             vec![
                 Line::from(Span::styled(
                     "unavailable",
@@ -409,8 +412,8 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
 
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            // I/O をしていないときの数値は「もし温めていたら当たっていたか」という
-            // 仮定の値。実測と同じ見た目で並べると取り違える。
+            // Without I/O the number is hypothetical: "would it have hit if it had been warmed".
+            // Shown looking the same as measured values, it would be mistaken for one.
             Span::raw(if acc.io_performed {
                 "precision "
             } else {
@@ -422,14 +425,14 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
                     .fg(quality_color(acc.precision))
                     .add_modifier(Modifier::BOLD),
             ),
-            // prefetch が no-op のときに「wasted 0 B」とだけ書くと、無駄がないの
-            // だと読めてしまう。読んでいないことを明示する。
+            // When prefetch is a no-op, writing only "wasted 0 B" reads as if there were no
+            // waste. State explicitly that nothing was read.
             //
-            // 表示するのは **実際に読んで無駄にした** バイト
-            // （`wasted_fetched_bytes`）。計画長ベースの `wasted_bytes` は
-            // `mincore` でスキップされた分まで「無駄」と数え、実測の 3 桁に
-            // なった（名目 31.16 GB / 実 disk read 7.2 MiB）。画面で同じ誤りを
-            // 繰り返さない。
+            // What is shown is the bytes **actually read and wasted**
+            // (`wasted_fetched_bytes`). The plan-length based `wasted_bytes` counted even
+            // what `mincore` skipped as "wasted", and came out 3 orders of magnitude above
+            // the measurement (nominal 31.16 GB / actual disk read 7.2 MiB). Do not repeat
+            // the same mistake on screen.
             if acc.io_performed {
                 Span::styled(
                     format!("   wasted {}", format::bytes(acc.wasted_fetched_bytes)),
@@ -446,7 +449,7 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
     );
 
     if !acc.precision_history.is_empty() {
-        // Sparkline は u64 を取るので 0..=100 に写す。
+        // Sparkline takes u64, so map to 0..=100.
         let data: Vec<u64> = acc
             .precision_history
             .iter()
@@ -461,9 +464,9 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
         );
     }
 
-    // recall の分子には「温めていないが既に載っていた」が混ざる（実測で分子の
-    // 82%）。プリフェッチ自身の的中率を並べて出さないと、ページキャッシュの功績を
-    // このプログラムの成果として読むことになる。
+    // The recall numerator includes "not warmed but already resident" (82% of the numerator
+    // as measured). Without showing prefetch's own hit rate alongside, the page cache's
+    // credit would be read as this program's achievement.
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::raw("recall    "),
@@ -478,9 +481,9 @@ fn render_accuracy(frame: &mut Frame, area: Rect, app: &App) {
                 format!("{:>6}", format::percent(acc.recall_plan_attributed)),
                 Style::default().fg(quality_color(acc.recall_plan_attributed)),
             ),
-            // open されただけのファイルは実行形式しか学習しない。全 open の recall には
-            // 当てに行かないデータファイルが外れとして入るので、学習の範囲に限った
-            // 値を並べる。
+            // Files that were only opened are learned only if they are executables. Recall over all
+            // opens counts data files it never tries to hit as misses, so show the value
+            // limited to the learning scope alongside.
             Span::raw("   exec "),
             Span::styled(
                 format!("{:>6}", format::percent(acc.recall_executable)),
@@ -527,7 +530,7 @@ fn render_predictions(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    // パス列に使える幅。テーブルの他の列と枠の分を引く。
+    // The width available to the path column: minus the other table columns and the borders.
     let path_width = area.width.saturating_sub(28).max(8) as usize;
 
     let rows: Vec<Row> = snap
@@ -595,7 +598,8 @@ fn render_hints(frame: &mut Frame, area: Rect, app: &App) {
 
     let mut spans = vec![Span::styled(text, Style::default().fg(Color::DarkGray))];
     if !app.can_control() {
-        // 効かないキーを出したままにすると、押しても何も起きない理由が分からない。
+        // Leaving keys that do nothing on screen leaves the user unable to tell why pressing them
+        // does nothing.
         spans.push(Span::styled(
             "   (read-only source: save/reload unavailable)",
             Style::default().fg(Color::DarkGray),
@@ -611,7 +615,7 @@ fn render_hints(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// 枠を描いて、その内側の領域を返す。
+/// Draws a border and returns the area inside it.
 fn block_inner(frame: &mut Frame, area: Rect, title: &str) -> Rect {
     let b = block(title);
     let inner = b.inner(area);
@@ -637,7 +641,8 @@ fn ratio(numerator: u64, denominator: u64) -> f32 {
     }
 }
 
-/// 0..1 のスコアを色にする。閾値は表示上の目安で、モデルの判断には影響しない。
+/// Turns a 0..1 score into a colour. The thresholds are a display guide and do not affect the
+/// model's decisions.
 fn quality_color(value: f32) -> Color {
     if !value.is_finite() {
         Color::DarkGray
@@ -670,8 +675,8 @@ fn level_label(level: Level) -> &'static str {
     }
 }
 
-/// `orchestrator::observation::fanotify::marks` を `fanotify::marks` に縮める。
-/// 全部出すとメッセージ本体が押し出される。
+/// Shortens `orchestrator::observation::fanotify::marks` to `fanotify::marks`.
+/// Showing all of it pushes the message body out.
 fn short_target(target: &str) -> &str {
     target
         .rsplit_once("::")
@@ -679,7 +684,7 @@ fn short_target(target: &str) -> &str {
         .unwrap_or(target)
 }
 
-/// スナップショットが空（まだ tick していない）かどうか。
+/// Whether the snapshot is empty (no tick yet).
 pub fn is_empty_snapshot(snapshot: &StatusSnapshot) -> bool {
     snapshot.scan_id == 0
 }

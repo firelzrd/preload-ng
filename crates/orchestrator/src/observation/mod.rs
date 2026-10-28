@@ -28,10 +28,11 @@ pub trait Scanner: Send + Sync {
     /// Scan the system and return an ordered observation event stream.
     fn scan(&mut self, time: u64, scan_id: u64) -> Result<Observation, Error>;
 
-    /// 情報源ごとの統計。持たない実装は空を返す。
+    /// Per-source statistics. Implementations that have none return an empty list.
     ///
-    /// 監視の穴（キュー溢れなど）は精度メトリクスの分母を欠けさせるので、精度の
-    /// 数値と並べて見えるところに出す必要がある。
+    /// Gaps in monitoring (queue overflows and so on) leave holes in the denominator of the
+    /// accuracy metrics, so they must be shown where they can be seen next to the accuracy
+    /// numbers.
     fn source_stats(&self) -> Vec<SourceStats> {
         Vec::new()
     }

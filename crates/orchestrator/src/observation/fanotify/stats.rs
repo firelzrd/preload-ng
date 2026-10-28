@@ -3,24 +3,26 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// リーダースレッドとマーカースレッドが更新する共有カウンタ。
+/// Shared counters updated by the reader thread and the marker thread.
 ///
-/// 両スレッドとも所有者（`FanotifyWatcher`）より短命とは限らないため `Arc` で
-/// 共有する。読み手は `FanotifyWatcher::stats()` だけで、値の整合性を厳密に
-/// 揃える必要はない（表示用）ので `Relaxed` で足りる。
+/// Neither thread is guaranteed to be shorter-lived than the owner (`FanotifyWatcher`), so the
+/// counters are shared through an `Arc`. The only reader is `FanotifyWatcher::stats()`, and the
+/// values need not be strictly consistent with each other (they are for display), so `Relaxed`
+/// is enough.
 #[derive(Debug, Default)]
 pub(super) struct FanotifyCounters {
-    /// カーネルのイベントキューが溢れて捨てられた回数。
+    /// Number of times the kernel event queue overflowed and events were dropped.
     ///
-    /// 溢れは「監視対象は広いが読み出しが追いついていない」ことを意味し、
-    /// 精度メトリクスの分母が欠けている可能性を示す。無言で捨てると
-    /// 「fanotify は動いているのに精度が上がらない」の原因が追えない。
+    /// An overflow means "the watched set is wide but reading is not keeping up", and signals
+    /// that the denominator of the accuracy metrics may be missing events. Dropping them
+    /// silently would make "fanotify is running but accuracy does not improve" impossible to
+    /// trace.
     pub(super) queue_overflows: AtomicU64,
-    /// 受理したイベント総数（フィルタ前）。
+    /// Total number of accepted events (before filtering).
     pub(super) events_seen: AtomicU64,
-    /// パス解決や metadata 取得に失敗して捨てたイベント数。
+    /// Number of events dropped because path resolution or reading metadata failed.
     pub(super) events_dropped: AtomicU64,
-    /// 現在マークできているファイルシステム数。
+    /// Number of file systems currently marked.
     pub(super) marked_mounts: AtomicUsize,
 }
 
@@ -42,7 +44,7 @@ impl FanotifyCounters {
     }
 }
 
-/// `FanotifyCounters` の読み取り時点のコピー。
+/// Snapshot of `FanotifyCounters` at the time it is read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FanotifyStats {
     pub marked_mounts: usize,

@@ -1,24 +1,25 @@
 #![forbid(unsafe_code)]
 
-//! 見えなかったプロセスを数えて表に出すこと。
+//! Count the processes that could not be seen and surface them.
 //!
-//! 非 root で走らせると、他ユーザのプロセスは `/proc/[pid]/exe` も
-//! `/proc/[pid]/maps` も読めない（`PTRACE_MODE_READ_FSCREDS`）。そのプログラムは
-//! 二度とモデルに入らないのに、以前は `debug!` を出して飛ばすだけで、統計にも
-//! 警告にも一切現れなかった。「このアプリが温まらない」理由に辿り着く手段が
-//! なかった。
+//! Run as non-root, neither `/proc/[pid]/exe` nor `/proc/[pid]/maps` of other users'
+//! processes can be read (`PTRACE_MODE_READ_FSCREDS`). Those programs never get into the
+//! model, yet previously they were just skipped with a `debug!`, showing up in neither the
+//! statistics nor any warning. There was no way to get to the reason "this app never gets
+//! warmed".
 //!
-//! これは実際の `/proc` を読む。環境で数が変わるので、テスト側で同じ基準の
-//! 独立した数え上げをして突き合わせる。
+//! This reads the real `/proc`. The numbers vary by environment, so the test makes its own
+//! independent count by the same criteria and compares.
 
 use orchestrator::observation::{ObservationSource, ProcfsSource};
 
-/// `PF_KTHREAD`。`/proc/[pid]/stat` のフラグ欄。
+/// `PF_KTHREAD`. The flags field of `/proc/[pid]/stat`.
 const PF_KTHREAD: u32 = 0x0020_0000;
 
-/// テスト側で独立に数える。実装と同じ判定を、実装のコードを通さずに行う。
+/// Counted independently by the test. The same judgement as the implementation, without going
+/// through its code.
 ///
-/// 返すのは (ユーザ空間プロセス数, exe を読めなかった数)。
+/// Returns (number of user-space processes, number whose exe could not be read).
 fn count_from_proc() -> (u64, u64) {
     let mut userspace = 0u64;
     let mut unreadable = 0u64;
@@ -33,7 +34,7 @@ fn count_from_proc() -> (u64, u64) {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        // comm は括弧で囲まれ空白を含みうるので、最後の ')' から先を読む。
+        // comm is in parentheses and may contain spaces, so read from the last ')' on.
         let Some(rest) = stat.rsplit_once(") ").map(|(_, rest)| rest) else {
             continue;
         };
@@ -55,19 +56,20 @@ fn count_from_proc() -> (u64, u64) {
     (userspace, unreadable)
 }
 
-/// 報告された値が、走査を挟んだ 2 回の独立した数え上げの区間に入ること。
+/// The reported value falls within the interval of 2 independent counts taken around the scan.
 ///
-/// 固定の許容幅で 1 回の数え上げと比べると、テストが並列に走ってプロセスが
-/// 増減しただけで落ちる。走査の**前後**で数えれば、走査時点の真の値はその区間に
-/// 挟まれる。区間に入っているかを見るのが、churn に対して素直な判定。
+/// Comparing against a single count with a fixed tolerance fails just because tests run in parallel
+/// and processes come and go. Counting **before and after** the scan brackets the true value at
+/// scan time. Checking it is inside the interval is the straightforward test under churn.
 fn assert_bracketed(label: &str, reported: u64, before: u64, after: u64) {
-    // 走査中に生まれて死んだプロセスの分だけ、区間の外に出ることがある。
+    // Processes born and dead during the scan can push it outside the interval by that many.
     const SLACK: u64 = 8;
     let low = before.min(after).saturating_sub(SLACK);
     let high = before.max(after) + SLACK;
     assert!(
         (low..=high).contains(&reported),
-        "{label}: 報告 {reported} が区間 [{low}, {high}] の外（走査前 {before} / 走査後 {after}）"
+        "{label}: reported {reported} is outside the interval [{low}, {high}] \
+         (before scan {before} / after scan {after})"
     );
 }
 
@@ -87,30 +89,30 @@ fn the_scan_reports_how_many_processes_it_could_not_read() {
 
     assert!(
         reported_userspace > 0,
-        "ユーザ空間プロセスが 1 つも数えられていない"
+        "not a single user-space process was counted"
     );
     assert_bracketed(
-        "ユーザ空間プロセス数",
+        "user-space processes",
         reported_userspace,
         before.0,
         after.0,
     );
     assert_bracketed(
-        "読めなかったプロセス数",
+        "unreadable processes",
         reported_unreadable,
         before.1,
         after.1,
     );
 }
 
-/// カーネルスレッドを「読めなかった」に混ぜないこと。
+/// Kernel threads are not mixed into "could not be read".
 ///
-/// 混ぜると本当の穴が埋もれる。開発機では 473 プロセス中 251 がカーネルスレッド
-/// で、ユーザ空間の読めないプロセスは 70 しかなかった。混ぜれば 321 になり、
-/// 「非 root だから 70 見えていない」という肝心の情報が消える。
+/// Mixing them in would bury the real holes. On the development machine, 251 of 473 processes
+/// were kernel threads, and only 70 were unreadable user-space processes. Mixed in, it would be
+/// 321, and the key fact "70 are invisible because it is not root" would be lost.
 ///
-/// errno では区別できない。非 root では `/proc/[pid]/exe` の readlink が
-/// カーネルスレッドでも権限拒否でも同じ `EACCES` を返す。
+/// errno cannot tell them apart. For non-root, readlink of `/proc/[pid]/exe` returns the same
+/// `EACCES` for a kernel thread and for a permission denial.
 #[test]
 fn kernel_threads_are_excluded_from_the_counts() {
     let mut source = ProcfsSource::new();
@@ -122,18 +124,18 @@ fn kernel_threads_are_excluded_from_the_counts() {
 
     assert!(
         unreadable <= userspace,
-        "読めなかった数 {unreadable} がユーザ空間プロセス数 {userspace} を超えている"
+        "the unreadable count {unreadable} exceeds the user-space process count {userspace}"
     );
 
-    // 数えた「ユーザ空間プロセス」が、全プロセスからカーネルスレッドを引いた数と
-    // 一致すること。これが成り立てば、カーネルスレッドはどちらの数にも入っていない。
-    // カーネルスレッドを数えていれば、この機械では 2 倍以上ずれる。
+    // The counted "user-space processes" equal all processes minus kernel threads.
+    // If this holds, kernel threads are in neither count.
+    // If kernel threads were counted, this machine would be off by more than a factor of 2.
     let (all, kthreads) = count_all_and_kthreads();
     let expected = all.saturating_sub(kthreads);
-    assert_bracketed("ユーザ空間プロセス数", userspace, expected, expected);
+    assert_bracketed("user-space processes", userspace, expected, expected);
     assert!(
         kthreads > 0,
-        "カーネルスレッドが 1 つも見つからないのは不自然"
+        "finding not a single kernel thread is implausible"
     );
 }
 

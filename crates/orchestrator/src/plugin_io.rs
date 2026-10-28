@@ -1,30 +1,32 @@
 #![forbid(unsafe_code)]
 
-//! プラグインのパイプを読むための行区切り。
+//! Line splitting for reading plugin pipes.
 //!
-//! `BufRead::lines()` は使わない。理由は 2 つある。
+//! `BufRead::lines()` is not used, for two reasons.
 //!
-//! - **行の長さに上限が無い。** 改行を送らずに書き続けるプラグインがいると、
-//!   その 1 行のためにデーモンのメモリが際限なく伸びる。
-//! - **UTF-8 でない行で `Err` を返す。** 呼び出し側がそれを接続の失敗として
-//!   扱うと、壊れた 1 行で読み取りごと畳まれる。
+//! - **Line length has no upper bound.** A plugin that keeps writing without
+//!   sending a newline makes the daemon's memory grow without limit for that
+//!   one line.
+//! - **It returns `Err` on a line that is not UTF-8.** If the caller treats
+//!   that as a connection failure, one broken line tears down the whole read.
 //!
-//! ここでは上限を超えた行と UTF-8 でない行を、それぞれ 1 行分の「使えない行」と
-//! して返し、読み取りは続ける。超えた分はバッファに溜めずに読み捨てる。
+//! Here, a line over the limit and a line that is not UTF-8 are each returned
+//! as one "unusable line", and reading continues. The excess is read and
+//! discarded rather than kept in the buffer.
 
 use std::io::{self, BufRead};
 
-/// [`BoundedLines`] が返す 1 行。
+/// One line returned by [`BoundedLines`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Line {
     Text(String),
-    /// 上限を超えた。中身は読み捨ててある。
+    /// Over the limit. The contents have been read and discarded.
     TooLong,
-    /// UTF-8 として読めない。
+    /// Not readable as UTF-8.
     NotUtf8,
 }
 
-/// 1 行の長さに上限を設けた行イテレータ。末尾の `\n`（と `\r\n`）は取り除く。
+/// A line iterator with an upper bound on line length. The trailing `\n` (and `\r\n`) is removed.
 pub(crate) struct BoundedLines<R> {
     reader: R,
     max: usize,
@@ -52,7 +54,7 @@ impl<R: BufRead> Iterator for BoundedLines<R> {
                     Err(err) => return Some(Err(err)),
                 };
                 if available.is_empty() {
-                    // EOF。改行で終わらない最後の行も 1 行として返す。
+                    // EOF. A last line that does not end in a newline is also returned as a line.
                     if !read_any {
                         return None;
                     }
@@ -65,7 +67,8 @@ impl<R: BufRead> Iterator for BoundedLines<R> {
                 };
                 if !too_long {
                     if line.len() + chunk.len() > self.max {
-                        // 溜めた分も捨てる。上限を超えた行は中身を使わない。
+                        // Drop what was accumulated too. The contents of an
+                        // overlong line are not used.
                         too_long = true;
                         line = Vec::new();
                     } else {
@@ -99,7 +102,7 @@ mod tests {
     use std::io::BufReader;
 
     fn lines(input: &[u8], max: usize) -> Vec<Line> {
-        // 容量を小さくして、1 行が複数回の fill_buf にまたがる場合を通す。
+        // Use a small capacity so that a line spanning several fill_buf calls is exercised.
         BoundedLines::new(BufReader::with_capacity(4, input), max)
             .map(|line| line.expect("reading from memory does not fail"))
             .collect()
@@ -140,8 +143,8 @@ mod tests {
 
     #[test]
     fn invalid_utf8_is_one_bad_line_not_the_end_of_the_stream() {
-        // `lines()` はここで Err を返し、`map_while(Result::ok)` だと読み取りが
-        // 止まっていた。
+        // `lines()` returns Err here, and with `map_while(Result::ok)` reading
+        // stopped.
         assert_eq!(
             lines(b"before\n\xff\xfe\nafter\n", 64),
             vec![text("before"), Line::NotUtf8, text("after")]
@@ -150,7 +153,7 @@ mod tests {
 
     #[test]
     fn memory_does_not_grow_with_an_endless_line() {
-        // 上限を超えた後は溜めない。10 MiB の 1 行でも、保持するのは上限まで。
+        // Nothing is accumulated past the limit. Even for a 10 MiB line, at most the limit is kept.
         let input = vec![b'a'; 10 * 1024 * 1024];
         assert_eq!(lines(&input, 1024), vec![Line::TooLong]);
     }

@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! `/proc` を走査してプロセスとマップを観測する情報源。
+//! A source that scans `/proc` to observe processes and maps.
 //!
-//! 出すのは `ExeSeen` と `MapSeen{origin: ProcMaps}` だけ。観測の枠と
-//! システムのメモリ状態は [`CompositeScanner`](super::CompositeScanner) が付ける。
+//! It only produces `ExeSeen` and `MapSeen{origin: ProcMaps}`. The observation frame and the
+//! system memory state are added by [`CompositeScanner`](super::CompositeScanner).
 //!
-//! `ProcMaps` は「今マップされている」であって「今開かれた」ではない。この
-//! 区別は精度計測に効くので、`origin` として残す。
+//! `ProcMaps` means "mapped now", not "opened now". The distinction matters for accuracy
+//! measurement, so it is kept as `origin`.
 
 use crate::domain::MapSegment;
 use crate::error::Error;
@@ -22,15 +22,15 @@ use tracing::{debug, info};
 /// How often (in scan cycles) to re-scan maps of already-known processes.
 const DEFAULT_MAP_RESCAN_INTERVAL: u64 = 5;
 
-/// `PF_KTHREAD`。`/proc/[pid]/stat` のフラグ欄に立つ。
+/// `PF_KTHREAD`. Set in the flags field of `/proc/[pid]/stat`.
 ///
-/// カーネルスレッドは exe も file-backed なマップも持たないので、prefetch の
-/// 対象になりようがない。読めないことを穴として数えると、本当の穴が埋もれる —
-/// 開発機では 473 プロセス中 251 がカーネルスレッドだった。
+/// Kernel threads have neither an exe nor file-backed maps, so they can never be prefetch
+/// targets. Counting them as unreadable holes buries the real holes: on the development
+/// machine 251 of 473 processes were kernel threads.
 ///
-/// errno では区別できない。非 root では `/proc/[pid]/exe` の readlink が
-/// カーネルスレッドでも権限拒否でも同じ `EACCES` を返す（実測: kthread 251 件、
-/// ユーザ空間 70 件、どちらも EACCES）。
+/// errno cannot tell them apart. As non-root, readlink of `/proc/[pid]/exe` returns the same
+/// `EACCES` both for kernel threads and for permission denial (measured: 251 kthreads, 70
+/// userspace, both EACCES).
 const PF_KTHREAD: u32 = 0x0020_0000;
 
 #[derive(Debug, Clone)]
@@ -55,14 +55,14 @@ pub struct ProcfsSource {
     cache: FxHashMap<u32, CachedProcess>,
     scan_count: u64,
     map_rescan_interval: u64,
-    /// 出したイベントの累計。統計用。
+    /// Cumulative events emitted. For statistics.
     emitted: u64,
-    /// 直近の走査で見えたユーザ空間プロセスの数。
+    /// Number of userspace processes seen in the latest scan.
     userspace_pids: u64,
-    /// 直近の走査で **exe を読めなかった** ユーザ空間プロセスの数。
+    /// Number of userspace processes whose **exe could not be read** in the latest scan.
     ///
-    /// 累計ではなく現在値。「今どれだけ見えていないか」に答える値で、足し上げても
-    /// 意味がない（毎 tick 同じプロセスを数え直すため）。
+    /// A current value, not cumulative. It answers "how much is invisible right now", and
+    /// summing it would be meaningless (the same processes are counted again every tick).
     unreadable_pids: u64,
 }
 
@@ -181,8 +181,8 @@ impl ObservationSource for ProcfsSource {
         let mut seen_pids =
             FxHashMap::with_capacity_and_hasher(self.cache.len(), Default::default());
 
-        // 見えなかったものを数える。黙って飛ばすと、非 root で走らせている人は
-        // 「モデルにこのアプリが入らない」理由に辿り着けない。
+        // Count what could not be seen. If it were silently skipped, someone running as
+        // non-root could never work out why "this app never gets into the model".
         let mut userspace = 0u64;
         let mut unreadable = 0u64;
 
@@ -198,7 +198,7 @@ impl ObservationSource for ProcfsSource {
 
             // Get starttime for PID reuse detection.
             let stat = match process.stat() {
-                // 走査の途中で終了したプロセス。競合であって観測の穴ではない。
+                // A process that exited mid-scan. A race, not a hole in observation.
                 Err(_) => continue,
                 Ok(stat) => stat,
             };
@@ -218,7 +218,7 @@ impl ObservationSource for ProcfsSource {
                 events.push(ObservationEvent::ExeSeen {
                     path: exe_path.clone(),
                     pid,
-                    // /proc に居るのだから、今このプロセスは存在する。
+                    // It is in /proc, so the process exists now.
                     origin: ObservationOrigin::ProcMaps,
                 });
 
@@ -245,9 +245,9 @@ impl ObservationSource for ProcfsSource {
                 let exe_path = match process.exe() {
                     Ok(path) => path,
                     Err(err) => {
-                        // 他ユーザのプロセスは `PTRACE_MODE_READ_FSCREDS` で
-                        // 守られているので、非 root では読めない。そのプログラムは
-                        // 二度とモデルに入らない。
+                        // Other users' processes are protected by `PTRACE_MODE_READ_FSCREDS`,
+                        // so they cannot be read as non-root. That program never gets into
+                        // the model.
                         unreadable += 1;
                         debug!(pid, ?err, "failed to read exe path");
                         continue;
@@ -260,7 +260,7 @@ impl ObservationSource for ProcfsSource {
                 events.push(ObservationEvent::ExeSeen {
                     path: exe_path.clone(),
                     pid,
-                    // /proc に居るのだから、今このプロセスは存在する。
+                    // It is in /proc, so the process exists now.
                     origin: ObservationOrigin::ProcMaps,
                 });
 
@@ -283,8 +283,8 @@ impl ObservationSource for ProcfsSource {
         self.userspace_pids = userspace;
         self.unreadable_pids = unreadable;
 
-        // 最初の走査で 1 度だけ報告する。以降は統計に出続けるので、毎 tick
-        // 同じ行を積むのは雑音にしかならない。
+        // Report only once, on the first scan. After that it keeps showing in the
+        // statistics, so piling up the same line every tick would only be noise.
         if self.scan_count == 1 && unreadable > 0 {
             info!(
                 unreadable,
@@ -307,8 +307,8 @@ impl ObservationSource for ProcfsSource {
             SourceStats {
                 name: "procfs".to_string(),
                 events_emitted: self.emitted,
-                // procfs 走査に取りこぼしの概念はない。読めなかったプロセスは
-                // ScanWarning として枠に載る。
+                // procfs scanning has no notion of missed events. Processes that could not
+                // be read go into the frame as ScanWarning.
                 events_dropped: 0,
                 detail: Default::default(),
             }

@@ -1,115 +1,124 @@
-# 内部境界の是正 — 情報源の合成と取得戦略の分離
+# Fixing internal boundaries: composing observation sources and separating fetch strategies
 
 Date: 2026-08-20
 Status: Accepted
 Related: `docs/superpowers/specs/2026-08-19-observability-tui-bench-design.md`
 
-## 位置づけ
+## Context
 
-プラグイン API（外部プロセスによる監視・予測の差し替え、および静的な prefetch
-バックエンド追加）へ向けた 4 分割のうちの **#1**。以降の前提工事にあたる。
+This is **#1** of four parts leading to a plugin API (replacing monitoring and
+prediction with external processes, and adding static prefetch backends). It is
+the groundwork for the rest.
 
-| # | 内容 | 依存 |
+| # | Content | Depends on |
 |---|---|---|
-| **1** | **内部境界の是正**（本書） | — |
-| 2 | 静的プラグイン（prefetch レジストリ） | 1 |
-| 3 | プロセス外プラグイン（監視） | 1 |
-| 4 | プロセス外プラグイン（予測） | 1, 3 |
+| **1** | **Fixing internal boundaries** (this document) | - |
+| 2 | Static plugins (prefetch registry) | 1 |
+| 3 | Out-of-process plugins (monitoring) | 1 |
+| 4 | Out-of-process plugins (prediction) | 1, 3 |
 
-本書は外部 API を一切公開しない。既存の振る舞いを保ったまま、部品の境界を
-正しい位置へ動かすことだけを扱う。それ自体で 3 つの具体的な利得がある
-（fanotify 単独運転、重複の解消、open 回数の削減）ので、#2 以降へ進まなくても
-単独で成立する。
+This document exposes no external API. It only moves component boundaries to the
+right place while keeping existing behaviour. It brings three concrete gains on its
+own (fanotify-only operation, removal of duplication, fewer opens), so it stands on
+its own even if #2 and later are never done.
 
-## 検証済みの事実
+## Verified facts
 
-すべて本リポジトリの現行コード（`dd3deec`）で確認済み。
+All checked against the current code of this repository (`dd3deec`).
 
-1. `ProcfsScanner` は `fanotify: Option<Arc<FanotifyWatcher>>` を保持する
-   （`procfs_scanner.rs:36`）。名前は procfs だが fanotify を抱えている。構成の
-   選択肢は「procfs のみ」と「procfs + fanotify」の 2 つしかなく、fanotify 単独も、
-   第 3 の情報源の追加も、この構造体を編集せずにはできない。
-2. `Scanner` trait は `fanotify_stats() -> Option<FanotifyStats>` を持つ
-   （`observation/mod.rs:28`）。汎用のはずの trait に特定実装の名前が入っている。
-   `StatusSnapshot.fanotify` も同様（`status.rs`）。
-3. **情報源の読み取り失敗はデーモンを終了させる。** `ProcfsScanner::scan` の
-   `procfs::process::all_processes()?` が `Err` を返すと `Scanner::scan` が `Err` を
-   返し、`PreloadEngine::tick()` の `?` を経て `run_until` が `Err` で抜け、
-   `main` が終了する。一過性の procfs 読み取り失敗で常駐が落ちる。
-4. `prefetcher.rs` は 832 行。`execute_concurrent`（672 行〜）と
-   `execute_concurrent_whole`（589 行〜）は、クロージャが自前で mincore するか
-   どうかだけが違い、タスク展開・並行制御・レポート組み立て・`fully_resident`
-   収集は同じものが 2 回書かれている。
-5. **同一ファイルを複数回 open している。** `execute_concurrent` は
-   `uncached_ranges()` の中で 1 回 open し（`prefetcher.rs:481`）、その後
-   未常駐レンジごとに `do_readahead` / `readahead` が再度 open する
-   （`prefetcher.rs:186`, `:270`）。レンジ N 本のファイルで N+1 回。
-6. `ReadPrefetcher::readahead` は `file.seek()` してから `read()` する
-   （`prefetcher.rs:190`）。位置指定読み（`read_at`）を使えば seek は不要。
-7. `ObservationSource` という名前は既に enum が使用中
-   （`observation/event.rs`、`MapSeen` の出所タグ。値は `ProcMaps` / `FileOpen`）。
-8. 現行テストは 226 件。本書の変更はすべて内部構造の移動なので、既存テストが
-   そのまま回帰検出器になる。
+1. `ProcfsScanner` holds `fanotify: Option<Arc<FanotifyWatcher>>`
+   (`procfs_scanner.rs:36`). Its name says procfs, but it carries fanotify. The only
+   configurations available are "procfs only" and "procfs + fanotify"; neither
+   fanotify alone nor a third source can be added without editing this struct.
+2. The `Scanner` trait has `fanotify_stats() -> Option<FanotifyStats>`
+   (`observation/mod.rs:28`). A trait meant to be generic carries the name of a
+   specific implementation. The same holds for `StatusSnapshot.fanotify`
+   (`status.rs`).
+3. **A failure to read a source terminates the daemon.** When
+   `procfs::process::all_processes()?` in `ProcfsScanner::scan` returns `Err`,
+   `Scanner::scan` returns `Err`, which goes through the `?` in
+   `PreloadEngine::tick()`, makes `run_until` exit with `Err`, and `main` exits. A
+   transient procfs read failure brings down the resident daemon.
+4. `prefetcher.rs` is 832 lines. `execute_concurrent` (from line 672) and
+   `execute_concurrent_whole` (from line 589) differ only in whether the closure does
+   its own mincore; task expansion, concurrency control, report assembly and
+   `fully_resident` collection are written twice.
+5. **The same file is opened several times.** `execute_concurrent` opens it once
+   inside `uncached_ranges()` (`prefetcher.rs:481`), then `do_readahead` / `readahead`
+   opens it again for each non-resident range (`prefetcher.rs:186`, `:270`). A file
+   with N ranges is opened N+1 times.
+6. `ReadPrefetcher::readahead` calls `file.seek()` and then `read()`
+   (`prefetcher.rs:190`). With positional reads (`read_at`) the seek is unnecessary.
+7. The name `ObservationSource` is already used by an enum
+   (`observation/event.rs`, the origin tag of `MapSeen`, with values `ProcMaps` /
+   `FileOpen`).
+8. There are currently 226 tests. All changes in this document move internal
+   structure, so the existing tests serve as regression detectors as they are.
 
-## 目的
+## Goals
 
-- 情報源（procfs / fanotify / 将来のプラグイン）を対等に並べ、任意の組み合わせで
-  運転できるようにする。
-- 情報源 1 つの失敗でデーモンが落ちないようにする（事実 3）。
-- prefetch の取得戦略（syscall 本体）と実行機構（並行制御・mincore・集計）を分離し、
-  重複を解消する（事実 4）。
-- 上記の副産物として open 回数を削減する（事実 5）。
+- Put sources (procfs / fanotify / future plugins) side by side as equals, so the
+  daemon can run with any combination of them.
+- Keep the daemon from going down when one source fails (fact 3).
+- Separate the prefetch fetch strategy (the syscall itself) from the execution
+  machinery (concurrency control, mincore, aggregation), and remove the duplication
+  (fact 4).
+- As a by-product of the above, reduce the number of opens (fact 5).
 
-## 非スコープ
+## Non-goals
 
-- 外部プロセスとの通信、プラグインの起動・監督。#3 と #4 で扱う。
-- 静的プラグインのレジストリと設定からの名前解決。#2 で扱う。
-- 新しい情報源・新しい取得戦略の追加。本書は既存の 2 情報源・3 戦略を移すだけ。
-- 予測器とプランナの分解。現時点で実装が 1 つずつしかなく、入れるものが決まって
-  いない段階で継ぎ目を増やすのは投機的な一般化になる。
+- Communication with external processes, and starting and supervising plugins.
+  Covered by #3 and #4.
+- The static plugin registry and name resolution from configuration. Covered by #2.
+- Adding new sources or new fetch strategies. This document only moves the existing
+  2 sources and 3 strategies.
+- Splitting up the predictor and the planner. There is only one implementation of
+  each right now, and adding seams before it is decided what goes into them would be
+  speculative generalisation.
 
-## 設計
+## Design
 
-### 命名
+### Naming
 
-事実 7 の衝突を解く。
+Resolves the collision in fact 7.
 
-| 対象 | 変更前 | 変更後 | 理由 |
+| Item | Before | After | Reason |
 |---|---|---|---|
-| 出所を表す enum | `ObservationSource` | `ObservationOrigin` | イベントが「どこから来たか」を表す標識 |
-| `MapSeen` のフィールド | `source` | `origin` | 同上 |
-| 情報源の trait | （なし） | `ObservationSource` | イベントを生む**部品** |
+| Enum for the origin | `ObservationSource` | `ObservationOrigin` | A marker for "where the event came from" |
+| `MapSeen` field | `source` | `origin` | Same as above |
+| Source trait | (none) | `ObservationSource` | The **component** that produces events |
 
-部品は source、標識は origin と役割で語を分ける。enum は前日に追加したもので
-利用箇所が少なく、移行の負担は小さい。
+The words are split by role: the component is a source, the marker is an origin. The
+enum was added the day before and has few uses, so the migration cost is small.
 
-### 情報源の合成
+### Composing sources
 
 ```rust
 pub trait ObservationSource: Send + Sync {
-    /// この情報源が観測したイベントを返す。
+    /// Returns the events this source observed.
     ///
-    /// `ObsBegin` / `ObsEnd` / `MemStat` は含めない。枠は合成側が付ける。
+    /// Does not include `ObsBegin` / `ObsEnd` / `MemStat`. The composer adds the frame.
     fn collect(&mut self, time: u64, scan_id: u64) -> Result<Vec<ObservationEvent>, Error>;
 
-    /// 診断用の名前。ログと `StatusSnapshot` に出る。
+    /// Name for diagnostics. Shown in logs and in `StatusSnapshot`.
     fn name(&self) -> &str;
 
-    /// 取りこぼしなどの統計。
+    /// Statistics such as dropped events.
     fn stats(&self) -> Option<SourceStats> {
         None
     }
 }
 ```
 
-実装は 2 つ。
+There are two implementations.
 
-- `ProcfsSource` — `/proc` を走査し `ExeSeen` と `MapSeen{origin: ProcMaps}` を出す。
-  現行 `ProcfsScanner` から fanotify と枠付けと memstat を取り除いた残り。
-  差分走査のキャッシュ（`CachedProcess` / `map_rescan_interval`）はここに残る。
-- `FanotifySource` — `FanotifyWatcher` を包み、`drain()` の結果を返す。
+- `ProcfsSource` - scans `/proc` and emits `ExeSeen` and `MapSeen{origin: ProcMaps}`.
+  It is what remains of the current `ProcfsScanner` after removing fanotify, framing
+  and memstat. The incremental-scan cache (`CachedProcess` / `map_rescan_interval`)
+  stays here.
+- `FanotifySource` - wraps `FanotifyWatcher` and returns the result of `drain()`.
 
-合成は `CompositeScanner`。
+The composition is `CompositeScanner`.
 
 ```rust
 pub struct CompositeScanner {
@@ -118,88 +127,91 @@ pub struct CompositeScanner {
 
 impl Scanner for CompositeScanner {
     fn scan(&mut self, time: u64, scan_id: u64) -> Result<Observation, Error> {
-        // ObsBegin → 各 source を登録順に → MemStat → ObsEnd
+        // ObsBegin -> each source in registration order -> MemStat -> ObsEnd
     }
 }
 ```
 
-イベントの順序は登録順で決定的にする。順序が揺れるとモデル更新の結果が
-再現しなくなり、テストが書けない。
+Event order is made deterministic by registration order. If the order varied, model
+updates would not be reproducible and tests could not be written.
 
-#### MemStat は差し替え対象にしない
+#### MemStat is not replaceable
 
-`CompositeScanner` が自身で `/proc/meminfo` から読み、常に 1 回だけ出す。
+`CompositeScanner` reads it from `/proc/meminfo` itself and always emits it exactly
+once.
 
-情報源として扱わない理由は 2 つある。第一に、これは「プロセスが何をしたか」では
-なく「今どれだけメモリがあるか」という別種の問い。第二に、これが無いと
-`GreedyPrefetchPlanner` が予算を算出できず計画が空になる（`engine.rs` の
-`memstat` が `None` のとき `PrefetchPlan::empty()`）。情報源にすると、
-fanotify 単独構成にした瞬間に prefetch が停止する。前提条件は差し替え可能な
-部品ではない。
+There are two reasons not to treat it as a source. First, it answers a different
+kind of question: not "what did processes do" but "how much memory is there now".
+Second, without it `GreedyPrefetchPlanner` cannot compute a budget and the plan is
+empty (`PrefetchPlan::empty()` when `memstat` in `engine.rs` is `None`). If it were a
+source, prefetch would stop the moment a fanotify-only configuration was chosen. A
+precondition is not a replaceable component.
 
-#### 失敗の隔離
+#### Failure isolation
 
-`collect` が `Err` を返しても他の情報源は動かす。失敗は
-`ScanWarning::SourceFailed { source, reason }` として `ObsEnd` に載せ、tick 自体は
-成功させる。
+When `collect` returns `Err`, the other sources still run. The failure is put on
+`ObsEnd` as `ScanWarning::SourceFailed { source, reason }`, and the tick itself
+succeeds.
 
-これは事実 3 の修正でもある。現状は一過性の procfs 読み取り失敗でデーモンが
-終了する。1 つの情報源が落ちても観測が縮むだけで、prefetch を止める理由には
-ならない。
+This is also the fix for fact 3. Currently a transient procfs read failure terminates
+the daemon. When one source goes down, observation only shrinks; that is no reason to
+stop prefetching.
 
-同じ警告が毎 tick 出てログを埋めないよう、`CompositeScanner` は情報源ごとに
-連続失敗回数を持ち、1 回目は `warn!`、以降は `debug!` に落とす。復帰したら
-`info!` で 1 回報告する（`fanotify/marks.rs` の `enumerate_failures` と同じ方式）。
+So that the same warning does not appear every tick and fill the log,
+`CompositeScanner` keeps a consecutive-failure count per source, logs the first one
+at `warn!` and later ones at `debug!`. On recovery it reports once at `info!` (the
+same approach as `enumerate_failures` in `fanotify/marks.rs`).
 
-#### 統計の一般化
+#### Generalising statistics
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceStats {
     pub name: String,
-    /// 直近の tick で出したイベント数。
+    /// Number of events emitted in the latest tick.
     pub events_emitted: u64,
-    /// 取りこぼした数。fanotify のキュー溢れ、将来はプラグインの切断など。
+    /// Number dropped. fanotify queue overflow; in future, plugin disconnects and so on.
     pub events_dropped: u64,
-    /// 情報源固有の値。fanotify なら marked_mounts など。
+    /// Source-specific values. For fanotify, marked_mounts and so on.
     pub detail: BTreeMap<String, u64>,
 }
 ```
 
-`Scanner::fanotify_stats()` を `Scanner::source_stats() -> Vec<SourceStats>` に、
-`StatusSnapshot.fanotify: Option<FanotifyStats>` を
-`StatusSnapshot.sources: Vec<SourceStats>` に置き換える。
+`Scanner::fanotify_stats()` is replaced by `Scanner::source_stats() -> Vec<SourceStats>`,
+and `StatusSnapshot.fanotify: Option<FanotifyStats>` by
+`StatusSnapshot.sources: Vec<SourceStats>`.
 
-`events_dropped` を第一級のフィールドにするのは、取りこぼしが観測の穴であり、
-精度メトリクスの分母が欠けていることを意味するため。情報源が何であれ同じ意味を
-持つ。一方 `marked_mounts` のような固有の値は `detail` に置き、汎用の型に特定
-実装の語彙を持ち込まない。
+`events_dropped` is a first-class field because drops are holes in the observation,
+meaning the denominator of the accuracy metrics is missing. It means the same thing
+whatever the source. Specific values such as `marked_mounts`, on the other hand, go
+into `detail`, so the generic type does not take on the vocabulary of a specific
+implementation.
 
-TUI の model 行はこれを反復して出す（例:
-`procfs 1247  fanotify 3183 (drop 5, mounts 10)`）。**#3 でプラグイン情報源を
-足したとき、TUI 側の変更なしに現れる。**
+The TUI model line iterates over these (for example:
+`procfs 1247  fanotify 3183 (drop 5, mounts 10)`). **When #3 adds plugin sources,
+they appear without any change on the TUI side.**
 
-### 取得戦略の分離
+### Separating fetch strategies
 
 ```rust
 pub trait FetchStrategy: Send + Sync + 'static {
-    /// `file` の `[offset, offset+length)` をページキャッシュへ載せ、
-    /// 実際に取りに行ったバイト数を返す。
+    /// Loads `[offset, offset+length)` of `file` into the page cache and
+    /// returns the number of bytes actually fetched.
     fn fetch(&self, file: &File, offset: i64, length: i64) -> io::Result<u64>;
 
     fn name(&self) -> &'static str;
 
-    /// mincore による未常駐レンジの絞り込みを実行器に任せるか。
+    /// Whether to leave narrowing down to non-resident ranges via mincore to the executor.
     ///
-    /// `madvise` は自前の mmap の中で mincore を済ませられるので `false` を返す。
-    /// `true` にすると mmap が二重になる。
+    /// `madvise` can do the mincore inside its own mmap, so it returns `false`.
+    /// Returning `true` would mmap twice.
     fn wants_uncached_ranges(&self) -> bool {
         true
     }
 }
 ```
 
-実行器は 1 つ。
+There is one executor.
 
 ```rust
 pub struct ConcurrentPrefetcher<S: FetchStrategy> {
@@ -208,50 +220,54 @@ pub struct ConcurrentPrefetcher<S: FetchStrategy> {
 }
 ```
 
-`ConcurrentPrefetcher` が持つ責務:
+Responsibilities of `ConcurrentPrefetcher`:
 
-1. 計画から `(MapId, MapKey, path, offset, length)` を展開する
-2. ファイルを **1 回だけ** open する（事実 5 の修正）
-3. `wants_uncached_ranges()` が真なら `uncached_ranges` で絞り、レンジごとに
-   `fetch` を呼ぶ。偽なら範囲全体で 1 回呼び、戻り値のバイト数を信じる
-4. `spawn_blocking` + `buffer_unordered(concurrency)` で回す
-5. `PrefetchReport` を組み立てる（`fetched_bytes` / `skipped_cached_bytes` /
-   `fully_resident` / `failures`）
+1. Expand `(MapId, MapKey, path, offset, length)` from the plan
+2. Open the file **only once** (fix for fact 5)
+3. If `wants_uncached_ranges()` is true, narrow down with `uncached_ranges` and call
+   `fetch` per range. If false, call it once for the whole range and trust the
+   returned byte count
+4. Run it with `spawn_blocking` + `buffer_unordered(concurrency)`
+5. Assemble the `PrefetchReport` (`fetched_bytes` / `skipped_cached_bytes` /
+   `fully_resident` / `failures`)
 
-戦略側に残るのは syscall 本体だけになる。
+Only the syscall itself is left in the strategies.
 
-- `ReadaheadStrategy` — `libc::readahead` を readahead 窓で刻む
-- `MadviseStrategy` — mmap + mincore + `madvise(WILLNEED)`（融合版）
-- `ReadStrategy` — `posix_fadvise(SEQUENTIAL)` + 位置指定読み
+- `ReadaheadStrategy` - `libc::readahead` in steps of the readahead window
+- `MadviseStrategy` - mmap + mincore + `madvise(WILLNEED)` (fused version)
+- `ReadStrategy` - `posix_fadvise(SEQUENTIAL)` + positional reads
 
-`uncached_ranges` も `&File` を受け取る形に変え、自前の open をやめる。
+`uncached_ranges` is also changed to take `&File` and stops doing its own open.
 
-#### open 回数
+#### Number of opens
 
-事実 5 のとおり、現状は未常駐レンジ N 本のファイルに対し N+1 回 open している。
-`&File` を渡す形にすると 1 回になる。`O_NOATIME` 付きの open は約 2 マイクロ秒
-なので、6448 マップ・大半が 1 レンジの実測条件では 1 tick あたり十数ミリ秒の
-削減にあたる。大きくはないが、重複解消に伴って無料で付いてくる。
+As fact 5 says, a file with N non-resident ranges is currently opened N+1 times.
+Passing `&File` makes it 1. An open with `O_NOATIME` takes about 2 microseconds, so
+under the measured conditions of 6448 maps, most with one range, this saves a dozen
+or so milliseconds per tick. It is not large, but it comes free with removing the
+duplication.
 
-#### `read_at` への変更
+#### Switching to `read_at`
 
-`ReadStrategy` は `seek` + `read` をやめ、`FileExt::read_at` を使う（事実 6）。
-seek の syscall が消えるだけでなく、`&File` を複数タスクで共有しても
-ファイル位置の競合が起きない。共有 `&File` に移る以上、位置を持つ API は使えない。
+`ReadStrategy` stops using `seek` + `read` and uses `FileExt::read_at` (fact 6). Not
+only does the seek syscall disappear, but sharing `&File` across several tasks causes
+no contention over the file position. Once we move to a shared `&File`, APIs that
+hold a position cannot be used.
 
-### `Prefetcher` trait は残す
+### The `Prefetcher` trait stays
 
-エンジンから見た境界は `Prefetcher` のまま。`ConcurrentPrefetcher<S>` がそれを
-実装し、`name()` と `performs_io()` を戦略へ委譲する。`NoopPrefetcher` は
-独立した実装として残す（`performs_io()` が `false` を返す唯一の実装）。
+The boundary as seen from the engine remains `Prefetcher`. `ConcurrentPrefetcher<S>`
+implements it and delegates `name()` and `performs_io()` to the strategy.
+`NoopPrefetcher` stays as a separate implementation (the only one whose
+`performs_io()` returns `false`).
 
-`Prefetcher` を消して `FetchStrategy` に一本化しないのは、`NoopPrefetcher` が
-「計画を受け取るが何もしない」という、レンジ単位の戦略では表現できない振る舞いを
-持つため。また #2 のレジストリは `Prefetcher` を返す形になる。
+`Prefetcher` is not removed in favour of `FetchStrategy` alone because
+`NoopPrefetcher` has a behaviour, "accept the plan but do nothing", that a per-range
+strategy cannot express. Also, the #2 registry will return a `Prefetcher`.
 
-### 構成の組み立て
+### Assembling the configuration
 
-`crates/cli/src/main.rs` が情報源を組み立てる。
+`crates/cli/src/main.rs` assembles the sources.
 
 ```rust
 let mut sources: Vec<Box<dyn ObservationSource>> = Vec::new();
@@ -263,57 +279,61 @@ if config.system.fanotify && let Some(watcher) = FanotifyWatcher::try_new() {
 }
 ```
 
-これで `doscan = false` + `fanotify = true` が意味を持つ構成になる。現状は
-`doscan = false` にすると `tick()` が観測そのものを飛ばすので、fanotify が
-動いていてもイベントが捨てられる。
+This makes `doscan = false` + `fanotify = true` a meaningful configuration.
+Currently, `doscan = false` makes `tick()` skip observation altogether, so events are
+discarded even when fanotify is running.
 
-情報源が 0 個のときは警告を出す。観測なしでも tick は回るが、モデルは永遠に
-空のままで prefetch も起きない。黙って動き続けるより気づけたほうがよい。
+When there are zero sources, a warning is emitted. The tick runs without observation,
+but the model stays empty forever and no prefetch happens. It is better to be
+noticed than to keep running silently.
 
-## 段階と検証
+## Stages and verification
 
-| 段階 | 内容 | 完了条件 |
+| Stage | Content | Done when |
 |---|---|---|
-| A | enum を `ObservationOrigin` へ改名 | 既存 226 テストが通る |
-| B | `ObservationSource` trait と `ProcfsSource` / `FanotifySource` / `CompositeScanner` | 合成・順序・失敗隔離の単体テスト |
-| C | `SourceStats` への一般化と TUI 反映 | 描画テストが情報源ごとの行を検証 |
-| D | `FetchStrategy` と `ConcurrentPrefetcher` | 両経路が同じレポートを出す単体テスト |
-| E | 実機確認 | `xtask verify-residency` が 3 戦略とも 100%、`xtask gate` が通る |
+| A | Rename the enum to `ObservationOrigin` | The existing 226 tests pass |
+| B | `ObservationSource` trait and `ProcfsSource` / `FanotifySource` / `CompositeScanner` | Unit tests for composition, ordering and failure isolation |
+| C | Generalise to `SourceStats` and reflect it in the TUI | Rendering tests check a line per source |
+| D | `FetchStrategy` and `ConcurrentPrefetcher` | Unit test that both paths produce the same report |
+| E | Check on real hardware | `xtask verify-residency` is 100% for all 3 strategies, `xtask gate` passes |
 
-各段階でコミットする。B と D は独立なので順序を入れ替えてもよい。
+Commit at each stage. B and D are independent, so their order may be swapped.
 
-### テスト
+### Tests
 
-新規に必要なもの:
+Newly needed:
 
-- `CompositeScanner` が `ObsBegin` → 各情報源（登録順） → `MemStat` → `ObsEnd`
-  の順で出すこと
-- 情報源の 1 つが `Err` を返しても、他の情報源のイベントが残り、tick 自体は
-  成功し、`ObsEnd` に `SourceFailed` が載ること
-- 情報源が 0 個でも `ObsBegin` / `MemStat` / `ObsEnd` の枠は出ること
-- 連続失敗のログが 1 回目だけ `warn` に上がること
-- `ConcurrentPrefetcher` が `wants_uncached_ranges` の真偽どちらでも、同じ入力に
-  対して同じ `PrefetchReport`（`fetched_bytes` / `skipped_cached_bytes` /
-  `fully_resident`）を出すこと
-- 完全に常駐しているファイルが `fully_resident` に入り、`fetched_bytes` が 0 に
-  なること
+- `CompositeScanner` emits in the order `ObsBegin` -> each source (registration
+  order) -> `MemStat` -> `ObsEnd`
+- When one source returns `Err`, the other sources' events remain, the tick itself
+  succeeds, and `ObsEnd` carries `SourceFailed`
+- With zero sources, the `ObsBegin` / `MemStat` / `ObsEnd` frame is still emitted
+- For consecutive failures, only the first log is raised to `warn`
+- `ConcurrentPrefetcher` produces the same `PrefetchReport` (`fetched_bytes` /
+  `skipped_cached_bytes` / `fully_resident`) for the same input whether
+  `wants_uncached_ranges` is true or false
+- A fully resident file goes into `fully_resident` and `fetched_bytes` is 0
 
-既存で回帰検出器になるもの: 226 件全部。特に `engine_pipeline.rs`、
-`status_snapshot.rs`、`prefetcher_integration.rs`、`procfs_integration.rs`。
+Existing tests that act as regression detectors: all 226. In particular
+`engine_pipeline.rs`, `status_snapshot.rs`, `prefetcher_integration.rs` and
+`procfs_integration.rs`.
 
-実機での確認は `xtask verify-residency`（3 戦略とも常駐率 100%）と
-`xtask bench backends`（readahead が read より速いままであること）。
+On real hardware, check `xtask verify-residency` (100% residency for all 3
+strategies) and `xtask bench backends` (readahead stays faster than read).
 
-## 未解決の懸念
+## Open concerns
 
-- **`FanotifySource` の `Arc<FanotifyWatcher>`**: `FanotifyWatcher` は `Drop` で
-  スレッドを join する。`CompositeScanner` が `Box<dyn ObservationSource>` を
-  所有するので、所有権は素直に 1 本になる。現状 `Arc` である必要は無くなるが、
-  `try_new` が `Option<Arc<Self>>` を返す署名の変更は B の範囲外として残す。
-- **`doscan` / `fanotify` 設定キーの意味**: 情報源の有無を表すようになるので、
-  「走査するか」より「この情報源を使うか」に意味が寄る。キー名の変更は互換性を
-  壊すので本書では行わず、GUIDE.md の説明を更新するに留める。#3 でプラグイン
-  情報源を足すとき、`[[system.source]]` のような配列形式へ移行する余地を残す。
-- **`SourceStats.detail` の自由形式**: 型で縛らないぶん、TUI 側は未知のキーも
-  そのまま表示するしかない。汎用の型に特定実装の語彙を入れないための代償として
-  受け入れる。
+- **`Arc<FanotifyWatcher>` in `FanotifySource`**: `FanotifyWatcher` joins its thread
+  in `Drop`. `CompositeScanner` owns the `Box<dyn ObservationSource>`, so ownership
+  is plainly a single line. There is no longer any need for `Arc`, but changing the
+  signature of `try_new`, which returns `Option<Arc<Self>>`, is left outside the
+  scope of B.
+- **Meaning of the `doscan` / `fanotify` config keys**: since they now express
+  whether a source is present, their meaning shifts from "whether to scan" towards
+  "whether to use this source". Renaming the keys would break compatibility, so this
+  document does not do it and only updates the description in GUIDE.md. When #3 adds
+  plugin sources, there is room to move to an array form such as
+  `[[system.source]]`.
+- **Free-form `SourceStats.detail`**: since it is not constrained by a type, the TUI
+  has no choice but to display unknown keys as they are. This is accepted as the
+  price of keeping specific-implementation vocabulary out of the generic type.

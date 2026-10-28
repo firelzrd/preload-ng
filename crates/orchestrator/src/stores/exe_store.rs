@@ -33,10 +33,10 @@ impl ExeStore {
         self.by_key.get(key).copied()
     }
 
-    /// exe をモデルから外す。
+    /// Remove an exe from the model.
     ///
-    /// `ExeId` は slotmap の版付きキーなので、外した後に古い id で引くと
-    /// `None` が返る。枠が再利用されても別の exe と取り違えることはない。
+    /// `ExeId` is a versioned slotmap key, so looking up a stale id after removal
+    /// returns `None`. Even if the slot is reused, it is never mistaken for another exe.
     pub fn remove(&mut self, id: ExeId) -> bool {
         if let Some(exe) = self.exes.remove(id) {
             self.by_key.remove(&exe.key);

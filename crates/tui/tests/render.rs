@@ -1,12 +1,12 @@
-//! 描画のスナップショット検証。
+//! Snapshot tests of the rendering.
 //!
-//! `TestBackend` に描いてバッファを文字列化し、画面に出るべき情報が実際に
-//! 出ているかを確かめる。端末は起動しない。
+//! Draws into a `TestBackend`, turns the buffer into a string, and checks that the
+//! information that should be on screen actually is. No terminal is started.
 //!
-//! ここで押さえたいのは見た目の細部ではなく「読み手が誤解しないか」で、
-//! 特に次の 2 点は数値そのものより重要:
-//!   - 測定不能（fanotify なし）が 0% に見えないこと
-//!   - 情報源の取りこぼしが埋もれないこと
+//! What matters here is not visual detail but "whether the reader could be misled", and
+//! the following two points matter more than the numbers themselves:
+//!   - unmeasurable (no fanotify) must not look like 0%
+//!   - events dropped by a source must not be buried
 
 use orchestrator::observation::SourceStats;
 use orchestrator::prediction::PredictorStatus;
@@ -22,7 +22,7 @@ use tui::{App, LogBuffer};
 const WIDTH: u16 = 100;
 const HEIGHT: u16 = 34;
 
-/// バッファを行ごとの文字列にする。
+/// Turns the buffer into one string per line.
 fn draw(app: &App) -> String {
     let backend = TestBackend::new(WIDTH, HEIGHT);
     let mut terminal = Terminal::new(backend).expect("terminal");
@@ -99,7 +99,8 @@ fn populated_snapshot() -> StatusSnapshot {
             precision: 0.782,
             recall: 0.614,
             recall_total: 0.614,
-            // 実測の実態に合わせて、計画由来は総当たりの約 1/6 にとどめる。
+            // Matching what was actually measured, plan-attributed is kept at about 1/6 of
+            // the overall value.
             recall_plan_attributed: 0.093,
             plan_attributed_opens: 133,
             resident_only_opens: 747,
@@ -107,12 +108,13 @@ fn populated_snapshot() -> StatusSnapshot {
             prefetched: 4094,
             covered_opens: 880,
             eligible_opens: 1433,
-            // 他のどこにも出ない値にして、表示されたことを確かめられるようにする。
+            // A value that appears nowhere else, so that we can confirm it was displayed.
             recall_executable: 0.871,
             executable_opens: 412,
             executable_covered_opens: 359,
-            // 計画長ベースの名目値と、実読みちベースの実測値をわざと離す。
-            // （777 MiB はこのフィクスチャの他のどこにも出ない値にする）
+            // The nominal value based on plan length and the measured value based on actual
+            // reads are deliberately set apart.
+            // (777 MiB is a value that appears nowhere else in this fixture.)
             wasted_bytes: 777 * 1024 * 1024,
             planned_bytes: 6 * 1024 * 1024 * 1024,
             fetched_bytes: 900 * 1024,
@@ -165,12 +167,12 @@ fn renders_headline_state() {
     assert!(screen.contains("v0.3.4"), "{screen}");
     assert!(
         screen.contains("02:14:07"),
-        "uptime が HH:MM:SS で出る\n{screen}"
+        "uptime is shown as HH:MM:SS\n{screen}"
     );
     assert!(screen.contains("cycle 20s"), "{screen}");
     assert!(
         screen.contains("backend readahead"),
-        "実際に動いているバックエンドが出る\n{screen}"
+        "the backend actually in use is shown\n{screen}"
     );
     assert!(screen.contains("tick #137"), "{screen}");
 }
@@ -179,8 +181,8 @@ fn renders_headline_state() {
 fn renders_memory_and_budget() {
     let screen = draw(&app_with(populated_snapshot()));
 
-    assert!(screen.contains("32.0 GiB"), "総メモリ\n{screen}");
-    assert!(screen.contains("17.0 GiB"), "利用可能\n{screen}");
+    assert!(screen.contains("32.0 GiB"), "total memory\n{screen}");
+    assert!(screen.contains("17.0 GiB"), "available\n{screen}");
     assert!(screen.contains("budget 16.0 GiB"), "{screen}");
     assert!(screen.contains("plan 4.0 GiB"), "{screen}");
 }
@@ -189,12 +191,12 @@ fn renders_memory_and_budget() {
 fn renders_counters_and_mounts() {
     let screen = draw(&app_with(populated_snapshot()));
 
-    assert!(screen.contains("412"), "exe 数\n{screen}");
-    assert!(screen.contains("8331"), "map 数\n{screen}");
-    assert!(screen.contains("24102"), "エッジ数\n{screen}");
+    assert!(screen.contains("412"), "exe count\n{screen}");
+    assert!(screen.contains("8331"), "map count\n{screen}");
+    assert!(screen.contains("24102"), "edge count\n{screen}");
     assert!(
         screen.contains("mounts 10"),
-        "マーク済みマウント数\n{screen}"
+        "number of marked mounts\n{screen}"
     );
 }
 
@@ -202,16 +204,22 @@ fn renders_counters_and_mounts() {
 fn renders_stage_timings_separately() {
     let screen = draw(&app_with(populated_snapshot()));
 
-    // 段ごとに分かれていないと、どこが遅いのか分からない。
+    // Without a per-stage breakdown, there is no telling which part is slow.
     for stage in [
         "scan", "update", "predict", "plan", "prefetch", "status", "total",
     ] {
-        assert!(screen.contains(stage), "段 {stage} が出ていない\n{screen}");
+        assert!(
+            screen.contains(stage),
+            "stage {stage} is not shown\n{screen}"
+        );
     }
-    assert!(screen.contains("12.4 ms"), "scan の実測値\n{screen}");
-    assert!(screen.contains("21.0 ms"), "prefetch の実測値\n{screen}");
-    assert!(screen.contains("3.3 ms"), "status の組み立て\n{screen}");
-    assert!(screen.contains("48.8 ms"), "合計\n{screen}");
+    assert!(screen.contains("12.4 ms"), "measured scan time\n{screen}");
+    assert!(
+        screen.contains("21.0 ms"),
+        "measured prefetch time\n{screen}"
+    );
+    assert!(screen.contains("3.3 ms"), "building the status\n{screen}");
+    assert!(screen.contains("48.8 ms"), "total\n{screen}");
 }
 
 #[test]
@@ -220,13 +228,13 @@ fn renders_accuracy_when_measurable() {
 
     assert!(screen.contains("78.2%"), "precision\n{screen}");
     assert!(screen.contains("61.4%"), "recall\n{screen}");
-    assert!(screen.contains("412.0 MiB"), "無駄バイト\n{screen}");
-    assert!(screen.contains("3201/4094"), "的中/温めた\n{screen}");
+    assert!(screen.contains("412.0 MiB"), "wasted bytes\n{screen}");
+    assert!(screen.contains("3201/4094"), "hits/warmed\n{screen}");
 }
 
 #[test]
 fn unavailable_accuracy_is_not_shown_as_zero_percent() {
-    // これを 0% と表示すると、fanotify が動いていないことに気づけない。
+    // Showing this as 0% would hide the fact that fanotify is not working.
     let mut snapshot = populated_snapshot();
     snapshot.accuracy = AccuracyView::default();
     let screen = draw(&app_with(snapshot));
@@ -234,18 +242,18 @@ fn unavailable_accuracy_is_not_shown_as_zero_percent() {
     assert!(screen.contains("unavailable"), "{screen}");
     assert!(
         screen.contains("CAP_SYS_ADMIN"),
-        "測れない理由と対処が出ること\n{screen}"
+        "the reason it cannot be measured and the remedy are shown\n{screen}"
     );
     assert!(
         !screen.contains("precision"),
-        "測れないときに精度の数字を出さないこと\n{screen}"
+        "no accuracy numbers are shown when it cannot be measured\n{screen}"
     );
 }
 
 #[test]
 fn dropped_events_are_visible() {
-    // 取りこぼしは観測の穴。精度が低い理由を取り違えさせないため、埋もれては
-    // いけない。情報源が何であっても同じ扱いになる。
+    // Dropped events are holes in the observation. They must not be buried, so that the
+    // reason for low accuracy is not misattributed. It is the same whatever the source is.
     let mut snapshot = populated_snapshot();
     snapshot.sources[1].events_dropped = 57;
     let screen = draw(&app_with(snapshot));
@@ -255,7 +263,7 @@ fn dropped_events_are_visible() {
 
 #[test]
 fn every_source_appears_with_its_own_counters() {
-    // 情報源ごとに 1 区画。プラグイン情報源を足しても描画側の変更は要らない。
+    // One section per source. Adding a plugin source needs no change on the rendering side.
     let screen = draw(&app_with(populated_snapshot()));
     assert!(screen.contains("procfs"), "{screen}");
     assert!(screen.contains("fanotify 3183"), "{screen}");
@@ -264,7 +272,7 @@ fn every_source_appears_with_its_own_counters() {
 
 #[test]
 fn having_no_sources_at_all_is_flagged() {
-    // 情報源ゼロならモデルは永遠に空。静かに動き続けさせない。
+    // With zero sources the model stays empty forever. Do not let it keep running quietly.
     let mut snapshot = populated_snapshot();
     snapshot.sources.clear();
     let screen = draw(&app_with(snapshot));
@@ -273,66 +281,71 @@ fn having_no_sources_at_all_is_flagged() {
 
 #[test]
 fn long_paths_are_truncated_not_wrapped() {
-    // 幅 100 の画面では、パス列に使えるのは 72 文字。上のフィクスチャの Steam の
-    // パスは 110 文字あるので必ず切り詰めが起きる。
+    // On a 100-wide screen, 72 columns are available for the path column. The Steam path in
+    // the fixture above is 110 characters long, so truncation always happens.
     let screen = draw(&app_with(populated_snapshot()));
 
     assert!(
         screen.contains("/usr/bin/firefox"),
-        "短いパスはそのまま\n{screen}"
+        "short paths are shown as is\n{screen}"
     );
-    // 長いパスは先頭を削って末尾を残す。識別に効くのはファイル名のほう。
-    assert!(screen.contains("libengine.so"), "末尾が残る\n{screen}");
-    assert!(screen.contains('…'), "切り詰めの印が出る\n{screen}");
+    // Long paths lose their head and keep their tail. The file name is what identifies them.
+    assert!(
+        screen.contains("libengine.so"),
+        "the tail is kept\n{screen}"
+    );
+    assert!(screen.contains('…'), "a truncation mark is shown\n{screen}");
     assert!(
         !screen.contains("/home/user/.local/share/Steam"),
-        "先頭側が削られている\n{screen}"
+        "the head is cut off\n{screen}"
     );
 
     for line in screen.lines() {
         assert!(
             line.chars().count() <= WIDTH as usize,
-            "行が折り返さず幅に収まる: {line:?}"
+            "lines fit the width without wrapping: {line:?}"
         );
     }
 }
 
 #[test]
 fn empty_snapshot_does_not_panic_and_says_so() {
-    // 起動直後、まだ tick していない状態。ゼロ除算やゼロ幅で落ちないこと。
+    // Right after startup, before the first tick. Must not crash on division by zero or
+    // zero widths.
     let app = App::new(LogBuffer::new(), None, "embedded".into());
     let screen = draw(&app);
 
     assert!(screen.contains("preload-ng"), "{screen}");
-    // 未受信と「観測したが空」は別の状態。ここで CAP_SYS_ADMIN を案内すると、
-    // root で動かしていても権限の問題だと誤診させる。
+    // Not received yet and "observed but empty" are different states. Pointing at
+    // CAP_SYS_ADMIN here would misdiagnose a permission problem even when running as root.
     assert!(
         screen.contains("waiting for the first snapshot"),
-        "まだ何も届いていないことが分かる\n{screen}"
+        "it is clear that nothing has arrived yet\n{screen}"
     );
     assert!(
         !screen.contains("CAP_SYS_ADMIN"),
-        "原因が確定する前に権限のせいにしない\n{screen}"
+        "do not blame permissions before the cause is known\n{screen}"
     );
 }
 
 #[test]
 fn readonly_source_hides_save_and_reload_hints() {
-    // 効かないキーを案内すると、押しても何も起きない理由が分からない。
+    // Hinting at keys that do nothing leaves the user wondering why pressing them has no
+    // effect.
     let screen = draw(&app_with(populated_snapshot()));
     assert!(screen.contains("q quit"), "{screen}");
     assert!(screen.contains("p pause"), "{screen}");
     assert!(
         screen.contains("read-only"),
-        "読み取り専用であることを明示する\n{screen}"
+        "states explicitly that it is read-only\n{screen}"
     );
     assert!(!screen.contains("s save"), "{screen}");
 }
 
 #[test]
 fn schema_mismatch_is_flagged() {
-    // 古い `preload-ng top` が新しいデーモンに繋いだ場合。フィールドが欠けたまま
-    // それらしい数字が並ぶより、不一致を先に見せる。
+    // An old `preload-ng top` connected to a newer daemon. Show the mismatch first rather
+    // than plausible-looking numbers with fields missing.
     let mut snapshot = populated_snapshot();
     snapshot.schema_version = STATUS_SCHEMA_VERSION + 1;
     let screen = draw(&app_with(snapshot));
@@ -342,66 +355,68 @@ fn schema_mismatch_is_flagged() {
 
 #[test]
 fn renders_at_a_small_terminal_without_panicking() {
-    // 小さい端末でレイアウトが破綻して落ちないこと。ratatui は領域が負に
-    // なるとパニックしうる。
+    // The layout must not break down and crash on a small terminal. ratatui can panic when
+    // an area becomes negative.
     let app = app_with(populated_snapshot());
     for (w, h) in [(20u16, 10u16), (40, 15), (80, 24), (200, 60)] {
         let backend = TestBackend::new(w, h);
         let mut terminal = Terminal::new(backend).expect("terminal");
         terminal
             .draw(|frame| tui::ui::render(frame, &app))
-            .unwrap_or_else(|e| panic!("{w}x{h} で描画に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("rendering failed at {w}x{h}: {e}"));
     }
 }
 
 #[test]
 fn recall_shows_the_plan_attributed_share_separately() {
-    // recall の分子の 82% は「温めていないが既に載っていた」（実測: covered 6,264
-    // のうち計画由来 1,676）。総当たり値だけを出すと、ページキャッシュの功績を
-    // このプログラムの成果として読むことになる。並べて出す。
+    // 82% of the recall numerator is "not warmed, but already loaded" (measured: 1,676
+    // plan-attributed out of 6,264 covered). Showing only the overall value would read the
+    // page cache's work as this program's achievement. Show them side by side.
     let screen = draw(&app_with(populated_snapshot()));
 
     assert!(screen.contains("61.4%"), "recall\n{screen}");
     assert!(
         screen.contains("9.3%"),
-        "計画由来の recall も並べる\n{screen}"
+        "the plan-attributed recall is shown alongside\n{screen}"
     );
 }
 
 #[test]
 fn recall_shows_the_executable_share_and_unlearned_opens() {
-    // open されただけのファイルは実行形式しか学習しない。全 open の recall には当てに
-    // 行かないデータファイルが外れとして入るので、学習の範囲に限った値を並べ、
-    // 学習しなかった open の数も出す。
+    // Files that are only opened teach the model nothing but executables. The recall over
+    // all opens counts data files it never tries to predict as misses, so the value
+    // limited to the scope of learning is shown alongside, along with the number of opens
+    // that were not learned.
     let screen = draw(&app_with(populated_snapshot()));
 
     assert!(screen.contains("exec"), "{screen}");
     assert!(
         screen.contains("87.1%"),
-        "実行形式に限った recall\n{screen}"
+        "recall limited to executables\n{screen}"
     );
     assert!(screen.contains("unlearned"), "{screen}");
 }
 
 #[test]
 fn wasted_shows_bytes_actually_read_not_the_plan() {
-    // 計画長ベースの名目値（412 MiB）ではなく、実読みちベースの値（640 KiB）を
-    // 出すこと。名目値は `mincore` でスキップされた分まで無駄に数え、実測の 3 桁に
-    // なった（名目 31.16 GB / 実 disk read 7.2 MiB）。
+    // Show the value based on actual reads (640 KiB), not the nominal value based on plan
+    // length (412 MiB). The nominal value counted even what `mincore` skipped as waste and
+    // came out 3 orders of magnitude above the measured value (nominal 31.16 GB / actual
+    // disk read 7.2 MiB).
     let screen = draw(&app_with(populated_snapshot()));
 
-    assert!(screen.contains("640.0 KiB"), "実読みちを表示\n{screen}");
+    assert!(screen.contains("640.0 KiB"), "shows actual reads\n{screen}");
     assert!(
         !screen.contains("777.0 MiB"),
-        "計画長ベースの名目値を wasted として出さない\n{screen}"
+        "the nominal value based on plan length is not shown as wasted\n{screen}"
     );
 }
 
 #[test]
 fn hypothetical_accuracy_is_marked_when_nothing_is_read() {
-    // `--no-prefetch` では計画は立つが 1 バイトも読まない。このとき
-    // 「wasted 0 B」とだけ書くと無駄がないのだと読めてしまうし、precision を
-    // 実測と同じ見た目で出すと取り違える。
+    // With `--no-prefetch` a plan is made but not a single byte is read. Writing only
+    // "wasted 0 B" would read as no waste, and showing precision the same way as a
+    // measured value would mislead.
     let mut snapshot = populated_snapshot();
     snapshot.accuracy.io_performed = false;
     snapshot.accuracy.wasted_bytes = 0;
@@ -409,24 +424,24 @@ fn hypothetical_accuracy_is_marked_when_nothing_is_read() {
 
     assert!(
         screen.contains("wasted n/a (prefetch disabled)"),
-        "読んでいないことを明示する\n{screen}"
+        "states explicitly that nothing was read\n{screen}"
     );
     assert!(
         screen.contains("precision*"),
-        "仮定の値だと分かる印\n{screen}"
+        "a mark showing it is a hypothetical value\n{screen}"
     );
     assert!(
         screen.contains("hypothetical"),
-        "印の意味が画面内で説明される\n{screen}"
+        "the meaning of the mark is explained on screen\n{screen}"
     );
 }
 
 #[test]
 fn the_memory_panel_separates_fetched_from_already_cached() {
-    // 計画バイト数だけ見ると「毎 tick 4 GiB 読んでいる」と誤読する。実際に
-    // ディスクから引いたのは 512 MiB で、残りは既に載っていた分。この差は
-    // プランナが常駐状況を見ずに予算を配っていることの直接の指標なので、
-    // 画面に出す。
+    // Looking only at planned bytes, one would misread it as "reading 4 GiB every tick".
+    // What was actually pulled from disk is 512 MiB; the rest was already loaded. This gap
+    // is a direct indicator that the planner hands out the budget without looking at
+    // residency, so it is shown on screen.
     let screen = draw(&app_with(populated_snapshot()));
     assert!(screen.contains("fetched 512.0 MiB"), "{screen}");
     assert!(screen.contains("already cached 3.5 GiB"), "{screen}");
@@ -434,17 +449,17 @@ fn the_memory_panel_separates_fetched_from_already_cached() {
 
 #[test]
 fn the_model_panel_shows_candidates_next_to_the_plan() {
-    // 候補 940 のうち 214 しか計画に入っていない = 予算が効いている。
-    // 候補自体が少ないなら直すべきは予測器のほうで、この 2 つを並べないと
-    // どちらの話なのか判別できない。
+    // Only 214 of the 940 candidates made it into the plan = the budget is in effect.
+    // If the candidates themselves are few, it is the predictor that needs fixing; without
+    // showing the two side by side there is no telling which case it is.
     let screen = draw(&app_with(populated_snapshot()));
     assert!(screen.contains("940→214"), "{screen}");
 }
 
 #[test]
 fn a_predictor_falling_back_is_flagged() {
-    // プラグインが死んで内蔵の Markov が動いているのに気づかないと、利用者は
-    // 自分の予測器を評価しているつもりでベンチの数字を読むことになる。
+    // If the plugin has died and the built-in Markov is running unnoticed, users read the
+    // benchmark numbers believing they are evaluating their own predictor.
     let mut snapshot = populated_snapshot();
     snapshot.predictor = Some(PredictorStatus {
         configured: "recency.py".into(),
@@ -469,28 +484,28 @@ fn a_predictor_running_normally_is_shown_without_alarm() {
     let screen = draw(&app_with(snapshot));
 
     assert!(screen.contains("predictor recency.py"), "{screen}");
-    // `→` そのものは候補数の表示（cand 940→214）が既に使っているので、
-    // 予測器の表記に限って確かめる。
+    // `→` itself is already used by the candidate count display (cand 940→214), so the
+    // check is limited to the predictor notation.
     assert!(
         !screen.contains("recency.py→"),
-        "退避していないので矢印付きにはならない\n{screen}"
+        "no fallback, so there is no arrow\n{screen}"
     );
     assert!(!screen.contains("fallbacks"), "{screen}");
 }
 
 #[test]
 fn the_builtin_predictor_needs_no_header_entry() {
-    // プラグインを使っていないときは特筆することがない。ヘッダは既に狭い。
+    // Nothing worth mentioning when no plugin is used. The header is already cramped.
     let screen = draw(&app_with(populated_snapshot()));
     assert!(!screen.contains("predictor"), "{screen}");
 }
 
-/// 計画が全滅していることが画面に出ること。
+/// The screen shows that every map in the plan failed.
 ///
-/// 回帰テスト。`O_NOATIME` が非 root で全ファイルを弾いていたとき、計画は毎 tick
-/// 立つのに 1 バイトも温まらなかった。失敗は `debug!` にしか出ず、TUI は
-/// `failures` を一切表示していなかったので、「なぜか速くならない」以上のことが
-/// 分からなかった。
+/// Regression test. When `O_NOATIME` rejected every file for non-root, a plan was made every
+/// tick but not a single byte got warmed. The failures went only to `debug!`, and the TUI
+/// did not show `failures` at all, so nothing more could be learned than "for some reason
+/// it does not get faster".
 #[test]
 fn a_plan_that_entirely_fails_is_shown() {
     let mut snapshot = populated_snapshot();
@@ -502,17 +517,17 @@ fn a_plan_that_entirely_fails_is_shown() {
     let text = draw(&app_with(snapshot));
     assert!(
         text.contains("FAILED 33/33"),
-        "全滅した計画が画面に出ていない:\n{text}"
+        "the fully failed plan is not shown on screen:\n{text}"
     );
 }
 
-/// 失敗が無いときは欄自体を出さない。常時 0 を並べると本当の異常が埋もれる。
+/// No field at all when there are no failures. Always showing 0 buries real anomalies.
 #[test]
 fn no_failures_means_no_failure_field() {
     let snapshot = populated_snapshot();
     let text = draw(&app_with(snapshot));
     assert!(
         !text.contains("FAILED"),
-        "失敗ゼロなのに欄が出ている:\n{text}"
+        "the field is shown although there are no failures:\n{text}"
     );
 }

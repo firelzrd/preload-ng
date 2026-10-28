@@ -13,10 +13,10 @@ use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, info, trace};
 
-/// 1 tick の観測が model に加えた変化。
+/// The changes one tick of observation made to the model.
 ///
-/// 予測モデルへの入力でもある。`Stores` を読めない実装（プロセス外のモデル）に
-/// とっては、これが自前の状態を保つ唯一の材料。
+/// This is also the input to the prediction model. For implementations that cannot read
+/// `Stores` (out-of-process models), it is the only material for keeping their own state.
 #[derive(Debug, Default, Clone)]
 pub struct ModelDelta {
     pub new_exes: Vec<ExeKey>,
@@ -25,22 +25,22 @@ pub struct ModelDelta {
     pub stopped_now: Vec<ExeKey>,
     pub rejected: Vec<(ExeKey, super::RejectReason)>,
     pub partial_exes: Vec<ExeKey>,
-    /// この tick が記帳したモデル時間の秒数。
+    /// The seconds of model time this tick accounted for.
     ///
-    /// モデルが時間で積分する量（Markov の `both_running_time` など）はこれを
-    /// 使う。`Stores::last_accounting_time` から計算し直せないのは、`apply` が
-    /// 戻る時点でそれが既に `model_time` まで進んでいるため。
+    /// Quantities the model integrates over time (Markov's `both_running_time` and so on)
+    /// use this. It cannot be recomputed from `Stores::last_accounting_time` because, by the
+    /// time `apply` returns, that has already advanced to `model_time`.
     pub period: u64,
-    /// 保持期間を過ぎて外れた exe と map の数。
+    /// The number of exes and maps removed for exceeding the retention period.
     pub forgotten: Forgotten,
-    /// open されたが実行形式でないので学習しなかったファイルの数
-    /// （`observation::executable`）。
+    /// The number of files that were opened but not learned because they are not
+    /// executables (`observation::executable`).
     pub unlearned_opens: usize,
-    /// この tick にどれかの情報源が観測した exe（モデルに入れたものだけ）。
+    /// Exes some source observed this tick (only those put into the model).
     ///
-    /// `running_now` は procfs が「走り始めた」と言えたものに限られ、fanotify で
-    /// しか見えない短命なプログラム（`git --version` は 5ms で終わる）は入らない。
-    /// `Stores` を読めない予測器が「何が使われたか」を知る手段はこれしかない。
+    /// `running_now` is limited to what procfs could say "started running", and short-lived
+    /// programs only fanotify can see (`git --version` finishes in 5ms) are not in it. This
+    /// is the only way a predictor that cannot read `Stores` can learn "what was used".
     pub seen_exes: Vec<ExeKey>,
 }
 
@@ -80,8 +80,8 @@ impl ModelUpdater for DefaultModelUpdater {
             FxHashMap::with_capacity_and_hasher(hint, Default::default());
         let mut running_paths: FxHashSet<Arc<Path>> =
             FxHashSet::with_capacity_and_hasher(hint, Default::default());
-        // 出所を問わず観測された exe。活動集合はこちらを使う。「最近使われたか」
-        // には fanotify も答えられる。
+        // Exes observed from any origin. The active set uses these. fanotify can also answer
+        // "was it used recently".
         let mut seen_paths: FxHashSet<Arc<Path>> =
             FxHashSet::with_capacity_and_hasher(hint, Default::default());
         let mut now = stores.model_time;
@@ -92,14 +92,14 @@ impl ModelUpdater for DefaultModelUpdater {
                 ObservationEvent::ObsBegin { time, .. } => {
                     now = *time;
                 }
-                // **実行中と記帳するのは `ProcMaps` 由来だけ。** fanotify が言えるのは
-                // 「観測窓の中でこの exe がファイルを開いた」までで、もう終了して
-                // いるかもしれない。それを実行中として扱うと、走っている exe は
-                // スコア 0 なので、**短命で頻繁に走るプログラムほど温まらなく
-                // なる** — prefetch が最も効くはずの相手がそうなる。
+                // **Only `ProcMaps` origin is accounted as running.** All fanotify can say is
+                // "this exe opened a file within the observation window", and it may already
+                // have exited. Treating that as running means, since running exes score 0,
+                // **the shorter-lived and more frequently run a program is, the less it gets
+                // warmed**, which hits exactly the programs prefetch should help most.
                 //
-                // どちらの出所でも exe 自体はモデルに入れる。存在を知ることと、
-                // 今走っているかの判定は別。
+                // The exe itself goes into the model from either origin. Knowing it exists
+                // and judging whether it is running now are separate things.
                 ObservationEvent::ExeSeen { path, pid, origin } => {
                     if *origin == ObservationOrigin::ProcMaps {
                         running_paths.insert(path.clone());
@@ -109,13 +109,14 @@ impl ModelUpdater for DefaultModelUpdater {
                         .entry(path.clone())
                         .or_insert_with(|| CandidateExe::new(path.clone(), *pid));
                 }
-                // **open されただけのファイルは実行形式だけを学習する。** マップされて
-                // いるファイルは種類を問わずプログラムが使う資源だが、open されただけの
-                // 実行形式でないファイルの大半は入力で、exe からは予測できない
-                // （再帰 grep 1 回で 597 万件入った）。理由と判定は `observation::executable`。
+                // **For files that were only opened, only executables are learned.** Mapped
+                // files are resources the program uses whatever their type, but most
+                // non-executable files that were merely opened are inputs and cannot be
+                // predicted from the exe (one recursive grep added 5.97 million entries). The
+                // reasons and the check are in `observation::executable`.
                 //
-                // それ以外は出所を問わない。procfs の「マップされている」も fanotify の
-                // 「開かれた実行形式」も、「この exe はこのファイルを使う」という同じ証拠。
+                // Otherwise the origin does not matter. procfs's "is mapped" and fanotify's
+                // "an executable was opened" are the same evidence: "this exe uses this file".
                 ObservationEvent::MapSeen { origin, map, .. }
                     if *origin == ObservationOrigin::FileOpen && !map.executable =>
                 {
@@ -208,15 +209,16 @@ impl ModelUpdater for DefaultModelUpdater {
             }
         }
 
-        // 活動集合を更新する。窓から外れたものを落とすのは観測の記帳の一部で、
-        // どのモデルを使っていても同じ。モデル固有の状態（Markov のエッジなど）を
-        // それに追随させるのは `PredictionModel::learn` の仕事。
+        // Update the active set. Dropping what has left the window is part of the
+        // observation ledger and is the same whichever model is in use. Making
+        // model-specific state (Markov edges and so on) follow it is the job of
+        // `PredictionModel::learn`.
         stores.active.update(active_exe_ids.iter().copied(), now);
         let _removed = stores.active.prune(now, self.active_window);
         let active = stores.active.exes();
 
-        // 走っていた時間の記帳。`period` はモデルにも渡す — 時間で積分する量を
-        // 持つモデルは同じ区間を使う必要がある。
+        // Account the time spent running. `period` is also passed to the model: a model with
+        // quantities integrated over time must use the same interval.
         let period = now.saturating_sub(stores.last_accounting_time);
         if period > 0 {
             let exe_ids: Vec<_> = stores.exes.iter().map(|(id, _)| id).collect();
@@ -233,11 +235,12 @@ impl ModelUpdater for DefaultModelUpdater {
 
         stores.model_time = now;
 
-        // 忘却は最後。この tick で見た exe は `last_seen_time` が `now` なので
-        // 対象にならない。
+        // Forgetting comes last. Exes seen this tick have `last_seen_time` equal to `now`, so
+        // they are not candidates.
         delta.forgotten = stores.forget_stale(now, self.retention);
         if !delta.forgotten.is_empty() {
-            // 黙って捨てない。予測から外れたものがあることは見えるべき。
+            // Do not discard silently. It should be visible that things dropped out of
+            // prediction.
             info!(
                 exes = delta.forgotten.exes,
                 maps = delta.forgotten.maps,

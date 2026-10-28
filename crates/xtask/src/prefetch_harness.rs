@@ -1,8 +1,8 @@
-//! ベンチから orchestrator の本物の prefetcher を呼ぶための足場。
+//! Scaffolding for calling the orchestrator's real prefetchers from the benchmarks.
 //!
-//! ベンチ用に別実装を書くと、測っているのが製品コードではなくなる。ここでは
-//! `Stores` と `PrefetchPlan` を組み立てて、`crates/orchestrator` の
-//! [`Prefetcher`] 実装をそのまま実行する。
+//! Writing a separate implementation for benchmarking would mean measuring something other
+//! than the product code. This builds `Stores` and a `PrefetchPlan` and runs the
+//! [`Prefetcher`] implementations of `crates/orchestrator` as they are.
 
 use anyhow::{Result, bail};
 use orchestrator::domain::MapSegment;
@@ -10,15 +10,15 @@ use orchestrator::prefetch::{PrefetchPlan, PrefetchRegistry, PrefetchReport, Pre
 use orchestrator::stores::Stores;
 use std::path::{Path, PathBuf};
 
-/// ベンチ対象のバックエンド名。`auto` は「どれかを選ぶ」ものなので含めない。
+/// Names of the backends to benchmark. `auto` is left out because it "picks one of them".
 ///
-/// レジストリから引くのではなく明示するのは、ベンチ結果のキーが実行環境で
-/// 変わらないようにするため。第三者のバックエンドを測りたい場合は
-/// `--backend` で名指しする（未実装）。
+/// They are listed explicitly instead of taken from the registry so that the keys of the
+/// benchmark results do not change with the environment. To measure a third-party backend,
+/// name it with `--backend` (not implemented).
 pub const BENCHMARKED_BACKENDS: &[&str] = &["readahead", "madvise", "read"];
 
-/// 名前から prefetcher を作る。組み込みのレジストリをそのまま使うので、
-/// ベンチが測るのは製品と同じ選択経路になる。
+/// Builds a prefetcher from its name. It uses the built-in registry as is, so the benchmarks
+/// measure the same selection path as the product.
 pub fn build_prefetcher(
     backend: &str,
     concurrency: usize,
@@ -28,7 +28,7 @@ pub fn build_prefetcher(
         .map_err(Into::into)
 }
 
-/// ファイル一覧から「全部を温める」計画を作る。
+/// Builds a plan that "warms everything" from a list of files.
 #[derive(Debug)]
 pub struct Corpus {
     pub stores: Stores,
@@ -65,7 +65,8 @@ impl Corpus {
             plan: PrefetchPlan {
                 maps: ids,
                 total_bytes,
-                // 予算は使い切る前提。プランナは通さず、与えた集合をそのまま温める。
+                // The budget is assumed to be used up. The planner is bypassed and the
+                // given set is warmed as is.
                 budget_bytes: total_bytes,
                 skipped_resident: Vec::new(),
             },
@@ -80,16 +81,16 @@ impl Corpus {
     }
 }
 
-/// 実行ファイルが必要とする共有ライブラリを列挙する。
+/// Lists the shared libraries an executable needs.
 ///
-/// `ldd` の出力から `=> /path` を拾い、実行ファイル自身も加える。これは
-/// 「コールドスタートで確実に読まれるファイル集合」で、prefetch が理屈上
-/// 稼げる上限を測るのに使う。preload-ng の予測がそのうちどれだけ当てられるかは
-/// 別の指標（`bench accuracy`）が答える。
+/// Picks `=> /path` from the output of `ldd` and adds the executable itself. This is "the
+/// set of files a cold start is sure to read", used to measure the upper bound of what
+/// prefetching can gain in theory. How much of it preload-ng's prediction gets right is
+/// answered by a separate metric (`bench accuracy`).
 pub fn shared_object_closure(binary: &Path) -> Result<Vec<PathBuf>> {
     let output = std::process::Command::new("ldd").arg(binary).output()?;
     if !output.status.success() {
-        // 静的リンクのバイナリでは ldd が失敗する。その場合も本体だけは温める。
+        // ldd fails on statically linked binaries. Even then, the binary itself is warmed.
         return Ok(vec![binary.to_path_buf()]);
     }
 
@@ -105,13 +106,13 @@ pub fn shared_object_closure(binary: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// `ldd` の 1 行から絶対パスを取り出す。
+/// Extracts the absolute path from one line of `ldd` output.
 ///
-/// 拾う形:
+/// Accepted forms:
 ///   `        libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f...)`
 ///   `        /lib64/ld-linux-x86-64.so.2 (0x00007f...)`
-/// 拾わない形:
-///   `        linux-vdso.so.1 (0x00007ffd...)`   ← 実ファイルがない
+/// Rejected forms:
+///   `        linux-vdso.so.1 (0x00007ffd...)`   <- no real file
 ///   `        libfoo.so => not found`
 pub fn parse_ldd_line(line: &str) -> Option<PathBuf> {
     let line = line.trim();
@@ -121,7 +122,8 @@ pub fn parse_ldd_line(line: &str) -> Option<PathBuf> {
 
     let candidate = match line.split_once("=>") {
         Some((_, rhs)) => rhs.trim(),
-        // `=>` がない行は、動的リンカ本体のように絶対パスがそのまま並ぶ場合のみ。
+        // A line without `=>` counts only when it is a bare absolute path, as with the
+        // dynamic linker itself.
         None => line,
     };
 
@@ -130,7 +132,7 @@ pub fn parse_ldd_line(line: &str) -> Option<PathBuf> {
         return None;
     }
     if !candidate.starts_with('/') {
-        // vdso のような擬似オブジェクトはファイルとして存在しない。
+        // Pseudo-objects such as the vdso do not exist as files.
         return None;
     }
     Some(PathBuf::from(candidate))
@@ -160,7 +162,8 @@ mod tests {
 
     #[test]
     fn vdso_has_no_file_and_is_skipped() {
-        // 温めようとしても存在しない。集合に入れると residency 計算が歪む。
+        // They cannot be warmed because they do not exist. Including them would skew the
+        // residency calculation.
         assert_eq!(
             parse_ldd_line("        linux-vdso.so.1 (0x00007ffd1e5f8000)"),
             None
@@ -181,21 +184,21 @@ mod tests {
 
     #[test]
     fn closure_of_a_real_binary_includes_itself_and_libc() {
-        // /bin/sh は必ず存在し、動的リンクされている。
+        // /bin/sh always exists and is dynamically linked.
         let closure = shared_object_closure(Path::new("/bin/sh")).unwrap();
         assert!(
             closure.contains(&PathBuf::from("/bin/sh")),
-            "本体が含まれること: {closure:?}"
+            "includes the binary itself: {closure:?}"
         );
         assert!(
             closure
                 .iter()
                 .any(|p| p.to_string_lossy().contains("libc.so")),
-            "libc が含まれること: {closure:?}"
+            "includes libc: {closure:?}"
         );
         assert!(
             closure.iter().all(|p| p.is_absolute()),
-            "絶対パスだけ: {closure:?}"
+            "absolute paths only: {closure:?}"
         );
     }
 
@@ -216,7 +219,7 @@ mod tests {
 
     #[test]
     fn empty_corpus_is_an_error_not_a_silent_success() {
-        // 対象 0 件で「常駐率 100%、成功」と報告させない。
+        // Do not let zero targets be reported as "residency 100%, success".
         let dir = tempfile::tempdir().unwrap();
         let err = Corpus::from_paths(&[dir.path().join("nope")]).unwrap_err();
         assert!(format!("{err:#}").contains("no readable"), "{err:#}");
@@ -224,18 +227,18 @@ mod tests {
 
     #[test]
     fn benchmarked_backends_all_resolve() {
-        // ベンチのキーになる名前が、レジストリで実際に解決できること。
-        // 名前が変わると過去の結果と比較できなくなる。
+        // The names used as benchmark keys must actually resolve in the registry.
+        // If a name changes, results can no longer be compared with past ones.
         for name in BENCHMARKED_BACKENDS {
             let prefetcher = build_prefetcher(name, 1)
-                .unwrap_or_else(|err| panic!("{name} が解決できない: {err}"));
+                .unwrap_or_else(|err| panic!("{name} does not resolve: {err}"));
             assert_eq!(&prefetcher.name(), name);
         }
     }
 
     #[test]
     fn auto_is_not_a_benchmark_target() {
-        // `auto` は「どれかを選ぶ」ものなので、それ自体を測っても意味がない。
+        // `auto` "picks one of them", so measuring it by itself is meaningless.
         assert!(!BENCHMARKED_BACKENDS.contains(&"auto"));
     }
 }

@@ -66,14 +66,14 @@ impl Config {
         Ok(config)
     }
 
-    /// 読めてしまったが動くはずのない設定を弾く。
+    /// Rejects a config that parsed but cannot possibly work.
     ///
-    /// 構文が通ることと、デーモンがまともに動けることは別。ここで落とすのは
-    /// 「起動した瞬間に壊れている」とだけ分かる値に限定する。実行中に分かりうる
-    /// 値（ディスク残量など）はここで止めない。
+    /// Parsing is one thing; the daemon being able to run properly is another. Rejection here
+    /// is limited to values known to be "broken the moment it starts". Values that can only
+    /// be judged at run time (free disk space and so on) are not stopped here.
     pub fn validate(&self) -> Result<(), Error> {
-        // tick は 1 回まわると `cycle` ぶん寝る。0 だと休まず回り続けて
-        // CPU 1 コアを飽和させる。実際に観測されている。
+        // Each tick sleeps for `cycle` after it runs. At 0 it spins without rest and
+        // saturates one CPU core. This has actually been observed.
         if self.model.cycle < std::time::Duration::from_secs(1) {
             return Err(Error::CycleTooSmall(format!("{:?}", self.model.cycle)));
         }
@@ -134,10 +134,10 @@ mod tests {
         assert_eq!(config, loaded);
     }
 
-    /// `cycle = 0` は構文として通るが、デーモンはまともに動かない。
+    /// `cycle = 0` parses, but the daemon does not run properly with it.
     ///
-    /// tick は 1 回まわると cycle ぶん寝るだけで、0 だと休まず回り続けて
-    /// CPU 1 コアを飽和させる。実際に観測されたので、起動時に落とす。
+    /// Each tick just sleeps for `cycle` after it runs, so at 0 it spins without rest and
+    /// saturates one CPU core. This was actually observed, so it is rejected at startup.
     #[test]
     fn a_zero_cycle_is_refused_at_load_time() {
         let dir = tempdir().unwrap();
@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn a_sub_second_cycle_is_refused_too() {
-        // 1 秒未満は `model_time` を 1 tick で 1 秒も進められない。
+        // Under 1 second, a tick cannot advance `model_time` by even 1 second.
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "[model]\ncycle = 0.5\n").unwrap();
@@ -168,12 +168,12 @@ mod tests {
         assert_eq!(config.model.cycle, Duration::from_secs(1));
     }
 
-    /// `prefetch_concurrency` を省略すると **1** になる。
+    /// Omitting `prefetch_concurrency` gives **1**.
     ///
-    /// ドキュメントは以前「省略で全コア」と書いていたが、そうではない。
-    /// `System` はコンテナに `#[serde(default)]` が付いていて、欠けたフィールドは
-    /// `System::default()` から埋まる。そこでは `Some(1)`。`None`（=全コア）は
-    /// TOML からは作れず、プログラムから組み立てるときだけ reachable。
+    /// The documentation used to say "omitted means all cores", but that is not so.
+    /// The `System` container has `#[serde(default)]`, so missing fields are filled
+    /// from `System::default()`, where it is `Some(1)`. `None` (= all cores) cannot
+    /// be produced from TOML; it is reachable only when built programmatically.
     #[test]
     fn omitting_prefetch_concurrency_means_one_worker() {
         let dir = tempdir().unwrap();
@@ -196,7 +196,7 @@ mod tests {
         );
 
         std::fs::write(&path, "[system]\nprefetch_concurrency = 0\n").unwrap();
-        // 0 は「prefetch を一切しない」。
+        // 0 means "no prefetch at all".
         assert_eq!(
             Config::load(&path).unwrap().system.prefetch_concurrency,
             Some(0)
@@ -249,7 +249,11 @@ mod tests {
         assert_eq!(cfg.model.delta.memory, Duration::from_secs(3600));
 
         let defaults = Config::default();
-        assert_eq!(defaults.model.kind, ModelKind::Markov, "既定は従来どおり");
+        assert_eq!(
+            defaults.model.kind,
+            ModelKind::Markov,
+            "the default is unchanged"
+        );
         assert_eq!(
             defaults.model.delta.memory,
             Duration::from_secs(7 * 24 * 60 * 60)

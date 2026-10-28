@@ -1,9 +1,9 @@
-//! prefetch バックエンドの性能比較。
+//! Performance comparison of the prefetch backends.
 //!
-//! スループットだけで勝者を決めてはいけない。`readahead(2)` は非同期のヒントで、
-//! 発行だけなら一瞬で終わる。常駐率を併記しないと「何もしていないバックエンド」が
-//! 最速として選ばれる。`main.rs` の `auto` は現状 readahead を無条件に第一候補に
-//! しているので、その妥当性をここで検証する。
+//! Do not pick the winner by throughput alone. `readahead(2)` is an asynchronous hint, so
+//! issuing it finishes almost instantly. Without residency alongside, "a backend that does
+//! nothing" gets picked as the fastest. `auto` in `main.rs` currently makes readahead the
+//! first candidate unconditionally, so this checks whether that choice holds up.
 
 use crate::cache;
 use crate::prefetch_harness::{BENCHMARKED_BACKENDS, Corpus, build_prefetcher};
@@ -17,20 +17,20 @@ const SETTLE: Duration = Duration::from_millis(500);
 #[derive(Debug, Clone)]
 pub struct BackendMeasurement {
     pub backend: &'static str,
-    /// 発行に掛かった時間（非同期バックエンドでは読み込み完了を含まない）。
+    /// Time spent issuing (for asynchronous backends this excludes read completion).
     pub issue_secs: Summary,
-    /// 発行 + 完了待ちのあとの常駐率。
+    /// Residency after issuing plus waiting for completion.
     pub residency: Summary,
-    /// プロセスの CPU 時間（user + sys）。
+    /// Process CPU time (user + sys).
     pub cpu_secs: Summary,
-    /// 常駐したバイト数を発行時間で割った見かけのスループット。
+    /// Apparent throughput: resident bytes divided by issue time.
     pub issue_mbps: Summary,
 }
 
 impl BackendMeasurement {
-    /// この結果を `auto` の候補として信用してよいか。
+    /// Whether this result can be trusted as an `auto` candidate.
     ///
-    /// 速くても埋まっていなければ候補にしない。
+    /// However fast, a backend that does not fill the cache is not a candidate.
     pub fn trustworthy(&self) -> bool {
         self.residency.median >= 0.90
     }
@@ -86,7 +86,7 @@ pub async fn run(
     Ok(measurements)
 }
 
-/// 自プロセスの CPU 時間（user + sys）。
+/// CPU time of this process (user + sys).
 fn self_cpu_secs() -> f64 {
     use nix::sys::resource::{UsageWho, getrusage};
     match getrusage(UsageWho::RUSAGE_SELF) {
@@ -102,9 +102,10 @@ fn self_cpu_secs() -> f64 {
     }
 }
 
-/// 常駐率が信用できるものの中で、発行が最も速いバックエンド。
+/// The backend with the fastest issue among those whose residency can be trusted.
 ///
-/// 常駐率で足切りしてから速さで選ぶ。順序が逆だと「何もしていない最速」が勝つ。
+/// Filters by residency first, then picks by speed. In the reverse order "the fastest one
+/// that does nothing" wins.
 pub fn recommended(measurements: &[BackendMeasurement]) -> Option<&BackendMeasurement> {
     measurements
         .iter()
@@ -129,7 +130,7 @@ pub fn render(measurements: &[BackendMeasurement]) -> String {
             m.residency.median * 100.0,
             m.cpu_secs.median * 1000.0,
             m.issue_mbps.median,
-            // 速さだけで選ばせないための列。
+            // This column keeps the choice from being made on speed alone.
             if m.trustworthy() {
                 "yes"
             } else {
@@ -187,14 +188,18 @@ mod tests {
 
     #[test]
     fn a_fast_backend_that_does_nothing_is_not_recommended() {
-        // これが常駐率を併記する理由そのもの。発行 1ms でも中身が空なら選ばない。
+        // This is exactly why residency is shown alongside. Even a 1ms issue is not chosen
+        // if nothing got loaded.
         let measurements = [
             measurement("readahead", 0.001, 0.02),
             measurement("madvise", 0.500, 0.98),
             measurement("read", 0.900, 0.99),
         ];
         let best = recommended(&measurements).expect("madvise qualifies");
-        assert_eq!(best.backend, "madvise", "常駐率で足切りしてから速さで選ぶ");
+        assert_eq!(
+            best.backend, "madvise",
+            "filter by residency first, then pick by speed"
+        );
     }
 
     #[test]
@@ -223,7 +228,7 @@ mod tests {
     #[test]
     fn self_cpu_time_advances() {
         let before = self_cpu_secs();
-        // 少し CPU を使う。
+        // Burn a little CPU.
         let mut acc = 0u64;
         for i in 0..2_000_000u64 {
             acc = acc.wrapping_add(i);

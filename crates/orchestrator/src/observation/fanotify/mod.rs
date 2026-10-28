@@ -21,11 +21,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tracing::{info, warn};
 
-/// 初回のマウント列挙を待つ上限。
+/// Upper bound on waiting for the first mount enumeration.
 ///
-/// `try_new` がここで待つのは、列挙が終わる前にデーモンが最初の tick を回すと、
-/// マークが張られていないファイルシステム上のイベントを丸ごと取りこぼすため。
-/// 一方で procfs や FUSE の応答待ちで起動が止まるのは避けたいので上限を設ける。
+/// `try_new` waits here because if the daemon ran its first tick before enumeration finished,
+/// it would miss every event on file systems that are not marked yet. On the other hand,
+/// startup should not hang waiting for procfs or FUSE to respond, so the wait is bounded.
 const FIRST_ENUMERATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct FanotifyWatcher {
@@ -39,9 +39,10 @@ pub struct FanotifyWatcher {
 impl FanotifyWatcher {
     pub fn try_new() -> Option<Arc<Self>> {
         let fan = match Fanotify::init(
-            // FAN_UNLIMITED_QUEUE がないと既定 16384 件でキューが溢れる。溢れた分は
-            // 観測の穴になり、精度メトリクスの分母が欠ける。CAP_SYS_ADMIN が要るが、
-            // fanotify 自体が同じ権限を要するので追加の要求にはならない。
+            // Without FAN_UNLIMITED_QUEUE the queue overflows at the default 16384 events.
+            // Overflowed events become holes in the observations and the accuracy metrics lose
+            // part of their denominator. It needs CAP_SYS_ADMIN, but fanotify itself needs the
+            // same privilege, so this is no additional requirement.
             InitFlags::FAN_CLOEXEC
                 | InitFlags::FAN_CLASS_NOTIF
                 | InitFlags::FAN_NONBLOCK
@@ -55,10 +56,11 @@ impl FanotifyWatcher {
             }
         };
 
-        // マークは marker スレッドが一手に引き受ける。ここで `/` を直接マークすると、
-        // marker 側の MarkState が知らないマークが 1 つ存在することになり、アンマウント
-        // 追従の記録と実際のマーク集合がずれる。`/` を支える superblock は
-        // `select_mark_targets` の第 3 規則が無条件に拾うので、取りこぼしはない。
+        // The marker thread handles all marks. Marking `/` directly here would create one mark
+        // that the marker's MarkState does not know about, and the record kept for following
+        // unmounts would drift from the actual set of marks. The superblock backing `/` is
+        // picked up unconditionally by the third rule of `select_mark_targets`, so nothing is
+        // missed.
         let fan = Arc::new(fan);
         let buffer = Arc::new(Mutex::new(EventBuffer::default()));
         let counters = Arc::new(FanotifyCounters::default());
@@ -82,8 +84,8 @@ impl FanotifyWatcher {
             }
         };
 
-        // 最初のマークが張られるまで待つ。タイムアウトしても marker スレッドは走り
-        // 続けるので、遅れてマークが張られる分には問題ない。
+        // Wait until the first marks are placed. The marker thread keeps running even after a
+        // timeout, so marks placed late are fine.
         let marked = match ready_rx.recv_timeout(FIRST_ENUMERATE_TIMEOUT) {
             Ok(count) => count,
             Err(_) => {
@@ -96,9 +98,9 @@ impl FanotifyWatcher {
         };
 
         if marked == 0 {
-            // マークが 1 つも張れていない状態では、リーダーを起動してもイベントは
-            // 来ない。スレッドを 1 本無駄に持つより、fanotify 非対応として扱うほうが
-            // 上位（`ProcfsScanner`）の分岐が素直になる。
+            // With no marks at all, starting the reader would deliver no events. Treating this
+            // as fanotify being unsupported keeps the branching in the caller
+            // (`ProcfsScanner`) simpler than holding on to a useless thread.
             warn!("no filesystems could be marked for fanotify; disabling fanotify watcher");
             stop.store(true, Ordering::Relaxed);
             let _ = marker.join();
@@ -146,7 +148,7 @@ impl FanotifyWatcher {
         let mut events = Vec::with_capacity(buf.exes.len() + buf.maps.len());
 
         for (path, pid) in buf.exes {
-            // open を見ただけ。この exe がまだ走っているとは限らない。
+            // Only an open was seen. This exe is not necessarily still running.
             events.push(ObservationEvent::ExeSeen {
                 path,
                 pid,
@@ -169,7 +171,7 @@ impl FanotifyWatcher {
         events
     }
 
-    /// 現在のカウンタとバッファ長のスナップショット。
+    /// Snapshot of the current counters and buffer lengths.
     pub fn stats(&self) -> FanotifyStats {
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -215,10 +217,10 @@ impl Drop for FanotifyWatcher {
     }
 }
 
-/// [`FanotifyWatcher`] を情報源として見せる薄い層。
+/// Thin layer that presents [`FanotifyWatcher`] as an observation source.
 ///
-/// watcher 自体はバックグラウンドで動き続けるので、収集は溜まった分を引き取る
-/// だけ。procfs 走査のように毎回システムを歩き回るわけではない。
+/// The watcher itself keeps running in the background, so collecting only takes over what has
+/// accumulated. It does not walk the whole system each time the way a procfs scan does.
 pub struct FanotifySource {
     watcher: Arc<FanotifyWatcher>,
     emitted: u64,
@@ -232,7 +234,7 @@ impl FanotifySource {
         }
     }
 
-    /// fanotify が使える環境なら情報源を作る。使えなければ `None`。
+    /// Creates the source if fanotify is available in this environment, `None` otherwise.
     pub fn try_new() -> Option<Self> {
         FanotifyWatcher::try_new().map(Self::new)
     }
@@ -255,7 +257,8 @@ impl ObservationSource for FanotifySource {
             SourceStats {
                 name: "fanotify".to_string(),
                 events_emitted: self.emitted,
-                // キュー溢れは観測の穴。取りこぼしとして第一級で報告する。
+                // Queue overflows are holes in the observations. Report them as first-class
+                // drops.
                 events_dropped: raw.queue_overflows.saturating_add(raw.events_dropped),
                 detail: Default::default(),
             }

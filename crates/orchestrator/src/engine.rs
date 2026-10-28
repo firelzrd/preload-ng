@@ -44,13 +44,14 @@ pub struct ReloadBundle {
     pub prefetcher: Box<dyn Prefetcher + Send + Sync>,
 }
 
-/// 起動時 prune が消したものの要約。件数と、`info!` に出す例（先頭 5 件）。
+/// Summary of what the startup prune removed. The count, and examples for `info!` (the first
+/// 5).
 ///
-/// 全件は `debug!` に出してある。info レベルの journald には例だけ出し、
-/// 必要なら `-v` で全パスを追えるようにする。
+/// The full list goes to `debug!`. Only the examples go to journald at info level, and the
+/// full paths can be followed with `-v` if needed.
 ///
-/// exe は数えない。[`PreloadEngine::prune_missing`] は map しか消さないため、
-/// 記録すべき exe は常に 0 になる。
+/// Exes are not counted. [`PreloadEngine::prune_missing`] only removes maps, so the exes to
+/// record would always be 0.
 struct StartupPrune {
     maps: usize,
     example_maps: Vec<Arc<Path>>,
@@ -68,24 +69,25 @@ pub enum ControlEvent {
     SaveNow,
 }
 
-/// サイクルを回す途中で起きた一時的な失敗の累計。
+/// Cumulative transient failures that occurred while running cycles.
 ///
-/// デーモンは 1 サイクルの失敗で終わらせてはいけない。観測の 1 回分の読み取り
-/// 失敗や保存の 1 回の I/O エラーは、次のサイクルでは直っていることのほうが多い。
-/// 何より prefetch が止まるほうが利用者に痛い。だから落とさずに数える。
+/// The daemon must not end because one cycle failed. A read failure in one round of
+/// observation or one I/O error while saving is more often than not fixed by the next cycle.
+/// Above all, prefetch stopping hurts users more. So failures are counted, not fatal.
 ///
-/// 数えるだけだと「いつから壊れているか」が分からないのでログにも出す。連続失敗の
-/// 1 回目は `error!`、そのあとは 100 回に 1 回 `error!`、他は `debug!` に落とす。
-/// 毎サイクル `error!` を出すと、他のエラーが埋もれる。
+/// Counting alone does not tell "since when it has been broken", so they are logged too. The
+/// first of a run of consecutive failures is `error!`, after that one in 100 is `error!`, and
+/// the rest drop to `debug!`. Logging `error!` every cycle would bury other errors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeFailures {
-    /// `tick` の途中で失敗した累計。
+    /// Cumulative failures partway through a `tick`.
     pub ticks: u64,
-    /// 状態の保存に失敗した累計（自動保存・手動保存・終了時保存を合わせて）。
+    /// Cumulative failures to save the state (autosave, manual save and save on exit
+    /// combined).
     pub saves: u64,
-    /// 制御要求の処理に失敗した累計。
+    /// Cumulative failures to handle a control request.
     pub controls: u64,
-    /// 失敗が続いている tick の数。成功時に 0 に戻る。
+    /// The number of ticks that have kept failing. Reset to 0 on success.
     pub consecutive_ticks: u64,
 }
 
@@ -105,16 +107,17 @@ pub struct PreloadEngine {
     scan_id: u64,
     last_save: Instant,
     started_at: Instant,
-    /// 最新のスナップショットを配る。`watch` を選ぶのは、消費者が最新値だけを
-    /// 必要とし、遅い消費者がエンジンを詰まらせてはいけないため。購読者が
-    /// 0 人でも送信は成功するので、TUI を使わない通常運転に費用がかからない。
+    /// Distributes the latest snapshot. `watch` is chosen because consumers only need the
+    /// latest value and a slow consumer must not stall the engine. Sending succeeds even
+    /// with 0 subscribers, so normal operation without the TUI costs nothing.
     status_tx: watch::Sender<StatusSnapshot>,
     accuracy: AccuracyTracker,
-    /// 「もう載っている」と分かったマップの記憶。毎 tick の再確認を省くため。
+    /// Memory of maps known to be "already resident". Saves rechecking them every tick.
     residency: ResidencyCache,
-    /// 直前の tick で計画が丸ごと失敗していたか。状態の変わり目だけ報告するため。
+    /// Whether the whole plan failed in the previous tick. So that only state changes are
+    /// reported.
     prefetch_all_failed: bool,
-    /// サイクルの途中で起きた一時的な失敗の累計。[`RuntimeFailures`] を参照。
+    /// Cumulative transient failures that occurred during cycles. See [`RuntimeFailures`].
     failures: RuntimeFailures,
 }
 
@@ -140,8 +143,8 @@ impl PreloadEngine {
     pub async fn load(config: Config, mut services: Services) -> Result<Self, Error> {
         let snapshot = services.repo.load().await?;
         let mut state = snapshot.state;
-        // モデルの状態は観測の記帳と別に扱う。名前と版が今のモデルと合わなければ
-        // モデル自身が捨てる。
+        // The model state is handled separately from the observation ledger. If the name and
+        // version do not match the current model, the model itself discards it.
         let model_state = std::mem::take(&mut state.model);
         let mut stores = Self::stores_from_snapshot(state, config.model.active_window.as_secs())?;
 
@@ -162,8 +165,9 @@ impl PreloadEngine {
             );
         }
 
-        // 存在チェックによる prune。プレフィックスの purge が「設定で禁じたもの」を
-        // 消すだけで、ディスク上の実在を一切見ないのは承知の上で、こちらは逆をやる。
+        // Prune by existence check. The prefix purge only removes "what the configuration
+        // forbids" and never looks at whether things exist on disk, deliberately; this does
+        // the opposite.
         let pruned = Self::prune_missing(&mut stores);
         if !pruned.is_empty() {
             info!(
@@ -173,8 +177,8 @@ impl PreloadEngine {
             );
         }
 
-        // exe の集合が確定してから復元する。モデルの行はパスで exe を指すので、
-        // 引き当てられない行はここで落ちる。
+        // Restore once the set of exes is settled. Model rows refer to exes by path, so rows
+        // that cannot be resolved are dropped here.
         services.model.load_state(model_state, &stores);
 
         Ok(Self {
@@ -192,18 +196,19 @@ impl PreloadEngine {
         })
     }
 
-    /// `fs::metadata` が **ENOENT / ENOTDIR** を返したときだけ true。
+    /// True only when `fs::metadata` returns **ENOENT / ENOTDIR**.
     ///
-    /// `Path::exists()` は EACCES・ESTALE・ETIMEDOUT でも false を返す。パーミッションが
-    /// 無くて stat できないだけの実在パス（cifs の `/nas`、autofs、後から mount される
-    /// 外付け）を記帳から落とすと、その起動で学習ごと失う。エラー kind を見て
-    /// **本当に無いと分かったものだけ**消す。`tick` 内の ENOENT purge は
-    /// `Path::exists()` を使っているが、あれは prefetch の計画に載った map だけの
-    /// 話なので、ここで同じ実装を踏襲しない。
+    /// `Path::exists()` also returns false for EACCES, ESTALE and ETIMEDOUT. Dropping from the
+    /// ledger a path that exists but merely cannot be stat'ed for lack of permission (`/nas`
+    /// on cifs, autofs, external drives mounted later) loses its learned state along with it
+    /// on that startup. The error kind is checked, and **only what is known to really be
+    /// gone** is removed. The ENOENT purge in `tick` uses `Path::exists()`, but that only
+    /// concerns maps in the prefetch plan, so the same implementation is not followed here.
     fn gone_from_disk(path: &Path) -> bool {
         match std::fs::metadata(path) {
             Ok(_) => false,
-            // ENOTDIR は経路の途中がディレクトリではなかった場合。やはり使えない。
+            // ENOTDIR is when a component along the path was not a directory. Unusable all
+            // the same.
             Err(err) => matches!(
                 err.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
@@ -211,56 +216,65 @@ impl PreloadEngine {
         }
     }
 
-    /// 起動時に、ディスクから消えた **map だけ**を記帳から外す。
+    /// At startup, remove from the ledger **only the maps** that have disappeared from disk.
     ///
-    /// 実行中の掃除（`tick` の ENOENT purge）は **prefetch の計画に載った map だけ**が
-    /// 対象で、計画はメモリ予算が律速でスコア上位が先に並ぶ。ステールなパスはスコア
-    /// 最下位に固まるため計画に載らず、ENOENT を観測する機会そのものが無く、
-    /// retention（既定 30 モデル日）も発動しない。実測で maps 74189 行のうち 9100 行
-    /// （12.3%）が実体のないパスとして残り、4.5 時間で 544 件中 6 件しか減らなかった。
-    /// 残った行は保存のたびに全 DELETE + 全 INSERT（`SqliteRepository::save_snapshot`）で
-    /// 104 MB の DB を書き直させ続ける。
+    /// The cleanup while running (the ENOENT purge in `tick`) only covers **maps in the
+    /// prefetch plan**, and the plan is limited by the memory budget with the top scores
+    /// first. Stale paths cluster at the very bottom of the scores, so they never get into
+    /// the plan, never even get a chance to be observed as ENOENT, and retention (30 model
+    /// days by default) does not kick in either. Measured: of 74189 rows in maps, 9100
+    /// (12.3%) remained as paths with nothing behind them, and in 4.5 hours only 6 of 544
+    /// went away. The remaining rows keep forcing every save, with its DELETE-everything +
+    /// INSERT-everything (`SqliteRepository::save_snapshot`), to rewrite a 104 MB DB.
     ///
-    /// **flatpak の名前空間パス（`/app/*` など）を消すことがこの修正の目的。**
-    /// `/app/discord/Discord` は host 上に存在しないが flatpak 内プロセスの
-    /// `/proc/<pid>/maps` に載る（procfs は `(deleted)` を除外するが名前空間パスは
-    /// 除外しない）。デーモンは毎 tick 観測するのに stat は ENOENT、という
-    /// 「永久 ENOENT クラス」で、実測 135 件（`~/.var/app/*` 109 件、flatpak runtime
-    /// 30 件）が残っていた。map を消して学習の損得は無い。`exe_maps` は辺が張られた
-    /// 事実だけで、重みも時刻も持たない。しかも `/app/*` は host 名前空間から
-    /// `File::open` できない（`prefetch::executor::open_for_prefetch` は host 側で
-    /// 開く）ので、候補に残っても prefetch は 1 バイトも読めない。
+    /// **Removing flatpak namespace paths (`/app/*` and so on) is the purpose of this fix.**
+    /// `/app/discord/Discord` does not exist on the host but appears in
+    /// `/proc/<pid>/maps` of processes inside the flatpak (procfs excludes `(deleted)` but
+    /// not namespace paths). It is the "permanent ENOENT class": the daemon observes it every
+    /// tick yet stat gives ENOENT, and 135 were measured to remain (109 under
+    /// `~/.var/app/*`, 30 from flatpak runtimes). Removing the map costs nothing in learning.
+    /// `exe_maps` only records the fact that an edge exists, with neither weight nor time.
+    /// On top of that, `/app/*` cannot be `File::open`ed from the host namespace
+    /// (`prefetch::executor::open_for_prefetch` opens on the host side), so even if it stays
+    /// a candidate, prefetch cannot read a single byte of it.
     ///
-    /// ## exe は prune しない
+    /// ## Exes are not pruned
     ///
-    /// 以前は exe も消していたが、これは学習を捨ててゴースト辺を作るだけだった。
+    /// Exes used to be removed too, but that only threw away learning and created ghost
+    /// edges.
     ///
-    /// - モデルの状態は exe を **パス 2 本**で指す（`MarkovModel::snapshot` の
-    ///   `keys`）。exe を記帳から落とすと、その exe を指す辺は次回起動の
-    ///   `MarkovModel::restore` で `unknown_exes` として行ごと捨てられる。
-    /// - 消える exe の大半は flatpak 名前空間で、**次の tick でそのまま復活する**。
-    ///   実測で flatpak 系 exe 7 件を毎起動で消し、6 件が最初の tick で再観測された。
-    ///   削除 → 再学習の無駄な往復で、恒久寄与は 3 頂点ぶんしかなかった。
-    /// - 活動集合 `Stores::active` は `stores_from_snapshot` が `last_seen_time` から
-    ///   `load` の中で組み直すので、prune より先に作られる。prune で exe を落とすと
-    ///   `active` に残った ExeId が引けなくなり、`MarkovModel::learn` は活動中の全ペアに
-    ///   `ensure_edge` するので、実体のない exe を端に持つ辺が C(n, 2) で増える。
-    ///   実測: 9 exe を削除した起動で status の model_entries = 117,370 = C(485,2)、
-    ///   永続化は 113,050 = C(476,2)（`snapshot` が引けない辺を落とす）。差 4,320 本。
+    /// - Model state refers to exes by **two paths** (`keys` in `MarkovModel::snapshot`).
+    ///   Dropping an exe from the ledger makes the edges referring to it be discarded row
+    ///   by row as `unknown_exes` by `MarkovModel::restore` on the next startup.
+    /// - Most of the removed exes are in flatpak namespaces and **come straight back on the
+    ///   next tick**. Measured: 7 flatpak exes were removed on every startup, and 6 were
+    ///   observed again on the first tick. A wasted round trip of delete -> relearn, whose
+    ///   lasting contribution was only 3 vertices.
+    /// - The active set `Stores::active` is rebuilt from `last_seen_time` by
+    ///   `stores_from_snapshot` inside `load`, so it is built before the prune. Dropping exes
+    ///   in the prune leaves ExeIds in `active` that can no longer be looked up, and
+    ///   `MarkovModel::learn` calls `ensure_edge` on every active pair, so edges with a
+    ///   nonexistent exe at one end grow as C(n, 2). Measured: on a startup that removed 9
+    ///   exes, status showed model_entries = 117,370 = C(485,2), while what was persisted was
+    ///   113,050 = C(476,2) (`snapshot` drops edges it cannot look up). A difference of
+    ///   4,320 edges.
     ///
-    /// exe を残せば `active ⊆ exes` が保たれ、ゴースト辺は生じない。exe を外す経路は
-    /// `Stores::forget_stale`（活動集合の exe を明示的に避ける）だけになる。
+    /// Keeping exes preserves `active ⊆ exes`, and no ghost edges arise. The only path that
+    /// removes exes becomes `Stores::forget_stale` (which explicitly avoids exes in the active
+    /// set).
     ///
-    /// 参照ゼロになった map はここでは消さない — 毎 tick の `Stores::forget_stale` が
-    /// 「参照が無い map は時刻に関係なく」外すので、そこが仕事場として正しい。
+    /// Maps left with zero references are not removed here: `Stores::forget_stale` every
+    /// tick removes "maps with no references regardless of time", so that is the right place
+    /// for the job.
     ///
-    /// 安全側への寄せ方として「prune 前に一度 save する」は採らなかった。save は
-    /// 全 DELETE + 全 INSERT（実測 104 MB）を起動のたびに足すだけで**戻し先にならない**
-    /// （次の autosave が同じファイルを上書く）。prune は `load` の中 = 最初の保存
-    /// より前でしか起きないので、起動途中で死ねば DB は無傷のまま残る。代わりに
-    /// **消したものをログに残す**: 件数と例を `info!`（既定の journald に出る）、
-    /// 全件を `debug!`。誤 prune の疑い（起動時にまだ mount が上がっていない等）は
-    /// journald を読めば追跡できる。
+    /// "Save once before pruning" was not adopted as a way to err on the safe side. A save
+    /// only adds a DELETE-everything + INSERT-everything (104 MB measured) to every startup
+    /// and **is not something to roll back to** (the next autosave overwrites the same file).
+    /// The prune only happens inside `load`, i.e. before the first save, so if the process
+    /// dies partway through startup the DB is left intact. Instead, **what was removed is
+    /// logged**: the count and examples at `info!` (shown in the default journald), the full
+    /// list at `debug!`. A suspected wrong prune (a mount not yet up at startup, and so on)
+    /// can be traced by reading journald.
     fn prune_missing(stores: &mut Stores) -> StartupPrune {
         let dead_maps: Vec<_> = stores
             .maps
@@ -290,11 +304,12 @@ impl PreloadEngine {
         let tick_started = Instant::now();
         let mut timings = TickTimings::default();
 
-        // `doscan` はここでは見ない。どの情報源を使うかは Scanner の組み立て時に
-        // 決まっており、`doscan = false` は「procfs を情報源に入れない」を意味する。
-        // ここで観測ごと飛ばすと、fanotify が動いていてもイベントが捨てられ、
-        // 「procfs は使わず open 監視だけ」という構成が成立しなくなる。
-        // 情報源が 1 つも無ければ観測は枠だけになり、以降の段は自然に何もしない。
+        // `doscan` is not checked here. Which sources are used is decided when the Scanner
+        // is built, and `doscan = false` means "do not include procfs as a source". Skipping
+        // observation altogether here would throw away events even while fanotify is
+        // running, and a setup of "no procfs, only open monitoring" would not work. With no
+        // sources at all, observation is just the frame and the later stages naturally do
+        // nothing.
         let stage = Instant::now();
         let observation = self.services.scanner.scan(now, self.scan_id)?;
         timings.scan = stage.elapsed();
@@ -304,12 +319,13 @@ impl PreloadEngine {
             _ => None,
         });
 
-        // 実際に open されたファイルだけを精度計測に渡す。procfs 由来の MapSeen は
-        // 「今マップされている」であって「今開かれた」ではないので、これを的中に
-        // 数えると既に走っているプロセスのマップで precision が水増しされる。
+        // Only files that were actually opened are passed to accuracy measurement. A
+        // procfs-derived MapSeen means "mapped now", not "opened now", so counting it as a
+        // hit inflates precision with maps of processes that are already running.
         self.record_observed_opens(&observation);
 
-        // 観測が枠だけなら更新も空になるので、ここでも `doscan` は見ない。
+        // If observation is just the frame, the update is empty too, so `doscan` is not
+        // checked here either.
         let stage = Instant::now();
         let model_delta = self.services.updater.apply(
             &mut self.stores,
@@ -325,17 +341,18 @@ impl PreloadEngine {
             cycle: self.config.model.cycle,
         };
 
-        // 学習は `dopredict` で止めない。prefetch を切っている間もモデルを冷やすと、
-        // 再開したときのモデルが観測の空白を挟んだものになる。
+        // Learning is not stopped by `dopredict`. Letting the model go cold while prefetch is
+        // off would leave the model, on resume, with a gap in its observations.
         let stage = Instant::now();
         self.services.model.learn(model_ctx);
         timings.learn = stage.elapsed();
 
-        // 予算が 0 なら、スコアがどうであれ計画は空になる。そこで推論を回すと、
-        // 全 map のスコアを出して捨てるだけになる（600 万 map で 1 tick 1.5 s）。
-        // しかも予算が 0 になるのはメモリが逼迫したときで、大きな表を作るのが
-        // いちばん迷惑な瞬間でもある。学習は上で済んでいるので、モデルは何も
-        // 失わない。memstat が取れなかった tick も計画は空なので同じく省く。
+        // With a budget of 0 the plan is empty whatever the scores. Running inference then
+        // would only score every map and throw the result away (1.5 s per tick with 6 million
+        // maps). Moreover the budget becomes 0 when memory is tight, which is also the worst
+        // moment to build a large table. Learning is already done above, so the model loses
+        // nothing. A tick where memstat could not be read also has an empty plan, so it is
+        // skipped likewise.
         let room = self.config.system.dopredict
             && memstat.is_some_and(|mem| self.services.planner.budget_bytes(&mem) > 0);
 
@@ -347,8 +364,8 @@ impl PreloadEngine {
         };
         timings.predict = stage.elapsed();
 
-        // 追い出しはメモリ逼迫でしか起きない。利用可能量が目に見えて減っていたら
-        // 常駐の記憶を捨て、温め直しの機会を逃さないようにする。
+        // Eviction only happens under memory pressure. If available memory has visibly
+        // dropped, discard the residency memory so as not to miss a chance to rewarm.
         if let Some(mem) = memstat
             && self
                 .residency
@@ -374,10 +391,10 @@ impl PreloadEngine {
         let prefetch = self.services.prefetcher.execute(&plan, &self.stores).await;
         timings.prefetch = stage.elapsed();
 
-        // 計画が丸ごと失敗するのは設定や権限の問題で、1 件ずつの `debug!` では
-        // 気づけない。`O_NOATIME` が非 root で全ファイルを弾いていたとき、
-        // 計画は毎 tick 立つのに 1 バイトも温まらず、その事実がどこにも
-        // 出ていなかった。状態が変わったときだけ言う（毎 tick は雑音）。
+        // The whole plan failing is a configuration or permission problem, which per-item
+        // `debug!` lines do not make noticeable. When `O_NOATIME` rejected every file as
+        // non-root, a plan was made every tick yet not a byte was warmed, and that fact
+        // appeared nowhere. Say it only when the state changes (every tick would be noise).
         let all_failed = !plan.maps.is_empty() && prefetch.failures.len() == plan.maps.len();
         if all_failed != self.prefetch_all_failed {
             self.prefetch_all_failed = all_failed;
@@ -392,9 +409,10 @@ impl PreloadEngine {
             }
         }
 
-        // 精度の記録は prefetch の後。失敗したパスを除くには結果が要る。温められ
-        // なかったファイルを分母に残すと、権限のないファイルが計画に居座るだけで
-        // precision が下がり続け、予測の質と読み取りの失敗が混ざる。
+        // Accuracy is recorded after prefetch. The results are needed to exclude failed
+        // paths. Leaving files that could not be warmed in the denominator would keep
+        // lowering precision just because files without permission sit in the plan, mixing
+        // read failures with prediction quality.
         self.residency
             .record_resident(self.scan_id, prefetch.fully_resident.iter().copied());
         self.residency.prune(self.scan_id);
@@ -407,8 +425,8 @@ impl PreloadEngine {
         self.accuracy.record_prefetch(
             self.scan_id,
             planned_records(&plan, &self.stores, &prefetch),
-            // 常駐と分かって計画から外したものも渡す。温めなかったが、開かれた
-            // ときキャッシュに載っていたのは確かなので、取りこぼしではない。
+            // Also pass what was dropped from the plan as known resident. It was not warmed,
+            // but it certainly was in the cache when opened, so it is not a miss.
             resident_paths(&plan, &self.stores),
             &failed,
             self.services.prefetcher.performs_io(),
@@ -453,7 +471,8 @@ impl PreloadEngine {
         })
     }
 
-    /// 観測イベントから「実際に open されたファイル」を取り出し、精度計測へ渡す。
+    /// Extract "files that were actually opened" from the observation events and pass them
+    /// to accuracy measurement.
     fn record_observed_opens(&mut self, observation: &[ObservationEvent]) {
         let mut opens = Vec::new();
         let mut saw_file_open = false;
@@ -466,9 +485,9 @@ impl PreloadEngine {
                 continue;
             }
             saw_file_open = true;
-            // 適格性の判定は AdmissionPolicy に委ねる。recall の分母から
-            // そもそも prefetch 対象外のパスを除くのが目的（ADR-0001 のとおり、
-            // フィルタの権威はここではなく AdmissionPolicy にある）。
+            // Eligibility is left to AdmissionPolicy. The aim is to exclude from the recall
+            // denominator paths that are not prefetch targets in the first place (as in
+            // ADR-0001, the authority on filtering is AdmissionPolicy, not this code).
             let eligible = self.services.admission.allow_map(&map.path);
             opens.push(crate::metrics::ObservedOpen {
                 path: map.path.clone(),
@@ -477,10 +496,10 @@ impl PreloadEngine {
             });
         }
 
-        // fanotify が動いていれば、通常はどこかの tick で必ず何らかの open を拾う。
-        // 一度でも拾えたら計測可能とみなす。拾えない環境（CAP_SYS_ADMIN なし）では
-        // available が false のままになり、消費側は「精度 0%」ではなく
-        // 「測定不能」と表示できる。
+        // If fanotify is running, some tick normally picks up some open. Once anything has
+        // been picked up, measurement is considered possible. Where nothing can be picked up
+        // (no CAP_SYS_ADMIN), available stays false, and consumers can show "not measurable"
+        // instead of "0% accuracy".
         if saw_file_open {
             self.accuracy.set_available(true);
         }
@@ -521,49 +540,54 @@ impl PreloadEngine {
             unlearned_opens: model_delta.unlearned_opens,
             top_n: DEFAULT_TOP_N,
         });
-        // 組み立て自身の時間も載せる。計測の外に置くと、ここが重くなっても
-        // どこにも出ない（実際に 1 周期 17 秒かかっていて見えなかった）。
+        // Include the time of the assembly itself. Left outside the measurement, it would
+        // show up nowhere even if it got heavy (one cycle actually took 17 seconds and it was
+        // not visible).
         let status = started.elapsed();
         snapshot.timings.status = status;
         snapshot.timings.total += status;
 
-        // 購読者がいなくてもエラーにはしない。TUI を使わない運転が通常。
+        // Not an error even with no subscribers. Running without the TUI is the norm.
         let _ = self.status_tx.send(snapshot);
     }
 
-    /// 最新の [`StatusSnapshot`] を購読する。
+    /// Subscribe to the latest [`StatusSnapshot`].
     ///
-    /// TUI と status ソケットの両方がこれを使う。どちらも「最新の状態」だけを
-    /// 必要とするので、途中の値を取りこぼしても支障はない。
+    /// Both the TUI and the status socket use this. Both only need "the latest state", so
+    /// missing intermediate values does no harm.
     pub fn status_rx(&self) -> watch::Receiver<StatusSnapshot> {
         self.status_tx.subscribe()
     }
 
     /// Run ticks until the cancellation token is triggered. Handles autosave.
     ///
-    /// # 一時的な失敗でデーモンを終わらせない
+    /// # Transient failures do not end the daemon
     ///
-    /// tick の中身は観測・記帳・学習・予測・温めと、外部に触る段が多い。1 段でも
-    /// `?` で抜けてプロセスごと落ちていたのでは、温められているはずのものが
-    /// 次回起動まで冷えたままになる。だからここでは失敗を **数えて** 継続する。
+    /// A tick has many stages that touch the outside world: observation, accounting,
+    /// learning, prediction, warming. If any one stage bailed out with `?` and took the
+    /// process down, what should be warm would stay cold until the next start. So failures
+    /// are **counted** here, and the loop carries on.
     ///
-    /// 致命的なもの（設定不正・DB を開けない・プレフィックス指定の矛盾）は
-    /// 起動時にだけ分かる類のもので、`PreloadEngine::load` と `cli` の起動経路が
-    /// 既にエラーにして落ちる。このループまで来た失敗は、次のサイクルでは直って
-    /// いる一時的なものと扱う。それが成り立たない場合（DB が恒久的に書けない等）は
-    /// 保存だけが効かない状態で動き続けるが、prefetch は動くのでデーモンを
-    /// 止めるより損害が小さい。
+    /// Fatal problems (invalid configuration, a DB that cannot be opened, contradictory
+    /// prefix settings) are the kind only found at startup, and the startup paths in
+    /// `PreloadEngine::load` and `cli` already fail with an error. Failures that reach this
+    /// loop are treated as transient ones that the next cycle will have fixed. Where that
+    /// does not hold (the DB is permanently unwritable, etc.), the daemon keeps running with
+    /// only saving broken, but prefetch works, so the damage is smaller than stopping the
+    /// daemon.
     ///
-    /// 失敗しても「サイクルは消費した」ことにする。`did_tick` を立てないと次 tick
-    /// までの sleep が飛んで、直らない失敗が CPU を 1 コア飽和させる熱ループに
-    /// なる（`model.cycle = 0` のとき実際に起きた形と同じ）。
+    /// Even on failure "the cycle was consumed". Without setting `did_tick`, the sleep until
+    /// the next tick would be skipped and an unfixable failure would become a hot loop
+    /// saturating one CPU core (the same shape that actually happened with
+    /// `model.cycle = 0`).
     pub async fn run_until(
         &mut self,
         cancel: CancellationToken,
         mut control_rx: mpsc::UnboundedReceiver<ControlEvent>,
     ) -> Result<(), Error> {
-        // 終了理由。`'daemon` を抜けた場所が「キャンセルされた場所」であることを
-        // 値で伝える（`shutdown` フラグだと初期値を読まない、と怒られる形になる）。
+        // The reason for exiting. The value conveys that the place `'daemon` was left is
+        // "where it was cancelled" (a `shutdown` flag would get the complaint that its
+        // initial value is never read).
         let shutdown = 'daemon: loop {
             let tick_start = self.services.clock.now();
             let mut did_tick = false;
@@ -583,7 +607,7 @@ impl PreloadEngine {
                             Self::log_failure("tick", self.failures.consecutive_ticks, &err);
                         }
                     }
-                    // 成功でも失敗でも、この反復は 1 サイクルを消費した。
+                    // Success or failure, this iteration consumed one cycle.
                     did_tick = true;
                 }
             }
@@ -597,8 +621,8 @@ impl PreloadEngine {
             if autosave.as_secs() > 0 {
                 let elapsed = self.last_save.elapsed();
                 if elapsed >= autosave && self.try_save("autosave").await {
-                    // 失敗時に `last_save` を進めない = 次サイクルでやり直す。
-                    // 進めると、直らない間に保存が黙って止まる。
+                    // On failure `last_save` is not advanced = retry next cycle.
+                    // Advancing it would silently stop saving while the failure persists.
                     self.last_save = Instant::now();
                 }
             }
@@ -607,12 +631,13 @@ impl PreloadEngine {
                 continue;
             }
 
-            // 次 tick までのあいだも制御要求を受け付ける。
+            // Accept control requests in the time until the next tick too.
             //
-            // ここは以前 `sleep` だけを見ていた。だから再読込（SIGHUP）も状態保存
-            // （SIGUSR2）も、次の tick が始まるまで最大 1 cycle（既定 20 秒）届かない。
-            // `systemctl reload preload-ng` を叩いても当分何も起きない、という見え方
-            // になる。寝ている時間を「残り時間」に分解して、その都度選び直す。
+            // This used to watch only `sleep`. So neither a reload (SIGHUP) nor a state save
+            // (SIGUSR2) got through until the next tick started, up to 1 cycle (20 seconds by
+            // default). Running `systemctl reload preload-ng` looked like nothing happened for
+            // a while. The sleep is broken down into "time remaining" and the select is redone
+            // each time.
             loop {
                 let elapsed = tick_start.elapsed();
                 if elapsed >= self.config.model.cycle {
@@ -640,10 +665,10 @@ impl PreloadEngine {
         Ok(())
     }
 
-    /// 制御要求を 1 件処理する。
+    /// Handle one control request.
     ///
-    /// 失敗は数えてログに出すだけで、ループを終わらせない。要求が効かなかった
-    /// だけでデーモンが死ぬのは、いちばん痛い形になる。
+    /// Failures are only counted and logged; they do not end the loop. The daemon dying just
+    /// because a request did not take effect would be the most painful outcome.
     async fn handle_control_event(&mut self, event: ControlEvent) {
         if let Err(err) = self.handle_control(event).await {
             self.failures.controls += 1;
@@ -653,17 +678,17 @@ impl PreloadEngine {
 
     /// Persist current state via the configured repository.
     ///
-    /// `&mut self` を取るのは、共有参照だと await をまたいだ借用のせいで
-    /// `PreloadEngine: Sync` が要求されるため。エンジンは排他所有なので
-    /// `&mut` に費用は無く、`Sync` を要求すると、パイプの受信端を持つ
-    /// プロセス外の予測器が入らなくなる（`Receiver` は `Sync` でない）。
+    /// It takes `&mut self` because with a shared reference, the borrow across the await
+    /// would require `PreloadEngine: Sync`. The engine is exclusively owned, so `&mut` costs
+    /// nothing, and requiring `Sync` would rule out out-of-process predictors that hold the
+    /// receiving end of a pipe (`Receiver` is not `Sync`).
     pub async fn save(&mut self) -> Result<(), Error> {
         let snapshot = Self::build_snapshot(&self.stores, self.services.model.as_ref());
         self.services.repo.save(&snapshot).await
     }
 
-    /// 保存して、失敗を数えてログに出す。[`run_until`](Self::run_until) は
-    /// 保存の失敗で終わらないので、成否だけを返す。
+    /// Save, and count and log a failure. [`run_until`](Self::run_until) does not end on a
+    /// save failure, so only success or failure is returned.
     async fn try_save(&mut self, reason: &str) -> bool {
         match self.save().await {
             Ok(()) => true,
@@ -675,10 +700,10 @@ impl PreloadEngine {
         }
     }
 
-    /// 一時的な失敗をログに出す。
+    /// Log a transient failure.
     ///
-    /// 1 回目と 100 回ごとに `error!`、そのあいだは `debug!`。毎サイクル `error!` を
-    /// 出すと、同じ原因の繰り返しでログが埋まって他のエラーが見えなくなる。
+    /// `error!` the first time and every 100th time, `debug!` in between. Logging `error!`
+    /// every cycle would flood the log with repeats of the same cause and hide other errors.
     fn log_failure(what: &str, count: u64, err: &Error) {
         if count == 1 || count.is_multiple_of(100) {
             error!(
@@ -692,7 +717,7 @@ impl PreloadEngine {
         }
     }
 
-    /// 一時的な失敗の累計。`dump-status` とテストから見る。
+    /// Cumulative transient failures. Read by `dump-status` and by tests.
     pub fn failures(&self) -> RuntimeFailures {
         self.failures
     }
@@ -712,8 +737,8 @@ impl PreloadEngine {
                 self.dump_status();
             }
             ControlEvent::SaveNow => {
-                // 失敗を `run_until` まで返す。ここでは落とさないが、失敗した
-                // 事実を呼び出し側（数えてログに出す）に渡す。
+                // Return the failure up to `run_until`. It is not fatal here, but the fact
+                // that it failed is passed to the caller (which counts and logs it).
                 self.save().await?;
                 self.last_save = Instant::now();
                 info!("state saved");
@@ -722,10 +747,11 @@ impl PreloadEngine {
         Ok(())
     }
 
-    /// 再読み込みで入ってきたサービス群を差し替える。
+    /// Swap in the services that came in with a reload.
     ///
-    /// 設定・受け入れ・学習・計画・prefetch は状態を持たないのでそのまま差し替える。
-    /// モデルだけ別扱いで、**覚えていたものを移してから**差し替える。下記参照。
+    /// Configuration, admission, learning, planning and prefetch hold no state, so they are
+    /// swapped as is. Only the model is treated differently: it is swapped **after what it
+    /// had learned is carried over**. See below.
     fn apply_reload(&mut self, mut bundle: ReloadBundle) {
         if bundle.config.persistence.state_path != self.config.persistence.state_path {
             warn!(
@@ -737,34 +763,34 @@ impl PreloadEngine {
         }
 
         if bundle.config.system.residency_ttl_cycles != self.config.system.residency_ttl_cycles {
-            // 期限が変わったら記憶を作り直す。古い期限で入れた項目を新しい期限で
-            // 判定すると、意図より長く（または短く）信じることになる。
+            // If the expiry changed, rebuild the memory. Judging entries added under the old
+            // expiry by the new one would trust them longer (or shorter) than intended.
             self.residency = ResidencyCache::new(bundle.config.system.residency_ttl_cycles);
         }
 
-        // 学習状態を新しいモデルへ引き継ぐ。
+        // Carry the learned state over to the new model.
         //
-        // `build_reload_bundle` が組み立てるモデルは常に**空**である。だからここで
-        // 素直に差し替えると、そのあとの最初の保存で `model_state` が 0 行になる。
-        // 観測の記帳は `self.stores` が持っているため `exes` / `maps` / `exe_maps` は
-        // 無傷で、学習した辺だけが静かに消える。起動時 (`PreloadEngine::load`) がやる
-        // `load_state` をリロードがやっていない、という非対称が原因だった。
-        // SIGHUP 1 回が学習を全部捨てる。
+        // The model built by `build_reload_bundle` is always **empty**. So swapping it in
+        // naively here would leave `model_state` with 0 rows on the first save after that.
+        // The observation ledger is held by `self.stores`, so `exes` / `maps` / `exe_maps`
+        // are intact, and only the learned edges quietly disappear. The cause was an
+        // asymmetry: the reload did not do the `load_state` that startup
+        // (`PreloadEngine::load`) does. One SIGHUP threw away all learning.
         //
-        // 順序が肝心で、読み込みは**差し替え前**にやる。`load_state` は成否を返さないので、
-        // 差し替えたあとでは失敗を判定しても旧モデルへ戻せない。旧モデルを戻せるうちに
-        // 確かめる。
+        // Order is crucial: loading is done **before the swap**. `load_state` does not report
+        // success or failure, so after the swap, even if a failure is detected, the old model
+        // cannot be put back. Check while the old model can still be put back.
         let learned = self.services.model.save_state(&self.stores);
         let handed = learned.rows.len();
         let previous_name = self.services.model.name().to_string();
         bundle.model.load_state(learned, &self.stores);
 
-        // 同じ `Stores` を渡して書き戻させ、受け取った行数を比べる。渡したものが
-        // 返ってこないなら、このモデルは状態を復元できない。
+        // Pass the same `Stores`, have it write back, and compare the number of rows
+        // received. If what was passed does not come back, this model cannot restore state.
         //
-        // 名前が違う場合は意図的なモデルの乗り換えで、行数が減るのは期待側である。
-        // 新しいモデルは自分の退避先として同じ行を受け取っているので、旧モデルを
-        // 引き継ぐのは「同じモデルなのに復元できなかった」場合だけに絞る。
+        // A different name is a deliberate switch of models, and fewer rows are expected.
+        // The new model has received the same rows as its own stash, so the old model is
+        // kept only when "it is the same model yet could not restore".
         let restored = bundle.model.save_state(&self.stores).rows.len();
         let keep_previous = handed > 0 && bundle.model.name() == previous_name && restored < handed;
         if keep_previous {
@@ -807,9 +833,9 @@ impl PreloadEngine {
             info!(?stats, "admission policy stats");
         }
 
-        // 温め損ねているものを名前で出す。recall の数字だけでは、追う価値の
-        // ある取りこぼしなのか、ログや一時ファイルのように prefetch の対象に
-        // なりようがないものなのかが分からない。
+        // Name what is not being warmed. The recall number alone does not tell whether a
+        // miss is worth chasing, or something like a log or a temporary file that could never
+        // be a prefetch target.
         let accuracy = self.accuracy.view();
         if accuracy.available && !accuracy.top_uncovered.is_empty() {
             for (path, count) in &accuracy.top_uncovered {
@@ -818,10 +844,11 @@ impl PreloadEngine {
         }
     }
 
-    /// 保存する形を組み立てる。
+    /// Assemble the shape to save.
     ///
-    /// 観測の記帳（`stores`）とモデルの状態（`model`）を別々に集める。モデル側の
-    /// 形はモデルが決めるので、ここは中身を知らない。
+    /// The observation ledger (`stores`) and the model state (`model`) are gathered
+    /// separately. The model decides the shape of its side, so this code does not know its
+    /// contents.
     fn build_snapshot(stores: &Stores, model: &dyn PredictionModel) -> StoresSnapshot {
         let mut exes = Vec::new();
         for (_, exe) in stores.exes.iter() {
@@ -871,8 +898,8 @@ impl PreloadEngine {
         }
     }
 
-    /// 観測の記帳だけを組み立て直す。モデルの状態は
-    /// [`PredictionModel::load_state`] が別に受け取る。
+    /// Rebuild only the observation ledger. The model state is received separately by
+    /// [`PredictionModel::load_state`].
     fn stores_from_snapshot(state: StateSnapshot, active_window: u64) -> Result<Stores, Error> {
         let mut stores = Stores {
             model_time: state.model_time,
@@ -1066,12 +1093,12 @@ mod tests {
     }
 
     proptest! {
-        /// 保存と復元が、観測の記帳（exe / map / exe-map）とモデルの状態の
-        /// どちらも保つこと。
+        /// Saving and restoring preserve both the observation ledger (exe / map / exe-map)
+        /// and the model state.
         ///
-        /// モデルの値は f16 に丸められるので、生成した値そのものとではなく
-        /// **1 度読み込んだ後の値**と比べる。丸めは 1 回だけ起きるべきで、
-        /// 往復のたびに劣化するなら失敗する。
+        /// Model values are rounded to f16, so they are compared not with the generated
+        /// values themselves but with **the values after one load**. Rounding should happen
+        /// only once; if it degrades on every round trip, the test fails.
         #[test]
         fn snapshot_roundtrip_preserves_stores_and_model(
             exe_count in 0usize..8,
@@ -1094,9 +1121,9 @@ mod tests {
                         exe.total_running_time = (i as u64) * 10;
                         exe.running = i % 2 == 0;
                     }
-                    // モデルの辺は活動中の exe にしか残らない。復元側は
-                    // `last_seen_time` から活動集合を組み直すので、こちらも
-                    // 同じ状態にしておく。
+                    // Model edges only remain for active exes. The restoring side rebuilds
+                    // the active set from `last_seen_time`, so the same state is set up here
+                    // too.
                     stores.active.update([id], model_time);
                     id
                 })
@@ -1123,8 +1150,9 @@ mod tests {
 
             let config = Config::default();
 
-            // 空のモデルに名乗らせて、名前と版を借りる。テストから定数を
-            // 触らないので、モデル側で版を上げてもここは壊れない。
+            // Have an empty model state its identity, borrowing the name and version. The
+            // test does not touch the constants, so bumping the version on the model side
+            // does not break this.
             let mut seed = MarkovModel::new(&config).save_state(&stores);
             if exe_count >= 2 {
                 let mut seen = HashSet::new();
@@ -1217,8 +1245,8 @@ mod tests {
         }
     }
 
-    /// モデルの行をキーで引ける形にする。行の並びは保存の順に依存するので、
-    /// 比べるときは並びを外す。
+    /// Make model rows addressable by key. Row order depends on the save order, so order is
+    /// removed when comparing.
     fn rows_by_key(state: &ModelState) -> HashMap<Vec<std::path::PathBuf>, Vec<f64>> {
         state
             .rows
@@ -1227,7 +1255,7 @@ mod tests {
             .collect()
     }
 
-    /// 学習と推論を別々に数えるモデル。
+    /// A model that counts learning and inference separately.
     #[derive(Debug, Clone, Default)]
     struct Counting {
         learned: Arc<AtomicU32>,
@@ -1253,7 +1281,7 @@ mod tests {
         }
     }
 
-    /// 予算が常に 0 の planner。計画を頼まれたら数える。
+    /// A planner whose budget is always 0. Counts when asked to plan.
     #[derive(Debug, Clone, Default)]
     struct NoRoom {
         planned: Arc<AtomicU32>,
@@ -1277,7 +1305,7 @@ mod tests {
         }
     }
 
-    /// 予算が 0 なら推論も計画も回さない。学習は回す。
+    /// With a budget of 0, neither inference nor planning runs. Learning does.
     #[tokio::test]
     async fn no_budget_skips_prediction_but_keeps_learning() {
         let mut config = Config::default();
@@ -1311,7 +1339,11 @@ mod tests {
         engine.tick().await.expect("tick");
         engine.tick().await.expect("tick");
 
-        assert_eq!(model.learned.load(Ordering::SeqCst), 2, "学習は毎 tick");
+        assert_eq!(
+            model.learned.load(Ordering::SeqCst),
+            2,
+            "learning every tick"
+        );
         assert_eq!(model.predicted.load(Ordering::SeqCst), 0);
         assert_eq!(planner.planned.load(Ordering::SeqCst), 0);
     }
@@ -1410,12 +1442,12 @@ mod tests {
         )
     }
 
-    /// 指定ディレクトリ配下の map を拒否する受け入れ方針。
+    /// An admission policy that rejects maps under a given directory.
     ///
-    /// 以前は「`/tmp/` 配下を拒否」だった。起動時の prune（`PreloadEngine::prune_missing`）
-    /// が実在しないパスを記帳から外すので、テストの exe / map は実在させないといけない。
-    /// tempdir は `/tmp` の下なので、`/tmp` 拒否のままだと「policy で消えた」のか
-    /// 「prune で消えた」のか区別できない。
+    /// It used to be "reject under `/tmp/`". The startup prune
+    /// (`PreloadEngine::prune_missing`) removes nonexistent paths from the ledger, so the
+    /// test's exes / maps must exist. tempdir is under `/tmp`, so with `/tmp` rejection one
+    /// could not tell whether something "was removed by the policy" or "removed by the prune".
     #[derive(Debug)]
     struct DenyUnder {
         denied: std::path::PathBuf,
@@ -1456,8 +1488,8 @@ mod tests {
             StateSnapshot, StoresSnapshot,
         };
 
-        // 起動時の prune は実在するパスだけを残すので、このテストの exe / map も
-        // 実在させる。実在しないパスは prune の対象で、policy のせいではない。
+        // The startup prune keeps only paths that exist, so this test's exes / maps exist
+        // too. Nonexistent paths are the prune's targets, not the policy's doing.
         let dir = tempfile::tempdir().expect("tempdir");
         let denied_dir = dir.path().join("denied");
         std::fs::create_dir_all(&denied_dir).expect("denied dir");
@@ -1564,10 +1596,10 @@ mod tests {
         assert_eq!(linked_maps.len(), 1, "only allowed map link should remain");
     }
 
-    /// 最初の N 回のスキャンだけ失敗する情報源。
+    /// A source whose first N scans fail.
     ///
-    /// 「一時的な失敗」を作るための道具。観測段は tick の中で最初に外部へ触る
-    /// 場所なので、ここを落とせば tick 全体が `Err` になる。
+    /// A tool for producing "transient failures". The observation stage is the first place in
+    /// a tick that touches the outside, so failing it makes the whole tick `Err`.
     struct FlakyScanner {
         calls: Arc<AtomicU32>,
         fail_first: u32,
@@ -1583,7 +1615,7 @@ mod tests {
         }
     }
 
-    /// 保存を常に断る保管庫。DB が書けない状態の真似をする。
+    /// A repository that always refuses to save. Imitates a DB that cannot be written.
     struct FailingRepo;
 
     #[async_trait]
@@ -1635,8 +1667,8 @@ mod tests {
         }
     }
 
-    /// 一定回数まわしてから停止させる。`run_until` は `&mut self` を取るので、
-    /// エンジンを別タスクに移さず、止める側だけ別タスクにする。
+    /// Run a set number of times and then stop. `run_until` takes `&mut self`, so the engine
+    /// is not moved to another task; only the stopping side is a separate task.
     async fn run_until_scans(
         engine: &mut PreloadEngine,
         control_rx: mpsc::UnboundedReceiver<ControlEvent>,
@@ -1666,8 +1698,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_transient_tick_failure_keeps_the_daemon_running() {
-        // 回帰テスト: 観測の一時失敗でデーモン全体が終了していた。
-        // 失敗は数えて継続し、プロセスは生き続けること。
+        // Regression test: a transient observation failure ended the whole daemon.
+        // Failures must be counted and the loop must carry on, with the process staying alive.
         let mut config = Config::default();
         config.model.cycle = Duration::from_millis(5);
 
@@ -1687,21 +1719,21 @@ mod tests {
 
         assert!(
             calls.load(Ordering::SeqCst) >= 8,
-            "失敗した後も tick が回り続けること (calls={})",
+            "ticks keep running after failures (calls={})",
             calls.load(Ordering::SeqCst)
         );
         let failures = engine.failures();
         assert_eq!(
             failures.ticks, 3,
-            "失敗した回数が数えられている {failures:?}"
+            "the number of failures is counted {failures:?}"
         );
-        assert_eq!(failures.consecutive_ticks, 0, "成功で 0 に戻る");
+        assert_eq!(failures.consecutive_ticks, 0, "reset to 0 on success");
     }
 
     #[tokio::test]
     async fn a_failing_save_keeps_the_daemon_running() {
-        // 回帰テスト: 自動保存と `SaveNow` の失敗でデーモンが終了していた。
-        // 保存が効かないのは痛いが高がってデーモンを止める理由にはならない。
+        // Regression test: failures of autosave and `SaveNow` ended the daemon.
+        // Saving not working hurts, but it is no reason to stop the daemon.
         let mut config = Config::default();
         config.model.cycle = Duration::from_millis(5);
         config.persistence.autosave_interval = Some(Duration::from_secs(1));
@@ -1715,11 +1747,11 @@ mod tests {
             Box::new(FailingRepo),
         );
         let mut engine = PreloadEngine::new(config, services).await.expect("engine");
-        // 自動保存の締切を過ぎた状態から始める。
+        // Start from a state past the autosave deadline.
         engine.last_save = Instant::now() - Duration::from_secs(60);
 
         let (control_tx, control_rx) = mpsc::unbounded_channel();
-        // select! は準備の揃った枝をランダムに選ぶので、同じ要求を何度か入れる。
+        // select! picks a ready branch at random, so the same request is sent several times.
         for _ in 0..3 {
             control_tx
                 .send(ControlEvent::SaveNow)
@@ -1729,15 +1761,18 @@ mod tests {
         run_until_scans(&mut engine, control_rx, cancel.clone(), &calls, 12).await;
 
         let failures = engine.failures();
-        assert!(failures.saves >= 1, "自動保存の失敗 {failures:?}");
+        assert!(failures.saves >= 1, "autosave failure {failures:?}");
         assert!(
             failures.controls >= 1,
-            "手動保存（制御要求）の失敗 {failures:?}"
+            "manual save (control request) failure {failures:?}"
         );
-        assert_eq!(failures.ticks, 0, "tick 自体は成功している {failures:?}");
+        assert_eq!(
+            failures.ticks, 0,
+            "the ticks themselves succeed {failures:?}"
+        );
     }
 
-    /// 保存を数えるだけの保管庫。
+    /// A repository that only counts saves.
     #[derive(Default)]
     struct CountingRepo {
         saves: Arc<AtomicU32>,
@@ -1763,8 +1798,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_control_event_is_handled_during_the_inter_tick_sleep() {
-        // 回帰テスト: tick と tick の間、制御要求は受け付けられていなかった。
-        // 再読込も保存も、次の tick が来るまで最大 1 cycle（既定 20 秒）届かない。
+        // Regression test: control requests were not accepted between ticks.
+        // Neither a reload nor a save got through until the next tick, up to 1 cycle (20
+        // seconds by default).
         let mut config = Config::default();
         config.model.cycle = Duration::from_secs(30);
         config.persistence.save_on_shutdown = false;
@@ -1782,7 +1818,7 @@ mod tests {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
 
-        // 最初の tick が眠りについたころに保存要求を入れる。
+        // Send a save request around when the first tick has gone to sleep.
         let sender = {
             let tx = control_tx.clone();
             tokio::spawn(async move {
@@ -1815,18 +1851,18 @@ mod tests {
 
         assert!(
             saves.load(Ordering::SeqCst) >= 1,
-            "眠っているあいだの保存要求が効いていない"
+            "a save request during the sleep did not take effect"
         );
         assert!(
             elapsed < Duration::from_secs(5),
-            "cycle（30 秒）を待たずに処理したこと (elapsed={elapsed:?})"
+            "handled without waiting for the cycle (30 seconds) (elapsed={elapsed:?})"
         );
     }
 
     #[tokio::test]
     async fn a_permanently_failing_tick_does_not_spin_the_cpu() {
-        // 失敗が続くとき、次 tick までの sleep が飛んで熱ループになってはいけない。
-        // `model.cycle` ぶんは待っていること。
+        // When failures persist, the sleep until the next tick must not be skipped, turning
+        // into a hot loop. It must wait for `model.cycle`.
         let mut config = Config::default();
         config.model.cycle = Duration::from_millis(120);
 
@@ -1849,19 +1885,20 @@ mod tests {
         assert_eq!(engine.failures().consecutive_ticks, 3);
         assert!(
             elapsed >= Duration::from_millis(200),
-            "失敗しても cycle ぶんは寝ること (elapsed={elapsed:?})"
+            "sleeps for the cycle even on failure (elapsed={elapsed:?})"
         );
     }
 
-    /// SIGHUP（`ControlEvent::Reload`）で学習が消える回帰テスト。
+    /// Regression test for learning being lost on SIGHUP (`ControlEvent::Reload`).
     ///
-    /// 再読み込みで組み立てられるモデルは常に**空**である。以前はそれをそのまま
-    /// 差し替えていたので、SIGHUP を 1 回送ったあとの最初の保存で `model_state` が
-    /// 0 行になった。観測の記帳（`exes` / `maps` / `exe_maps`）は `Stores` が持つので
-    /// 無傷のまま、学習した辺だけが黙って消える。ログにも出ない。
+    /// The model built by a reload is always **empty**. It used to be swapped in as is, so
+    /// the first save after one SIGHUP left `model_state` with 0 rows. The observation ledger
+    /// (`exes` / `maps` / `exe_maps`) is held by `Stores` and stays intact, and only the
+    /// learned edges silently disappear. Nothing is logged either.
     ///
-    /// 実 DB を使うのは、壊れるのが「保存された行数」だから。内存のモデルだけを
-    /// 見ていてもこのバグは分からず、被害は次回起動時に「学習がゼロから」で出る。
+    /// A real DB is used because what breaks is "the number of rows saved". Looking only at
+    /// the in-memory model does not reveal this bug; the damage shows up on the next startup
+    /// as "learning starts from zero".
     #[tokio::test]
     async fn a_reload_does_not_wipe_the_learned_model_state() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1869,18 +1906,21 @@ mod tests {
         let mut config = Config::default();
         config.persistence.state_path = Some(db.clone());
 
-        // 学習済みの DB を作る。辺は 3 本、指す exe は 4 つ実在させる。
-        // 復元側はモデルの行をパスで exe に引き当てるので、引けない行は捨てられる。
+        // Build a DB with learned state. 3 edges, and the 4 exes they refer to exist.
+        // The restoring side resolves model rows to exes by path, so rows that cannot be
+        // resolved are discarded.
         let seeded = 3usize;
-        // exe は実在するパスにしておく。起動時の prune（`PreloadEngine::prune_missing`）
-        // は map しか消さないが、モデルの行は exe をパスで指すので、実在させておけば
-        // 引き当てが外れる経路そのものが無い。このテストが測るのはリロードでの消失。
+        // Make the exes paths that exist. The startup prune (`PreloadEngine::prune_missing`)
+        // only removes maps, but model rows refer to exes by path, so with the exes existing
+        // there is no path for resolution to fail at all. What this test measures is loss on
+        // reload.
         let exe_paths: Vec<PathBuf> = (0..4).map(|i| dir.path().join(format!("exe{i}"))).collect();
         for path in &exe_paths {
             std::fs::write(path, "#!/bin/sh\n").expect("seed exe file");
         }
         let seed = {
-            // 空のモデルに名乗らせて、名前と版を借りる（テストから定数を触らない）。
+            // Have an empty model state its identity, borrowing the name and version (the
+            // test does not touch the constants).
             let probe = MarkovModel::new(&config).save_state(&Stores::default());
             let exes = exe_paths
                 .iter()
@@ -1891,8 +1931,9 @@ mod tests {
                     last_seen_time: Some(1_000),
                 })
                 .collect();
-            // Markov の行は 21 値（time_to_leave 4 + 遷移確率 4x4 + both_running_time 1）。
-            // 形が違えばモデルが行を捨てるので、下の `before` の検査で分かる。
+            // A Markov row has 21 values (time_to_leave 4 + transition probabilities 4x4 +
+            // both_running_time 1). If the shape were wrong the model would discard the
+            // rows, which the `before` check below would catch.
             let rows = (0..seeded)
                 .map(|i| ModelRow {
                     keys: vec![exe_paths[i].clone(), exe_paths[i + 1].clone()],
@@ -1937,11 +1978,11 @@ mod tests {
         let before = model_rows(&db).await;
         assert_eq!(
             before, seeded,
-            "シードした学習状態が DB から復元されていない（得られた行数={before}）"
+            "the seeded learned state was not restored from the DB (rows obtained={before})"
         );
 
-        // SIGHUP と同じ経路。`build_reload_bundle` は常に空のモデルを組み立てるので、
-        // ここでも空のモデルを渡す（`build_model` の代わり）。
+        // The same path as SIGHUP. `build_reload_bundle` always builds an empty model, so an
+        // empty model is passed here too (instead of `build_model`).
         let mut fresh = recording_services(Box::new(StaticScanner), Box::new(NoopRepository));
         fresh.model = Box::new(MarkovModel::new(&config));
         let bundle = ReloadBundle {
@@ -1961,12 +2002,12 @@ mod tests {
         let after = model_rows(&db).await;
         assert!(
             after >= before,
-            "再読み込みで model_state が減った ({before} -> {after})。\
-             空のモデルに差し替えたまま保存されている"
+            "model_state shrank on reload ({before} -> {after}). \
+             It is being saved with the empty model swapped in"
         );
     }
 
-    /// DB に保存されたモデル状態の行数を数える。
+    /// Count the rows of model state saved in the DB.
     async fn model_rows(db: &Path) -> usize {
         let repo = SqliteRepository::new(db.to_path_buf())
             .await

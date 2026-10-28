@@ -82,12 +82,14 @@ impl PrefetchPlanner for GreedyPrefetchPlanner {
             .map(|(id, score)| (*id, *score))
             .collect();
 
-        // 既に載っていると分かっているものは計画に入れない。予算が空くだけで
-        // なく、確認の syscall もまるごと省ける。記憶には期限があり、メモリが
-        // 減れば一括で捨てられるので、追い出されたものは戻ってくる。
+        // Things known to be loaded already are not put in the plan. This not
+        // only frees budget but also skips the check syscalls entirely. The
+        // memory has an expiry and is dropped wholesale when memory runs low,
+        // so anything that was evicted comes back.
         //
-        // 外したものは覚えておく。精度計測が「温め損ねた」と「温める必要が
-        // 無かった」を区別できないと、この最適化が自分の recall を下げる。
+        // Remember what was left out. If accuracy measurement cannot tell
+        // "failed to warm" from "did not need warming", this optimization
+        // lowers its own recall.
         let mut skipped_resident = Vec::new();
         items.retain(|(id, _)| {
             if resident.believed_resident(*id, now) {
@@ -252,9 +254,10 @@ mod tests {
 
     #[test]
     fn maps_believed_resident_are_left_out_of_the_plan() {
-        // 既に載っているマップを計画に入れても、prefetcher が mincore で飛ばすので
-        // I/O は起きない。しかし確認自体が 1 マップ約 14us かかり、実測では
-        // それが tick の 70% を占めていた。計画の段階で外す。
+        // Putting an already loaded map in the plan causes no I/O, since the
+        // prefetcher skips it with mincore. But the check itself takes about
+        // 14us per map, and in measurements it took 70% of the tick. Leave
+        // such maps out at the planning stage.
         let config = Config::default();
         let planner = GreedyPrefetchPlanner::new(&config);
 
@@ -281,7 +284,7 @@ mod tests {
         assert_eq!(
             plan.maps,
             vec![cold],
-            "スコアが高くても、載っていると分かっているものは計画に入れない"
+            "even with a high score, what is known to be loaded is not put in the plan"
         );
         assert_eq!(plan.total_bytes, 4096);
     }
@@ -317,7 +320,7 @@ mod tests {
         assert_eq!(
             planner.plan(&prediction, &stores, &mem, &resident, 6).maps,
             vec![warm],
-            "期限が切れたら調べ直す"
+            "re-check once the entry expires"
         );
     }
 
@@ -357,7 +360,7 @@ mod tests {
                 pageout: 0,
             };
 
-            // 常駐の記憶は空 = 何も省かない。予算の性質だけを検証する。
+            // The residency memory is empty = nothing is skipped. Check only the budget's behavior.
             let resident = ResidencyCache::new(0);
             let plan = planner.plan(&prediction, &stores, &mem, &resident, 0);
             let budget_bytes = planner.available_kb(&mem) * 1024;

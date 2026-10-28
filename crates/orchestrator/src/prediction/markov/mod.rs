@@ -1,16 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! 内蔵の Markov モデル。
+//! Built-in Markov model.
 //!
-//! 活動中の exe の**対**ごとに、両方が走っている／片方だけ／どちらも走って
-//! いないという 4 状態の遷移を覚え、そこから「次のサイクルでこの exe が要る
-//! 確率」を出す。
+//! For each **pair** of active exes it learns the transitions among four states (both running,
+//! only one of them running, neither running) and from them derives "the probability that this
+//! exe is needed in the next cycle".
 //!
-//! 訓練（[`PredictionModel::learn`]）と推論（[`PredictionModel::predict`]）と
-//! 永続化（[`PredictionModel::save_state`] / [`PredictionModel::load_state`]）が
-//! ここに揃っている。以前は 3 つが `ModelUpdater` / `Predictor` / エンジンの
-//! 固定スキーマに散っており、グラフだけが `Stores` に置かれて両側から触られて
-//! いた。
+//! Training ([`PredictionModel::learn`]), inference ([`PredictionModel::predict`]) and
+//! persistence ([`PredictionModel::save_state`] / [`PredictionModel::load_state`]) all live
+//! here. Previously the three were scattered across `ModelUpdater` / `Predictor` / the engine's
+//! fixed schema, and only the graph was kept in `Stores`, touched from both sides.
 
 mod edge_key;
 mod graph;
@@ -31,11 +30,11 @@ use rustc_hash::FxHashMap;
 use std::path::PathBuf;
 use tracing::debug;
 
-/// 1 行に詰める値の数。`time_to_leave` 4 + `transition_prob` 16 +
-/// `both_running_time` 1。
+/// Number of values packed into one row. `time_to_leave` 4 + `transition_prob` 16 +
+/// `both_running_time` 1.
 const ROW_VALUES: usize = 21;
 
-/// 値の並びの版。並びを変えたら上げること。上げれば古い行は捨てられる。
+/// Version of the value layout. Bump it when the layout changes; old rows are then discarded.
 const SNAPSHOT_VERSION: u32 = 1;
 
 #[derive(Debug, Default)]
@@ -56,14 +55,14 @@ impl MarkovModel {
         }
     }
 
-    /// 中のグラフ。テストと診断のため。
+    /// The graph inside. For tests and diagnostics.
     pub fn graph(&self) -> &MarkovGraph {
         &self.graph
     }
 
-    /// 2 つの exe の phi 係数。
+    /// Phi coefficient of two exes.
     ///
-    /// 統計が定まらない（データ不足）ときは `None`。
+    /// `None` when the statistics are undefined (not enough data).
     fn correlation(&self, stores: &Stores, a: ExeId, b: ExeId, ab_time: u64) -> Option<f32> {
         let t = stores.model_time;
         let a_time = stores
@@ -111,10 +110,12 @@ impl MarkovModel {
     }
 
     fn score_exes(&self, stores: &Stores) -> FxHashMap<ExeId, f16> {
-        // Markov モデルは全体状態から毎回計算し直すので、差分は使わない。
-        // 差分が要るのは自前の累積を持つ実装（プロセス外のモデル）。
+        // The Markov model recomputes from the whole state every time, so it does not use the
+        // delta. The delta is needed by implementations that keep their own accumulators
+        // (out-of-process models).
         //
-        // 走っているかを先に集めておく。辺ごとに store を引き直さないため。
+        // Collect whether each exe is running up front, so the store is not looked up again
+        // for every edge.
         let running: FxHashMap<ExeId, bool> = stores
             .exes
             .iter()
@@ -164,14 +165,14 @@ impl MarkovModel {
                     .get(&exe_id)
                     .map(|p| (1.0 - p).clamp(0.0, 1.0))
                     .unwrap_or(0.0);
-                // 履歴からの基礎確率。走っていた時間の割合。
+                // Base probability from history: the fraction of time it was running.
                 let base_prob = if stores.model_time > 0 {
                     (exe.total_running_time as f32 / stores.model_time as f32).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                // 観測された exe は全て prefetch の候補に残す。どれを実際に
-                // 取るかは予算と並び順が決める。
+                // Every observed exe stays a prefetch candidate. The budget and the ordering
+                // decide which ones are actually taken.
                 let needed = markov_needed.max(base_prob).max(1e-6);
                 exe_scores.insert(exe_id, f16::from_f32(needed));
             }
@@ -187,12 +188,12 @@ impl PredictionModel for MarkovModel {
         let now = stores.model_time;
         let period = ctx.delta.period;
 
-        // 活動から外れた exe の辺は落とす。活動集合の管理そのものは観測側
-        // （`Stores::active`）の仕事で、ここはそれに追随するだけ。
+        // Drop the edges of exes that are no longer active. Managing the active set itself is
+        // the job of the observation side (`Stores::active`); this only follows it.
         let active = stores.active.exes();
         self.graph.prune_inactive(&active);
 
-        // 活動中の対に辺を張る。
+        // Add edges for active pairs.
         let active_vec: Vec<_> = active.iter().copied().collect();
         for i in 0..active_vec.len() {
             for j in (i + 1)..active_vec.len() {
@@ -281,8 +282,8 @@ impl MarkovModel {
                 malformed += 1;
                 continue;
             }
-            // モデルの状態は観測より寿命が長い。admission の設定が変わって
-            // exe が消えていれば、その辺は復元しようがない。捨てて数える。
+            // Model state outlives observations. If the admission settings changed and the exe
+            // is gone, the edge cannot be restored. Drop it and count it.
             let (Some(a), Some(b)) = (
                 stores
                     .exes
@@ -295,8 +296,8 @@ impl MarkovModel {
                 continue;
             };
 
-            // 既にある辺なら値を上書きする。`ensure_edge` の戻り値で分岐すると、
-            // 空でないモデルに読み込んだときだけ黙って無視することになる。
+            // If the edge already exists, overwrite its values. Branching on the return value of
+            // `ensure_edge` would silently ignore them only when loading into a non-empty model.
             self.graph
                 .ensure_edge(a, b, stores.model_time, MarkovState::Neither);
             let Some(mut edge) = self.graph.get_mut(EdgeKey::new(a, b)) else {
@@ -321,8 +322,8 @@ impl MarkovModel {
             *edge.both_running_time = row.values[20].max(0.0) as u64;
         }
 
-        // 復元した辺のうち、活動集合から外れたものは落とす。`learn` の最初でも
-        // 同じことをするが、最初の tick より前に status へ出る数を正しくする。
+        // Drop restored edges that are not in the active set. The start of `learn` does the
+        // same, but this makes the count shown in status before the first tick correct.
         let active = stores.active.exes();
         self.graph.prune_inactive(&active);
 
@@ -334,7 +335,7 @@ impl MarkovModel {
         }
     }
 
-    /// 辺を対のパスで列挙する。テストと診断のため。
+    /// Lists the edges as pairs of paths. For tests and diagnostics.
     pub fn edge_paths(&self, stores: &Stores) -> Vec<(PathBuf, PathBuf)> {
         self.graph
             .iter()
@@ -378,7 +379,7 @@ mod tests {
         let stores = stores_with(&["/usr/bin/a", "/usr/bin/b", "/usr/bin/c"]);
         let mut model = MarkovModel::new(&Config::default());
         model.learn(ctx(&stores, &ModelDelta::default()));
-        // 3 つの活動中 exe から 3 対。
+        // Three pairs from three active exes.
         assert_eq!(model.size(), Some(3));
     }
 
@@ -408,7 +409,7 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].keys, rows[0].keys);
         for (before, after) in rows[0].values.iter().zip(&after[0].values) {
-            // f16 を経由するので厳密一致ではなく、f16 の刻みの範囲で一致すること。
+            // The values pass through f16, so they must match within f16 precision, not exactly.
             let tolerance = (before.abs() * 1e-2).max(1e-3);
             assert!(
                 (before - after).abs() <= tolerance,
@@ -419,8 +420,8 @@ mod tests {
 
     #[test]
     fn rows_naming_unknown_exes_are_dropped_not_fatal() {
-        // モデルの状態は観測より寿命が長い。admission の設定が変わって exe が
-        // 消えることは普通に起きる。読み込みが失敗してはいけない。
+        // Model state outlives observations. Exes disappearing because the admission settings
+        // changed is normal. Loading must not fail.
         let stores = stores_with(&["/usr/bin/a", "/usr/bin/b"]);
         let rows = vec![ModelRow {
             keys: vec![PathBuf::from("/usr/bin/a"), PathBuf::from("/gone/binary")],
@@ -445,7 +446,7 @@ mod tests {
 
     #[test]
     fn a_running_exe_scores_zero() {
-        // 既にメモリに載っているので prefetch するものがない。
+        // It is already in memory, so there is nothing to prefetch.
         let mut stores = stores_with(&["/usr/bin/a", "/usr/bin/b"]);
         stores.model_time = 100;
         let a = stores.exes.id_by_key(&ExeKey::new("/usr/bin/a")).unwrap();
@@ -473,7 +474,7 @@ mod tests {
         model.learn(ctx(&stores, &delta));
         assert_eq!(model.snapshot(&stores)[0].values[20], 20.0);
 
-        // 片方が止まればもう増えない。
+        // Once one of them stops, it no longer grows.
         let b = stores.exes.id_by_key(&ExeKey::new("/usr/bin/b")).unwrap();
         stores.exes.get_mut(b).unwrap().running = false;
         stores.model_time = 40;

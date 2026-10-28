@@ -1,30 +1,33 @@
 #![deny(unsafe_code)]
 
-//! 取得戦略 — ページキャッシュへ載せる syscall そのもの。
+//! Fetch strategies: the syscalls that load data into the page cache.
 //!
-//! 並行制御・`mincore` による絞り込み・レポートの組み立ては
-//! [`ConcurrentPrefetcher`](super::ConcurrentPrefetcher) の責務で、ここには
-//! 「1 つのファイルの 1 範囲をどう載せるか」だけを置く。バックエンドを足すとき
-//! に書くのはこの trait の実装 1 つだけになる。
+//! Concurrency control, narrowing with `mincore` and building the report are
+//! the job of [`ConcurrentPrefetcher`](super::ConcurrentPrefetcher); only
+//! "how to load one range of one file" lives here. Adding a backend means
+//! writing just one implementation of this trait.
 
 use std::fs::File;
 use std::io;
 
 pub trait FetchStrategy: Send + Sync + 'static {
-    /// `file` の `[offset, offset+length)` をページキャッシュへ載せ、実際に
-    /// 取りに行ったバイト数を返す。
+    /// Loads `[offset, offset+length)` of `file` into the page cache and
+    /// returns the number of bytes actually fetched.
     ///
-    /// ファイルは実行器が開いて渡す。戦略側で開き直さないこと（未常駐レンジごとに
-    /// 開き直すと、レンジ N 本のファイルで N+1 回 open することになる）。
+    /// The executor opens the file and passes it in. Do not reopen it in the
+    /// strategy (reopening per uncached range means N+1 opens for a file with
+    /// N ranges).
     fn fetch(&self, file: &File, offset: i64, length: i64) -> io::Result<u64>;
 
     fn name(&self) -> &'static str;
 
-    /// `mincore` による未常駐レンジの絞り込みを実行器に任せるか。
+    /// Whether narrowing to uncached ranges with `mincore` is left to the
+    /// executor.
     ///
-    /// `false` を返した戦略は範囲全体を 1 回で受け取り、常駐判定を自前で行って、
-    /// 実際に取りに行ったバイト数を返す責任を負う。`madvise` は mmap の中で
-    /// `mincore` を済ませられるので `false`。`true` にすると mmap が二重になる。
+    /// A strategy that returns `false` receives the whole range in one call,
+    /// does its own residency check, and is responsible for returning the bytes
+    /// actually fetched. `madvise` can do the `mincore` inside its mmap, so it
+    /// returns `false`. Returning `true` would map the file twice.
     fn wants_uncached_ranges(&self) -> bool {
         true
     }
@@ -34,40 +37,41 @@ pub trait FetchStrategy: Send + Sync + 'static {
 // readahead window — how much one hint call actually reads
 // ---------------------------------------------------------------------------
 
-/// 1 回の `readahead(2)` / `madvise(MADV_WILLNEED)` が実際に読み込むバイト数の上限を
-/// 求める。
+/// Determines the upper bound on the bytes a single `readahead(2)` /
+/// `madvise(MADV_WILLNEED)` actually reads.
 ///
-/// カーネルは要求範囲をこの値へ **クランプする**。分割して全部読んでくれるわけでは
-/// ない（`mm/readahead.c` の `force_page_cache_ra`）:
+/// The kernel **clamps** the requested range to this value. It does not split
+/// the range and read all of it (`force_page_cache_ra` in `mm/readahead.c`):
 ///
 /// ```c
 /// max_pages = max_t(unsigned long, bdi->io_pages, ra->ra_pages);
 /// nr_to_read = min_t(unsigned long, nr_to_read, max_pages);
 /// ```
 ///
-/// `readahead(2)` は `vfs_fadvise(fd, off, len, POSIX_FADV_WILLNEED)` を呼び
-/// (`mm/readahead.c:698`)、`madvise(MADV_WILLNEED)` もファイル背後のマッピングでは
-/// 同じ fadvise 経路を通る。どちらも `force_page_cache_ra()` に到達するので、
-/// 上限は両者に等しく効く。したがって「大きな範囲を 1 回投げればカーネルが分割
-/// してくれる」という想定は誤りで、**呼び出し側がこの粒度で分割しなければ
-/// ならない**。
+/// `readahead(2)` calls `vfs_fadvise(fd, off, len, POSIX_FADV_WILLNEED)`
+/// (`mm/readahead.c:698`), and `madvise(MADV_WILLNEED)` on a file-backed
+/// mapping goes through the same fadvise path. Both reach
+/// `force_page_cache_ra()`, so the limit applies equally to both. The
+/// assumption that "throwing one large range lets the kernel split it" is
+/// therefore wrong: **the caller must split at this granularity**.
 ///
-/// 実測（Linux 6.12, NVMe）: `read_ahead_kb=4`, `max_sectors_kb=128` の環境で
-/// 上限は 128 KiB。30 個の大きな共有ライブラリに対して 1 ファイル 1 回ずつ呼んだ
-/// 場合、常駐率は 4.8% から 9.3% までしか上がらなかった。分割後は 100% になる。
+/// Measured (Linux 6.12, NVMe): with `read_ahead_kb=4` and
+/// `max_sectors_kb=128` the limit is 128 KiB. Calling once per file on 30
+/// large shared libraries raised residency only from 4.8% to 9.3%. After
+/// splitting it reaches 100%.
 pub(super) mod ra_window {
     use rustc_hash::FxHashMap;
     use std::os::unix::fs::MetadataExt;
     use std::sync::{OnceLock, RwLock};
 
-    /// sysfs から読めなかったときの値。
+    /// Value used when sysfs cannot be read.
     ///
-    /// 実際の上限がこれより小さいデバイスでは取りこぼすが、`uncached_ranges` が
-    /// 毎 tick 残りを拾うので、複数 tick かけて埋まる。上限より大きく見積もって
-    /// 一度も埋まらない状態が続くよりはよい。
+    /// Devices whose actual limit is smaller miss some data, but
+    /// `uncached_ranges` picks up the rest every tick, so it fills over several
+    /// ticks. That is better than overestimating the limit and never filling.
     const FALLBACK_WINDOW: u64 = 128 * 1024;
 
-    /// 極端に小さい値を報告するデバイスで syscall 数が爆発しないための下限。
+    /// Lower bound so the syscall count does not explode on devices that report tiny values.
     const MIN_WINDOW: u64 = 64 * 1024;
 
     fn cache() -> &'static RwLock<FxHashMap<u64, u64>> {
@@ -75,7 +79,7 @@ pub(super) mod ra_window {
         CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
     }
 
-    /// このファイルを支えるデバイスの窓サイズ。デバイス単位でキャッシュする。
+    /// Window size of the device backing this file. Cached per device.
     pub(in crate::prefetch) fn for_file(file: &std::fs::File) -> u64 {
         let Ok(meta) = file.metadata() else {
             return FALLBACK_WINDOW;
@@ -96,17 +100,17 @@ pub(super) mod ra_window {
     }
 
     fn probe(dev: u64) -> Option<u64> {
-        // `major`/`minor` の合成規則は glibc の `makedev` と同じ。
+        // The rule for combining `major`/`minor` is the same as glibc's `makedev`.
         let major = (dev >> 8) & 0xfff;
         let minor = (dev & 0xff) | ((dev >> 12) & 0xfff_f00);
 
-        // パーティションのディレクトリには `queue/` がない。親デバイスに
-        // あるので `..` を挟む。
+        // A partition's directory has no `queue/`. The parent device has it,
+        // so insert `..`.
         let base = format!("/sys/dev/block/{major}:{minor}/../queue");
         let ra_kb = read_u64(&format!("{base}/read_ahead_kb"));
         let io_kb = read_u64(&format!("{base}/max_sectors_kb"));
 
-        // カーネルの `max(bdi->io_pages, ra->ra_pages)` をそのまま写す。
+        // Mirrors the kernel's `max(bdi->io_pages, ra->ra_pages)` as is.
         match (ra_kb, io_kb) {
             (Some(a), Some(b)) => Some(a.max(b) * 1024),
             (Some(a), None) => Some(a * 1024),
@@ -120,10 +124,10 @@ pub(super) mod ra_window {
     }
 }
 
-/// `[offset, offset+length)` を `window` バイトずつに刻んで `f` へ渡す。
+/// Cuts `[offset, offset+length)` into `window`-byte pieces and passes them to `f`.
 ///
-/// カーネルが要求をクランプするため（[`ra_window`] 参照）、ヒント系の syscall は
-/// この粒度で繰り返さないと範囲全体が読み込まれない。
+/// Because the kernel clamps requests (see [`ra_window`]), hint syscalls do
+/// not read the whole range unless repeated at this granularity.
 pub(super) fn for_each_window<F>(
     offset: i64,
     length: i64,
@@ -151,12 +155,12 @@ where
 // ReadaheadStrategy — readahead(2)
 // ---------------------------------------------------------------------------
 
-/// `readahead(2)`。ユーザ空間へのバッファコピーが無い。
+/// `readahead(2)`. No buffer copy to user space.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReadaheadStrategy;
 
 impl ReadaheadStrategy {
-    /// このカーネルで `readahead(2)` が使えるか。
+    /// Whether `readahead(2)` is available on this kernel.
     pub fn probe() -> bool {
         use std::os::unix::io::AsRawFd;
         let file = match File::open("/dev/null") {
@@ -209,12 +213,12 @@ impl FetchStrategy for ReadaheadStrategy {
 // ReadStrategy — posix_fadvise(SEQUENTIAL) + positioned read
 // ---------------------------------------------------------------------------
 
-/// 実際に読む。ページキャッシュが埋まることを保証できる唯一の方法だが、
-/// ユーザ空間へのコピーがある分だけ CPU とメモリ帯域を使う。
+/// Actually reads. The only way to guarantee the page cache gets filled, but
+/// the copy to user space costs CPU and memory bandwidth.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReadStrategy;
 
-/// 1 回の read で扱うバイト数。
+/// Bytes handled per read.
 const READ_CHUNK: usize = 128 * 1024;
 
 impl FetchStrategy for ReadStrategy {
@@ -232,9 +236,9 @@ impl FetchStrategy for ReadStrategy {
             nix::fcntl::PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL,
         );
 
-        // `seek` + `read` ではなく位置指定読みを使う。実行器が `&File` を複数の
-        // タスクへ共有するので、ファイル位置を持つ API は競合する。seek の
-        // syscall が 1 回減る利点も付く。
+        // Use positioned reads instead of `seek` + `read`. The executor shares
+        // `&File` across several tasks, so APIs that keep a file position would
+        // race. It also saves one seek syscall.
         let mut buf = vec![0u8; READ_CHUNK];
         let mut done = 0u64;
         let total = length as u64;
@@ -242,7 +246,7 @@ impl FetchStrategy for ReadStrategy {
             let want = ((total - done) as usize).min(buf.len());
             let n = file.read_at(&mut buf[..want], (offset as u64) + done)?;
             if n == 0 {
-                break; // 途中で切り詰められた
+                break; // truncated partway
             }
             done += n as u64;
         }
@@ -258,10 +262,10 @@ impl FetchStrategy for ReadStrategy {
 // MadviseStrategy — mmap + mincore + madvise(MADV_WILLNEED), fused
 // ---------------------------------------------------------------------------
 
-/// `mmap` + `madvise(MADV_WILLNEED)`。
+/// `mmap` + `madvise(MADV_WILLNEED)`.
 ///
-/// 常駐判定を同じ mmap の中で済ませるので [`wants_uncached_ranges`] は `false` を
-/// 返す。実行器に絞り込ませると mmap が二重になる。
+/// The residency check is done inside the same mmap, so [`wants_uncached_ranges`]
+/// returns `false`. Letting the executor narrow the ranges would map the file twice.
 ///
 /// [`wants_uncached_ranges`]: FetchStrategy::wants_uncached_ranges
 #[derive(Debug, Clone, Copy, Default)]
@@ -312,9 +316,9 @@ impl FetchStrategy for MadviseStrategy {
         let mincore_ok =
             unsafe { libc::mincore(addr.as_ptr(), aligned_length, mincore_vec.as_mut_ptr()) == 0 };
 
-        // madvise(MADV_WILLNEED) もファイル背後のマッピングでは fadvise 経路を
-        // 通り、`force_page_cache_ra()` でデバイスの readahead 窓にクランプされる。
-        // readahead(2) と同じく、呼び出し側で刻む必要がある。
+        // madvise(MADV_WILLNEED) on a file-backed mapping also goes through the
+        // fadvise path and is clamped to the device's readahead window by
+        // `force_page_cache_ra()`. As with readahead(2), the caller must split.
         let window = ra_window::for_file(file) as usize;
         let advised = std::cell::Cell::new(0u64);
         let advise = |abs_start: usize, abs_end: usize| {
@@ -390,10 +394,10 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// `for_each_window` は範囲を漏れなく・重複なく覆うこと。
+    /// `for_each_window` must cover the range with no gaps and no overlaps.
     ///
-    /// ここが狂うと prefetch が静かに一部を読み飛ばす。常駐率が下がるだけで
-    /// エラーにはならないので、テストで押さえるしかない。
+    /// If this goes wrong, prefetch silently skips part of the data. It only
+    /// lowers residency and raises no error, so only tests can catch it.
     fn windows(offset: i64, length: i64, window: u64) -> Vec<(i64, i64)> {
         let mut out = Vec::new();
         for_each_window(offset, length, window, |o, l| {
@@ -419,7 +423,7 @@ mod tests {
         assert_eq!(chunks, vec![(0, 300), (300, 300), (600, 300), (900, 100)]);
 
         let covered: i64 = chunks.iter().map(|(_, l)| l).sum();
-        assert_eq!(covered, 1000, "全体を覆う");
+        assert_eq!(covered, 1000, "covers the whole range");
     }
 
     #[test]
@@ -437,7 +441,7 @@ mod tests {
         for pair in chunks.windows(2) {
             let (o1, l1) = pair[0];
             let (o2, _) = pair[1];
-            assert_eq!(o1 + l1, o2, "隙間も重複もない: {pair:?}");
+            assert_eq!(o1 + l1, o2, "no gaps and no overlaps: {pair:?}");
         }
     }
 
@@ -454,9 +458,13 @@ mod tests {
 
     #[test]
     fn a_zero_window_does_not_loop_forever() {
-        // 窓が 0 と報告されても前進すること。無限ループはデーモンを固める。
+        // Must advance even if the window is reported as 0. An infinite loop hangs the daemon.
         let chunks = windows(0, 4, 0);
-        assert_eq!(chunks.len(), 4, "1 バイトずつでも必ず終わる");
+        assert_eq!(
+            chunks.len(),
+            4,
+            "always terminates, even one byte at a time"
+        );
     }
 
     #[test]
@@ -471,17 +479,21 @@ mod tests {
             }
         });
         assert!(result.is_err());
-        assert_eq!(calls, 3, "失敗したら残りは投げない");
+        assert_eq!(calls, 3, "after a failure the rest is not issued");
     }
 
     #[test]
     fn probed_window_is_plausible_on_this_host() {
-        // 実機の sysfs から読めること。読めないと FALLBACK に落ちるが、それでは
-        // クランプ問題が再発しうるので、値が取れていることを確かめておく。
+        // Must be readable from the real host's sysfs. If not, it falls back to
+        // FALLBACK, which could bring the clamping problem back, so check that
+        // a value is obtained.
         let file = File::open("/proc/self/exe").expect("own executable");
         let window = ra_window::for_file(&file);
-        assert!(window >= 64 * 1024, "窓が小さすぎる: {window}");
-        assert!(window <= 64 * 1024 * 1024, "窓が非現実的に大きい: {window}");
+        assert!(window >= 64 * 1024, "window too small: {window}");
+        assert!(
+            window <= 64 * 1024 * 1024,
+            "window unrealistically large: {window}"
+        );
     }
 
     #[test]
@@ -492,8 +504,8 @@ mod tests {
 
     #[test]
     fn strategy_names_are_stable() {
-        // 設定値と保存済みベンチ結果のキーになるので、勝手に変わると過去との
-        // 比較が切れる。
+        // These are keys for config values and saved benchmark results, so
+        // changing them arbitrarily breaks comparison with past results.
         assert_eq!(ReadaheadStrategy.name(), "readahead");
         assert_eq!(MadviseStrategy.name(), "madvise");
         assert_eq!(ReadStrategy.name(), "read");
@@ -505,7 +517,7 @@ mod tests {
         assert!(ReadStrategy.wants_uncached_ranges());
         assert!(
             !MadviseStrategy.wants_uncached_ranges(),
-            "mmap を二重に張らないため"
+            "so that mmap is not set up twice"
         );
     }
 
@@ -527,12 +539,12 @@ mod tests {
 
     #[test]
     fn reading_past_the_end_stops_rather_than_spinning() {
-        // 計画を立てた後にファイルが縮んだ場合。read が 0 を返し続けるので、
-        // 打ち切らないと無限ループになる。
+        // The file shrank after the plan was made. read keeps returning 0, so
+        // without stopping it would loop forever.
         let (_dir, path) = temp_file(4096);
         let file = File::open(&path).unwrap();
         let fetched = ReadStrategy.fetch(&file, 0, 1024 * 1024).unwrap();
-        assert_eq!(fetched, 4096, "実際に読めた分だけ報告する");
+        assert_eq!(fetched, 4096, "reports only what was actually read");
     }
 
     #[test]
@@ -546,6 +558,6 @@ mod tests {
 
     #[test]
     fn readahead_is_available_on_this_kernel() {
-        assert!(ReadaheadStrategy::probe(), "Linux なら使えるはず");
+        assert!(ReadaheadStrategy::probe(), "should be available on Linux");
     }
 }

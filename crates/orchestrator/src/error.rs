@@ -19,7 +19,7 @@ pub enum Error {
     #[error("json error: {0}")]
     Json(String),
 
-    /// モデルが保管側の受け付けない形の行を出した。
+    /// The model produced a row in a shape the store does not accept.
     #[error("model row shape: {0}")]
     ModelRowShape(String),
 
@@ -32,10 +32,11 @@ pub enum Error {
     #[error("missing map: {0:?}")]
     MapMissing(PathBuf),
 
-    /// 同じ状態 DB を使おうとして起動した先客がいる。
+    /// An earlier instance is already running against the same state DB.
     ///
-    /// 保存が「全 DELETE → 全 INSERT」なので、二つ並ぶと学習結果が相互に消える。
-    /// 黙って両方動かすより、後から来たほうを明確なエラーで止める。
+    /// Saving is "DELETE everything -> INSERT everything", so two side by side erase each
+    /// other's learned state. Rather than silently running both, the later one stops with a
+    /// clear error.
     #[error(
         "another preload-ng instance is already running ({holder}, it holds {}); \
          refusing to start a second one because both would overwrite the same state database",

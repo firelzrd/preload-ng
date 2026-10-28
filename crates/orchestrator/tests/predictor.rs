@@ -14,11 +14,11 @@ use rustc_hash::FxHashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// 辺 1 本ぶんの値を組み立てる。
+/// Builds the values for one edge.
 ///
-/// 並びはモデルが決めるもので、外からは `save_state` / `load_state` を通してしか
-/// 触れない。テストがそこに手を伸ばすのは、Markov の値を狙って置く必要がある
-/// ため。位置の意味は [`MarkovModel`] 側の `ROW_VALUES` に対応する。
+/// The layout is up to the model and can only be touched from outside through `save_state` /
+/// `load_state`. The test reaches into it because it needs to place Markov values on purpose.
+/// The meaning of each position follows `ROW_VALUES` in [`MarkovModel`].
 fn edge_row(a: &str, b: &str, time_to_leave: [f32; 4], transition_prob: [[f32; 4]; 4]) -> ModelRow {
     let mut values: Vec<f64> = time_to_leave.iter().map(|v| *v as f64).collect();
     for row in transition_prob {
@@ -46,7 +46,7 @@ fn the_model_scores_a_stopped_exe_from_an_edge_to_a_running_one() {
     stores.exes.get_mut(exe_b).unwrap().running = true;
     stores.active.update([exe_a, exe_b], stores.model_time);
 
-    // b だけが走っている状態から、a だけが走る状態へ確実に移る辺。
+    // An edge that surely moves from only b running to only a running.
     let mut time_to_leave = [0.0f32; 4];
     time_to_leave[MarkovState::BOnly.index()] = 1.0;
     let mut transition_prob = [[0.0f32; 4]; 4];
@@ -61,7 +61,7 @@ fn the_model_scores_a_stopped_exe_from_an_edge_to_a_running_one() {
         transition_prob,
     ));
     model.load_state(state, &stores);
-    assert_eq!(model.size(), Some(1), "辺が復元されていること");
+    assert_eq!(model.size(), Some(1), "the edge is restored");
 
     let map_id = stores.ensure_map(MapSegment::new("/usr/lib/libfoo.so", 0, 2048, 10));
     stores.attach_map(exe_a, map_id);
@@ -79,10 +79,10 @@ fn the_model_scores_a_stopped_exe_from_an_edge_to_a_running_one() {
     let b_score = prediction.exe_scores.get(&exe_b).copied().unwrap().to_f32();
 
     assert!((a_score - expected).abs() < 1e-3, "got {a_score}");
-    assert_eq!(b_score, 0.0, "走っている exe は温め直す必要がない");
+    assert_eq!(b_score, 0.0, "a running exe does not need warming again");
 
-    // exe が 1 つだけ紐づく map では `1 - (1 - s) = s` になるので、その exe の
-    // スコアがそのまま出る。
+    // For a map tied to only one exe, `1 - (1 - s) = s`, so that exe's
+    // score comes out as is.
     let map_score = prediction
         .map_scores
         .get(&map_id)
@@ -92,10 +92,11 @@ fn the_model_scores_a_stopped_exe_from_an_edge_to_a_running_one() {
     assert!((map_score - a_score).abs() < 1e-3);
 }
 
-/// 訓練と推論が同じモデルの中で噛み合うこと。
+/// Training and inference mesh inside the same model.
 ///
-/// 分割前は訓練が `ModelUpdater`、推論が `Predictor` にあり、両者が `Stores` の
-/// グラフを介して繋がっていた。同じ実装の中で完結することを確かめる。
+/// Before the split, training lived in `ModelUpdater` and inference in `Predictor`, and the two
+/// were connected through the graph in `Stores`. This checks it is self-contained in one
+/// implementation.
 #[test]
 fn learning_then_predicting_needs_no_shared_store() {
     let config = Config::default();
@@ -122,16 +123,20 @@ fn learning_then_predicting_needs_no_shared_store() {
     };
     model.learn(ctx);
 
-    assert_eq!(model.size(), Some(1), "活動中の対に辺が張られる");
+    assert_eq!(
+        model.size(),
+        Some(1),
+        "an edge is drawn for the active pair"
+    );
     let prediction = model.predict(ctx);
     assert_eq!(
         prediction.exe_scores.len(),
         2,
-        "観測済みの exe は全てスコアを持つ"
+        "every observed exe has a score"
     );
 }
 
-/// map スコアの導出は予測アルゴリズムから独立して検証できること。
+/// Deriving map scores can be verified independently of the prediction algorithm.
 #[test]
 fn map_scores_combine_every_exe_that_uses_the_map() {
     let mut stores = Stores::default();
@@ -149,19 +154,20 @@ fn map_scores_combine_every_exe_that_uses_the_map() {
 
     let map_scores = derive_map_scores(&stores, &exe_scores);
 
-    // 2 つの exe が使う map は「どちらか一方でも必要になる確率」。
+    // A map used by 2 exes gets "the probability that either one of them is needed".
     // 1 - (1 - 0.5)(1 - 0.5) = 0.75
     let shared_score = map_scores.get(&shared).copied().unwrap().to_f32();
     assert!((shared_score - 0.75).abs() < 1e-2, "got {shared_score}");
 
-    // 1 つだけなら、その exe のスコアがそのまま。
+    // With only one, that exe's score as is.
     let only_a_score = map_scores.get(&only_a).copied().unwrap().to_f32();
     assert!((only_a_score - 0.5).abs() < 1e-2, "got {only_a_score}");
 }
 
-/// どの exe からも参照されない map はスコア 0。
+/// A map no exe refers to has score 0.
 ///
-/// プランナは `> 0` で絞るので、これが 0 でないと孤立した map が計画に入り続ける。
+/// The planner filters on `> 0`, so if this were not 0, isolated maps would keep getting into the
+/// plan.
 #[test]
 fn an_unreferenced_map_scores_zero() {
     let mut stores = Stores::default();
@@ -172,18 +178,19 @@ fn an_unreferenced_map_scores_zero() {
 }
 
 // ---------------------------------------------------------------------------
-// スコアの範囲（復元した proptest）
+// Score range (restored proptest)
 //
-// `predictor_scores_are_bounded` は 72d7e33 で `prediction/predictor.rs` と共に
-// 入り、c64b1f5 の再編でファイルごと消えた。代替は無いのに
-// docs/superpowers/specs/2026-08-20-predictor-plugin-design.md は今も
-// 「この proptest が通ること」を要求しているので、今の API に合わせて戻す。
+// `predictor_scores_are_bounded` came in with `prediction/predictor.rs` in 72d7e33 and
+// disappeared along with the whole file in the c64b1f5 reorganisation. There was no replacement,
+// yet docs/superpowers/specs/2026-08-20-predictor-plugin-design.md still requires "this proptest
+// passes", so it is brought back, adapted to the current API.
 //
-// 範囲が壊れると何が困るか。プランナはスコア順に予算を積むので、1 を超えた値や
-// NaN は並べ替えと予算計算を壊す（`total_cmp` を使っているのはその名残）。
+// What goes wrong if the range breaks: the planner fills the budget in score order, so values above
+// 1 or NaN break the sorting and the budget calculation (the use of `total_cmp` is a remnant of
+// that).
 // ---------------------------------------------------------------------------
 
-/// 辺 1 本ぶんの値を、`both_running_time` まで指定して組み立てる。
+/// Builds the values for one edge, with `both_running_time` specified too.
 fn edge_row_with_both(
     a: &str,
     b: &str,
@@ -204,10 +211,10 @@ fn edge_row_with_both(
 
 fn assert_bounded(label: &str, score: f16) -> Result<(), proptest::test_runner::TestCaseError> {
     let value = score.to_f32();
-    prop_assert!(!value.is_nan(), "{label}: NaN が混ざった");
+    prop_assert!(!value.is_nan(), "{label}: a NaN slipped in");
     prop_assert!(
         (0.0..=1.0).contains(&value),
-        "{label}: {value} は 0..=1 の外"
+        "{label}: {value} is outside 0..=1"
     );
     Ok(())
 }
@@ -215,7 +222,7 @@ fn assert_bounded(label: &str, score: f16) -> Result<(), proptest::test_runner::
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
-    /// 内蔵 Markov の出すスコアが常に 0..=1 に収まること。
+    /// The scores from the built-in Markov always stay within 0..=1.
     #[test]
     fn predictor_scores_are_bounded(
         exe_count in 0usize..8usize,
@@ -313,10 +320,11 @@ proptest! {
         }
     }
 
-    /// プロセス外の予測器が返したスコアは、単位区間に収まるものだけが通ること。
+    /// Only scores within the unit interval get through from an out-of-process predictor.
     ///
-    /// 境界で弾くのは `verify_scores`。ここを素通りした NaN は f16 を経て並べ替えを
-    /// 壊し、1 を超えた値は予算計算を狂わせる。
+    /// `verify_scores` is what rejects them at the boundary. A NaN that slipped past here would
+    /// break the sorting after going through f16, and values above 1 would throw off the budget
+    /// calculation.
     #[test]
     fn plugin_scores_cannot_escape_the_unit_interval(
         raw in prop::collection::vec(prop::num::f32::ANY, 0..24),
@@ -335,24 +343,24 @@ proptest! {
             ScoreVerdict::Accepted { exes, rejected } => {
                 prop_assert_eq!(
                     rejected, expected_rejected,
-                    "弾いた数が合わない"
+                    "the number rejected does not match"
                 );
                 exes
             }
             ScoreVerdict::StaleScanId { expected, got } => {
-                prop_assert!(false, "scan_id は合わせてある: {expected} vs {got}");
+                prop_assert!(false, "scan_id was matched up: {expected} vs {got}");
                 return Ok(());
             }
         };
         for (_, score) in &accepted {
-            prop_assert!(!score.is_nan(), "NaN が通った");
+            prop_assert!(!score.is_nan(), "a NaN got through");
             prop_assert!(
                 (0.0..=1.0).contains(score),
-                "{score} は 0..=1 の外"
+                "{score} is outside 0..=1"
             );
         }
 
-        // 通ったスコアを map へ伝播しても範囲は保つ。
+        // Propagating the scores that got through to maps keeps them in range.
         let mut stores = Stores::default();
         let mut exe_scores = FxHashMap::default();
         for (i, (_, score)) in accepted.iter().enumerate() {

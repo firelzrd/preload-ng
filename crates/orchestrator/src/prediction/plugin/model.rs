@@ -1,37 +1,38 @@
 #![forbid(unsafe_code)]
 
-//! 外部プロセスを予測モデルとして使う。
+//! Uses an external process as the prediction model.
 //!
-//! tick ごとに差分を送ってスコアを待つ。**応答が来なければ内蔵のモデルへ退避する**
-//! ので、プラグインが落ちても止まらないし遅れもしない。
+//! Each tick it sends a delta and waits for scores. **If no response arrives, it falls back to
+//! the built-in model**, so a crashed plugin neither stops nor delays anything.
 //!
-//! # 退避は必ず見えるようにする
+//! # Fallback is always made visible
 //!
-//! プラグインが死んで内蔵の Markov が動いているのに気づかないと、利用者は自分の
-//! モデルを評価しているつもりで `bench accuracy` の数字を読むことになる。
-//! [`PredictorStatus`] に「設定した名前」と「実際に出した名前」を分けて載せ、
-//! 食い違いを表に出す。
+//! If users do not notice that the plugin has died and the built-in Markov model is running,
+//! they read the `bench accuracy` numbers believing they are evaluating their own model.
+//! [`PredictorStatus`] carries "the configured name" and "the name that actually produced the
+//! scores" separately, so the mismatch shows.
 //!
-//! # `learn` で送り、`predict` で受け取る
+//! # Send in `learn`, receive in `predict`
 //!
-//! tick はプラグインの学習材料でもあるので、`dopredict = false`（prefetch を
-//! 止めている）の間も送り続ける。止めるとプラグインのモデルだけが観測の空白を
-//! 挟むことになる。送った tick の答えを取りに行かないことはあるが、それは
-//! こちらの都合なので `stale_responses` には数えない。
+//! Ticks are also the plugin's training material, so they keep being sent while
+//! `dopredict = false` (prefetch stopped). Stopping them would leave a gap in the observations
+//! of the plugin's model alone. Sometimes the answer to a sent tick is not collected, but that is
+//! for our own reasons, so it is not counted in `stale_responses`.
 //!
-//! # 退避先も学ばせる
+//! # The fallback learns too
 //!
-//! プラグインが走っている間も内蔵モデルに `learn` を通す。冷えた退避先に
-//! 落ちるのでは退避の意味がない。永続化されるのも退避先の状態で、プラグインは
-//! 自分の状態を自分で持つ。
+//! While the plugin is running, `learn` still goes through the built-in model. Falling back to a
+//! cold model would defeat the point of the fallback. What gets persisted is also the fallback's
+//! state; the plugin keeps its own state itself.
 //!
-//! # 書き込みでも待たない
+//! # Writing does not wait either
 //!
-//! tick は `learn` の中で同期的に送る。パイプへのブロッキング書き込みは、相手が
-//! 読まなければバッファ（Linux で 64 KiB）が埋まったところで止まるので、入力を
-//! 読まなくなったプラグイン 1 つで tick が返らなくなる（実測: running 2000 件の
-//! tick で 1 回目の `learn` が戻らなかった）。stdin は非ブロッキングにして書き残しを
-//! 持ち越し、1 サイクルかけて少しも読まれなかったらプラグインを畳む（`stalls`）。
+//! The tick is sent synchronously inside `learn`. A blocking write to a pipe stops once the
+//! buffer (64 KiB on Linux) fills up if the other side does not read, so a single plugin that
+//! stops reading its input would keep the tick from returning (measured: with a tick of 2000
+//! running entries, the first `learn` never returned). stdin is non-blocking, unwritten data is
+//! carried over, and if not a single byte is read over one cycle the plugin is shut down
+//! (`stalls`).
 
 use super::protocol::{
     DaemonMessage, PROTOCOL_VERSION, PluginMessage, ScoreVerdict, verify_scores,
@@ -51,113 +52,116 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-/// プラグインの stdout の 1 行の上限。
+/// Upper bound on one line of the plugin's stdout.
 ///
-/// `scores` は exe の数だけ要素を持つので、観測プラグインの行よりずっと長い。
-/// 実測のモデル（exe 数千）で 1 MiB に届かない。改行を送らずに書き続ける
-/// プラグインでメモリを伸ばさないための上限で、超えた行は捨てる。
+/// `scores` has one entry per exe, so its lines are much longer than those of observation
+/// plugins. With a measured model (a few thousand exes) they stay under 1 MiB. The bound keeps a
+/// plugin that writes without ever sending a newline from growing memory; longer lines are
+/// discarded.
 const MAX_LINE: usize = 4 * 1024 * 1024;
 
-/// リーダースレッドからの受信を溜めておく上限（メッセージ数）。
+/// Upper bound on queued messages received from the reader thread (number of messages).
 ///
-/// 埋まるとリーダーが読むのを止め、プラグインの書き込みが詰まる。溢れた分を
-/// デーモンのメモリで受け止めない。tick ごとに `drain` するので、正常な
-/// プラグインがここに届くことはない。
+/// When it fills up the reader stops reading and the plugin's writes block. Overflow is not
+/// absorbed in the daemon's memory. The queue is drained every tick, so a healthy plugin never
+/// gets this far.
 const MAX_QUEUED: usize = 8;
 
-/// 書き残しがあるとき、応答を待つ合間に押し込む間隔。
+/// Interval at which unwritten data is pushed while waiting for the response.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
-/// 起動に失敗し続けるときの、試行の間隔の上限（tick 数）。
+/// Upper bound on the interval between attempts when startup keeps failing (in ticks).
 ///
-/// 起動は tick の中で同期的に行い、`ready` を返さないプラグインには毎回
-/// `ready_timeout` だけ tick が止まる。失敗が続くたびに間隔を 1, 2, 4, … tick と
-/// 倍にし、ここで頭打ちにする。既定の cycle（20 秒）で約 10 分に 1 回。
+/// Startup happens synchronously inside the tick, and a plugin that never returns `ready` stops
+/// the tick for `ready_timeout` every time. Each consecutive failure doubles the interval to
+/// 1, 2, 4, ... ticks, capped here. With the default cycle (20 seconds) that is about once every
+/// 10 minutes.
 const MAX_SPAWN_INTERVAL: u32 = 32;
 
-/// 予測モデルプラグインの起動設定。
+/// Startup settings for the prediction model plugin.
 #[derive(Debug, Clone)]
 pub struct PluginModelConfig {
     pub command: PathBuf,
     pub args: Vec<String>,
-    /// exec 前に降格するユーザ（uid, gid）。
+    /// User (uid, gid) to drop to before exec.
     pub drop_to: Option<(u32, u32)>,
-    /// 応答を待つ上限。既定は cycle の 1/4。
+    /// Upper bound on waiting for a response. The default is 1/4 of cycle.
     ///
-    /// これは tick 全体の予算を予測モデルが食い潰さないための上限であって、
-    /// プラグインの応答時間の目安ではない。
+    /// This bound keeps the prediction model from eating up the whole tick's budget; it is not a
+    /// guide to how fast the plugin should respond.
     pub timeout: Duration,
-    /// 起動して `ready` が返るまで待つ上限。
+    /// Upper bound on waiting for `ready` after startup.
     ///
-    /// [`timeout`](Self::timeout) と**別の量**。応答待ちは毎サイクル発生する
-    /// 予算だが、起動待ちはプラグインが落ちたときだけの一度きり。同じ値を
-    /// 共有させると、応答の予算を絞るほど起動しにくくなる — インタプリタ系の
-    /// プラグインは import だけで応答予算を超えうる。
+    /// A **different quantity** from [`timeout`](Self::timeout). Waiting for a response is a
+    /// budget spent every cycle, while waiting for startup happens only once, when the plugin has
+    /// died. Sharing one value would make startup harder the tighter the response budget is:
+    /// interpreted plugins can exceed the response budget with their imports alone.
     ///
-    /// 既定は `timeout` と同じにしてある。ここを長くすると、その分だけ tick が
-    /// 止まる（起動待ちは tick の中で同期的に行われる）。
+    /// The default is the same as `timeout`. Making it longer stops the tick for that much longer
+    /// (waiting for startup happens synchronously inside the tick).
     pub ready_timeout: Duration,
 }
 
-/// どの予測モデルが実際に動いているか。
+/// Which prediction model is actually running.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PredictorStatus {
-    /// 設定で指定されたモデルの名前。
+    /// Name of the model given in the configuration.
     pub configured: String,
-    /// 直近の tick で実際にスコアを出した実装の名前。
+    /// Name of the implementation that actually produced the scores in the most recent tick.
     ///
-    /// `configured` と違うなら退避している。消費側はこれを目立たせること。
+    /// If it differs from `configured`, a fallback is in effect. Consumers should make this
+    /// stand out.
     pub active: String,
-    /// 退避した回数の累計。
+    /// Total number of fallbacks.
     pub fallbacks: u64,
-    /// 応答が間に合わなかった回数の累計。
+    /// Total number of responses that did not arrive in time.
     pub timeouts: u64,
-    /// 求めた tick と違う応答を捨てた回数の累計。
+    /// Total number of responses discarded for answering a different tick than requested.
     pub stale_responses: u64,
-    /// 範囲外・相対パスとして落としたスコアの累計。
+    /// Total number of scores dropped for being out of range or relative paths.
     pub rejected_scores: u64,
-    /// プラグインが返した、モデルに存在しないパスの累計。
+    /// Total number of paths returned by the plugin that do not exist in the model.
     pub unknown_paths: u64,
-    /// 入力を 1 サイクル読まなかったプラグインを畳んだ回数の累計。
+    /// Total number of times a plugin was shut down for not reading its input for one cycle.
     pub stalls: u64,
 }
 
 pub struct PluginModel {
     config: PluginModelConfig,
     fallback: Box<dyn PredictionModel>,
-    /// 走っているプラグイン。`None` なら次の tick で起動を試みる。
+    /// The running plugin. `None` means startup is attempted at the next tick.
     running: Option<RunningPlugin>,
-    /// 送ったが、まだ答えを受け取っていない tick。
+    /// A tick that was sent but whose answer has not been received yet.
     ///
-    /// `learn` で立て、`predict` で下ろす。`predict` が呼ばれない tick
-    /// （`dopredict = false`）では立ったまま次の `learn` に持ち越され、そこで
-    /// 「自分で取りに行かなかった答え」として黙って捨てられる。
+    /// Set in `learn` and cleared in `predict`. In ticks where `predict` is not called
+    /// (`dopredict = false`) it stays set and is carried over to the next `learn`, where it is
+    /// silently discarded as "an answer we did not go and collect ourselves".
     pending: Option<u64>,
     status: PredictorStatus,
-    /// 直前の起動失敗の理由。
+    /// Reason for the last startup failure.
     ///
-    /// 起動は毎 tick 試みるので、毎回 `warn!` すると同じ行でログが埋まる。理由が
-    /// 変わったときだけ `warn!` に出す。`debug!` だけだと、権限の降格に失敗して
-    /// 一度も起動していないことに気づけない。
+    /// Startup is attempted every tick, so a `warn!` each time would flood the log with the same
+    /// line. It goes to `warn!` only when the reason changes. With `debug!` alone, nobody would
+    /// notice that dropping privileges failed and the plugin never started.
     last_spawn_error: Option<String>,
-    /// 連続した起動失敗の回数。起動できたら 0 に戻る。
+    /// Number of consecutive startup failures. Reset to 0 once startup succeeds.
     spawn_failures: u32,
-    /// 次に起動を試みるまでに見送る tick の数。
+    /// Number of ticks to skip before the next startup attempt.
     spawn_skips: u32,
 }
 
 struct RunningPlugin {
     child: Child,
     outbox: Outbox,
-    /// リーダースレッドからのメッセージ。
+    /// Messages from the reader thread.
     rx: Receiver<PluginMessage>,
     name: String,
-    /// 起動したときに見た `/proc/<pid>` の開始時刻。
+    /// Start time of `/proc/<pid>` seen at startup.
     ///
-    /// PID だけでは「今のその PID が自分が起動したやつだ」とは言えない。回収した
-    /// PID は再利用される。開始時刻を添えておくと、後で殺そうとしたときに
-    /// 別プロセスへ化けているのを見分けられる。
+    /// A PID alone cannot tell that "the process with that PID now is the one we started": PIDs
+    /// are reused once reaped. With the start time attached, a later attempt to kill it can tell
+    /// whether the PID has turned into a different process.
     start_time: Option<u64>,
 }
 
@@ -188,7 +192,7 @@ impl PluginModel {
         self.status.clone()
     }
 
-    /// 内蔵のモデルで代替する。
+    /// Substitutes the built-in model.
     fn fall_back(&mut self, ctx: ModelContext<'_>, reason: &str) -> Prediction {
         self.status.fallbacks += 1;
         self.status.active = self.fallback.name().to_string();
@@ -196,7 +200,7 @@ impl PluginModel {
         self.fallback.predict(ctx)
     }
 
-    /// プラグインが走っていなければ起動する。
+    /// Starts the plugin if it is not running.
     fn ensure_running(&mut self) {
         if self.running.is_some() {
             return;
@@ -213,9 +217,10 @@ impl PluginModel {
                 self.spawn_failures = 0;
             }
             Err(err) => {
-                // 失敗が続くほど間隔を空ける（`MAX_SPAWN_INTERVAL`）。1 回目の
-                // 失敗の直後は次の tick で試す。走っていたプラグインが落ちた
-                // ときは失敗が 0 から数え直しなので、すぐに起動し直す。
+                // The longer the failures go on, the longer the interval
+                // (`MAX_SPAWN_INTERVAL`). Right after the first failure, the next tick tries
+                // again. When a running plugin dies, failures are counted again from 0, so it is
+                // restarted immediately.
                 self.spawn_failures = self.spawn_failures.saturating_add(1);
                 let interval = 1u32
                     .checked_shl(self.spawn_failures - 1)
@@ -233,12 +238,12 @@ impl PluginModel {
         }
     }
 
-    /// 溜まっている受信を捨てる。
+    /// Discards queued messages.
     ///
-    /// 前の tick で遅れて届いた答えが残っていると、今回の答えと取り違える。
-    /// ただし `pending` に残っているもの（`predict` を呼ばなかった tick の答え）は
-    /// こちらの都合で取りに行かなかっただけなので、プラグインの落ち度として
-    /// 数えない。
+    /// An answer from a previous tick that arrived late would be mistaken for this tick's
+    /// answer. However, what is left in `pending` (the answer to a tick for which `predict` was
+    /// not called) was only not collected for our own reasons, so it is not counted as the
+    /// plugin's fault.
     fn drain(&mut self) {
         let unconsumed = self.pending.take();
         let mut stale = 0u64;
@@ -260,14 +265,14 @@ impl PluginModel {
         self.status.stale_responses += stale;
     }
 
-    /// tick を送る。送れたら `true`。
+    /// Sends the tick. Returns `true` if it was sent.
     ///
-    /// 「送れた」は書き切れたことを意味しない。書き残しは `await_scores` の待ちの
-    /// 合間と次の `send_tick` で押し込む。
+    /// "Sent" does not mean fully written. Unwritten data is pushed between waits in
+    /// `await_scores` and in the next `send_tick`.
     fn send_tick(&mut self, ctx: &ModelContext<'_>) -> bool {
         enum Outcome {
             Sent,
-            /// 前の tick を読み進めてはいるが、まだ書き切れていない。
+            /// Still working through the previous tick, which is not fully written yet.
             Behind,
             Stalled,
             Failed(io::Error),
@@ -280,9 +285,9 @@ impl PluginModel {
             let outbox = &mut plugin.outbox;
             match outbox.flush() {
                 Err(err) => Outcome::Failed(err),
-                // 1 サイクルかけて 1 バイトも読まれなかった。入力を読んでいない。
+                // Not a single byte was read over one cycle. It is not reading its input.
                 Ok(0) if !outbox.is_empty() => Outcome::Stalled,
-                // 書き残しの後ろに積むと際限なく伸びる。この tick は送らない。
+                // Queuing behind unwritten data would grow without bound. This tick is not sent.
                 Ok(_) if !outbox.is_empty() => Outcome::Behind,
                 Ok(_) => match outbox.push(&build_tick(ctx)).and_then(|()| outbox.flush()) {
                     Ok(_) => Outcome::Sent,
@@ -305,25 +310,26 @@ impl PluginModel {
             }
             Outcome::Failed(err) => {
                 warn!(?err, "failed to send tick to the predictor plugin");
-                // `running = None` にするだけでは子プロセスを回収しない。生きたまま
-                // 捨てられた子は later にゾンビとして積み上がり、孫は孤児になる。
+                // Setting `running = None` alone does not reap the child. A child dropped while
+                // alive later piles up as a zombie, and its grandchildren become orphans.
                 self.stop_plugin();
                 false
             }
         }
     }
 
-    /// プラグインを止めて回収し、`running` を空にする。
+    /// Stops and reaps the plugin and empties `running`.
     ///
-    /// `Option` を `None` にするだけの畳み方は禁止。`Child` は放置すると
-    /// 終了後にゾンビとして残り、再起動を繰り返すプラグインではそれが積み上がる。
+    /// Shutting down by merely setting the `Option` to `None` is forbidden. A neglected `Child`
+    /// stays behind as a zombie after it exits, and with a plugin that keeps restarting they
+    /// pile up.
     fn stop_plugin(&mut self) {
         if let Some(plugin) = self.running.take() {
             reap(plugin);
         }
     }
 
-    /// 送った tick の答えを待つ。取れなければ `None`。
+    /// Waits for the answer to the sent tick. `None` if it could not be obtained.
     fn await_scores(&mut self, scan_id: u64) -> Option<Vec<(PathBuf, f32)>> {
         if self.pending != Some(scan_id) {
             return None;
@@ -336,8 +342,8 @@ impl PluginModel {
             loop {
                 let plugin = self.running.as_mut()?;
                 let mut remaining = deadline.saturating_duration_since(Instant::now());
-                // 書き残しがあれば待つ合間に押し込む。tick がパイプのバッファより
-                // 大きくても、読んでいるプラグインには期限内に全部届く。
+                // Push any unwritten data between waits. Even if the tick is larger than the
+                // pipe buffer, a plugin that is reading receives all of it within the deadline.
                 if !plugin.outbox.is_empty() {
                     if let Err(err) = plugin.outbox.flush() {
                         warn!(?err, "failed to send tick to the predictor plugin");
@@ -368,8 +374,8 @@ impl PluginModel {
                     Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
                     Err(RecvTimeoutError::Timeout) => {
                         self.status.timeouts += 1;
-                        // プラグインは畳まない。遅いだけなら次の tick で間に合う
-                        // かもしれず、起動し直すほうが高くつく。
+                        // The plugin is not shut down. If it is merely slow it may make it in
+                        // time at the next tick, and restarting costs more.
                         return None;
                     }
                     Err(RecvTimeoutError::Disconnected) => {
@@ -380,8 +386,8 @@ impl PluginModel {
             }
         };
         if died {
-            // 受信端が切れた・パイプが切れた = 子プロセスは終わっているか、もう
-            // 話を聞かない。それでも回収しないとゾンビが残る。
+            // The receiver or the pipe is closed = the child has exited or no longer listens.
+            // It still has to be reaped, or a zombie is left behind.
             self.stop_plugin();
         }
         None
@@ -390,7 +396,7 @@ impl PluginModel {
 
 impl PredictionModel for PluginModel {
     fn learn(&mut self, ctx: ModelContext<'_>) {
-        // 退避先も学ばせる。冷えたモデルに落ちるのでは退避の意味がない。
+        // The fallback learns too. Falling back to a cold model would defeat the point.
         self.fallback.learn(ctx);
 
         self.ensure_running();
@@ -413,8 +419,8 @@ impl PredictionModel for PluginModel {
                 Some(id) => {
                     exe_scores.insert(id, f16::from_f32(score));
                 }
-                // モデルに無い exe。プラグインが独自に知っているものを返して
-                // きても prefetch はできない。数えて捨てる。
+                // An exe not in the model. Even if the plugin returns something it knows on its
+                // own, it cannot be prefetched. Count it and drop it.
                 None => unknown += 1,
             }
         }
@@ -425,20 +431,20 @@ impl PredictionModel for PluginModel {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| self.status.configured.clone());
 
-        // プラグインは exe のスコアだけを返す。map への伝播は既定の式で行う。
-        // `MapKey`（パス + オフセット + 長さ）を線に載せずに済ませるための
-        // 契約で、重み付きの導出をしたいモデルは内蔵側で実装する。
+        // The plugin returns only exe scores. Propagation to maps uses the default formula.
+        // This contract avoids sending `MapKey` (path + offset + length) over the wire; models
+        // that want a weighted derivation are implemented on the built-in side.
         Prediction {
             map_scores: derive_map_scores(stores, &exe_scores),
             exe_scores,
         }
     }
 
-    /// 永続化するのは**退避先の状態**。
+    /// What gets persisted is **the fallback's state**.
     ///
-    /// プラグインのモデルは別プロセスの持ち物で、デーモンからは中身が見えない。
-    /// 保存する名前と版も退避先が名乗るので、プラグインを外しても内蔵モデルの
-    /// 状態がそのまま読める。
+    /// The plugin's model belongs to a separate process, and the daemon cannot see inside it.
+    /// The fallback also names the saved name and version itself, so the built-in model's state
+    /// stays readable as is even after the plugin is removed.
     fn save_state(&self, stores: &Stores) -> ModelState {
         self.fallback.save_state(stores)
     }
@@ -451,11 +457,11 @@ impl PredictionModel for PluginModel {
         &self.status.active
     }
 
-    /// プラグインが走っているあいだは `None`。
+    /// `None` while the plugin is running.
     ///
-    /// プラグインの状態は別プロセスにあり、数えようがない。退避先の数を出すと
-    /// 「今のモデルはこれだけ覚えている」と読まれてしまう。退避しているときだけ
-    /// 退避先の数が正しい答えになる。
+    /// The plugin's state lives in a separate process and cannot be counted. Reporting the
+    /// fallback's count would be read as "this is how much the current model remembers". Only
+    /// while falling back is the fallback's count the right answer.
     fn size(&self) -> Option<usize> {
         if self.running.is_some() {
             None
@@ -484,19 +490,19 @@ impl Drop for PluginModel {
     }
 }
 
-/// 走っているプラグインを止めて回収する。
+/// Stops and reaps the running plugin.
 fn reap(plugin: RunningPlugin) {
     reap_child(plugin.child, plugin.start_time);
 }
 
-/// 子プロセスをプロセスグループごと止めて回収する。
+/// Stops and reaps a child process together with its process group.
 ///
-/// 観測プラグインと同じ理由（`observation::plugin::source::reap` 参照）。
-/// 直接の子だけ殺すと、シェルラッパの孫がパイプを握ったまま残る。
+/// For the same reason as observation plugins (see `observation::plugin::source::reap`).
+/// Killing only the direct child leaves a shell wrapper's grandchild holding the pipe.
 ///
-/// ただし **killpg を撃つのは「まだ自分の子である」と確かめられたときだけ**。
-/// `killpg(pgid)` は `pgid` を先頭とするグループ全員に届くので、その PID が
-/// 別プロセスへ化けていれば無関係なプロセスグループを殺してしまう。
+/// However, **killpg is fired only when it can be confirmed that the process is still our
+/// child**. `killpg(pgid)` reaches every member of the group led by `pgid`, so if that PID has
+/// turned into a different process, an unrelated process group would be killed.
 fn reap_child(mut child: Child, start_time: Option<u64>) {
     let pid = child.id();
     if group_is_still_ours(pid, start_time) {
@@ -504,31 +510,31 @@ fn reap_child(mut child: Child, start_time: Option<u64>) {
         use nix::unistd::Pid;
         let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
     }
-    // グループへの送信が効かなかった場合の保険。未回収の子の PID は再利用され
-    // ないので、自分の子への `kill` は安全なはず。上の検査とは別に送る。
+    // Insurance in case sending to the group did not work. The PID of an unreaped child is not
+    // reused, so `kill` on our own child should be safe. Sent independently of the check above.
     let _ = child.kill();
-    // 回収しないとゾンビが残る。再起動を繰り返すプラグインで積み上がる。
+    // Without reaping, a zombie is left behind. They pile up with a plugin that keeps restarting.
     let _ = child.wait();
 }
 
-/// `/proc/<pid>/stat` の開始時刻（起動からのクロックティック）。
+/// Start time from `/proc/<pid>/stat` (clock ticks since boot).
 ///
-/// プロセスが無ければ `None`。PID だけでは同一性を確かめられない。回収した PID は
-/// 再利用されるからだ。開始時刻を添えると、同じ PID に化けた別プロセスを
-/// 見分けられる。
+/// `None` if the process does not exist. A PID alone cannot confirm identity, because reaped
+/// PIDs are reused. With the start time attached, a different process that took over the same
+/// PID can be told apart.
 fn process_start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // 2 番目のフィールド（comm）は空白も括弧も含みうる。最後の ')' から後ろを
-    // 割るのがこのファイルの慣れた読み方。
+    // The second field (comm) can contain spaces and parentheses. Splitting what follows the
+    // last ')' is the usual way this file reads it.
     let tail = stat.rsplit_once(')')?.1;
-    // tail の 0 番目が 3 番目のフィールド（state）。開始時刻は 22 番目なので 19。
+    // Index 0 of tail is the third field (state). The start time is the 22nd field, so 19.
     tail.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// その PID がまだ「自分が起動したあのプロセス」かどうか。
+/// Whether that PID is still "the very process we started".
 ///
-/// 開始時刻が読めない（もう居ない）なら `false`。確認できない相手にシグナルを
-/// 送らないほうが安全だ。
+/// `false` if the start time cannot be read (the process is gone). It is safer not to send
+/// signals to a process that cannot be confirmed.
 fn group_is_still_ours(pid: u32, recorded_start: Option<u64>) -> bool {
     match (recorded_start, process_start_time(pid)) {
         (Some(recorded), Some(current)) => {
@@ -557,12 +563,12 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
         .process_group(0);
 
     if let Some((uid, gid)) = config.drop_to {
-        // gid を先に落とす。uid を先だと gid を変える権限が無くなる。
+        // Drop gid first. Dropping uid first would remove the privilege to change gid.
         command.gid(gid).uid(uid);
     }
 
     let mut child = command.spawn()?;
-    // 起動した直後に開始時刻を控えておく。後で killpg を撃つときの照合に使う。
+    // Record the start time right after startup. It is checked later before firing killpg.
     let start_time = process_start_time(child.id());
     let stdin = child
         .stdin
@@ -574,12 +580,12 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
         .ok_or_else(|| std::io::Error::other("predictor plugin stdout was not captured"))?;
 
     let mut outbox = Outbox::new(stdin)?;
-    // 空のパイプに数十バイト。書き残しが出ることはない。
+    // A few dozen bytes into an empty pipe. Nothing is left unwritten.
     outbox.push(&DaemonMessage::hello())?;
     outbox.flush()?;
 
-    // stderr はデーモンのログへ。プラグインの診断が消えると「動かない」以上の
-    // ことが分からなくなる。
+    // stderr goes to the daemon's log. If the plugin's diagnostics were lost, nothing beyond
+    // "it does not work" could be found out.
     if let Some(stderr) = child.stderr.take() {
         let _ = std::thread::Builder::new()
             .name("predictor-plugin-err".into())
@@ -601,7 +607,7 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
             for line in BoundedLines::new(BufReader::new(stdout), MAX_LINE) {
                 let line = match line {
                     Ok(Line::Text(line)) => line,
-                    // 1 行使えなくても読み続ける。壊れた JSON と同じ扱い。
+                    // Keep reading even if one line is unusable. Treated like broken JSON.
                     Ok(bad) => {
                         debug!(?bad, "unusable line from the predictor plugin");
                         continue;
@@ -612,7 +618,7 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
                     continue;
                 }
                 match serde_json::from_str::<PluginMessage>(&line) {
-                    // 送信先が消えていたら読むのをやめる。
+                    // Stop reading if the receiver is gone.
                     Ok(message) => {
                         if tx.send(message).is_err() {
                             return;
@@ -623,8 +629,8 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
             }
         })?;
 
-    // ready を待つ。ここで待つのは、版の不一致を最初の tick より前に検出する
-    // ため。来なければ起動失敗として扱う。
+    // Wait for ready. Waiting here detects a version mismatch before the first tick. If it does
+    // not arrive, treat it as a startup failure.
     let name = match rx.recv_timeout(config.ready_timeout) {
         Ok(PluginMessage::Ready { name, protocol }) if protocol == PROTOCOL_VERSION => name,
         Ok(PluginMessage::Ready { protocol, .. }) => {
@@ -656,10 +662,10 @@ fn spawn(config: &PluginModelConfig) -> std::io::Result<RunningPlugin> {
     })
 }
 
-/// プラグインの stdin。書き込みでブロックしない（モジュール冒頭を参照）。
+/// The plugin's stdin. Writes do not block (see the top of the module).
 struct Outbox {
     stdin: ChildStdin,
-    /// まだパイプに入っていないバイト列。
+    /// Bytes not yet in the pipe.
     pending: Vec<u8>,
 }
 
@@ -678,16 +684,16 @@ impl Outbox {
         self.pending.is_empty()
     }
 
-    /// 1 行積む。書くのは [`flush`](Self::flush)。
+    /// Queues one line. Writing is done by [`flush`](Self::flush).
     fn push(&mut self, message: &DaemonMessage) -> io::Result<()> {
         serde_json::to_writer(&mut self.pending, message).map_err(io::Error::other)?;
         self.pending.push(b'\n');
         Ok(())
     }
 
-    /// パイプが受け取るだけ書き、書いたバイト数を返す。
+    /// Writes as much as the pipe accepts and returns the number of bytes written.
     ///
-    /// パイプが埋まっていれば途中で戻る。相手が読み端を閉じていれば `EPIPE`。
+    /// Returns partway if the pipe is full. `EPIPE` if the other side has closed its read end.
     fn flush(&mut self) -> io::Result<usize> {
         let mut written = 0;
         while written < self.pending.len() {
@@ -704,7 +710,7 @@ impl Outbox {
     }
 }
 
-/// 送る差分を組み立てる。
+/// Builds the delta to send.
 fn build_tick(ctx: &ModelContext<'_>) -> DaemonMessage {
     let paths =
         |keys: &[ExeKey]| -> Vec<PathBuf> { keys.iter().map(|k| k.path().to_path_buf()).collect() };
@@ -732,7 +738,7 @@ fn build_tick(ctx: &ModelContext<'_>) -> DaemonMessage {
     }
 }
 
-/// 送信側が消えた受信端。テストで「応答が来ない」を作るのに使う。
+/// A receiver whose sender is gone. Tests use it to create "no response arrives".
 #[cfg(test)]
 fn dead_receiver() -> Receiver<PluginMessage> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -752,12 +758,12 @@ mod tests {
     use crate::stores::Stores;
     use std::sync::mpsc::TryRecvError;
 
-    /// 固定のスコアを返すダミー。退避先として使う。
+    /// Dummy that returns fixed scores. Used as the fallback.
     #[derive(Debug, Default)]
     struct Fixed {
         name: &'static str,
         score: f32,
-        /// `learn` が呼ばれた回数。退避先も学ぶことを確かめる。
+        /// Number of times `learn` was called. Checks that the fallback learns too.
         learned: usize,
     }
 
@@ -795,8 +801,8 @@ mod tests {
         }
     }
 
-    /// 1 tick 回して予測を返す。`learn` が先、`predict` が後という順番は
-    /// エンジンの契約なので、テストでもそう呼ぶ。
+    /// Runs one tick and returns the prediction. `learn` first, `predict` second is the engine's
+    /// contract, so tests call them that way too.
     fn tick(model: &mut PluginModel, ctx: ModelContext<'_>) -> Prediction {
         model.learn(ctx);
         model.predict(ctx)
@@ -812,7 +818,7 @@ mod tests {
         stores
     }
 
-    /// テスト用の文脈。`scan_id` は 1 固定で足りる（1 tick しか回さない）。
+    /// Context for tests. A fixed `scan_id` of 1 is enough (only one tick is run).
     fn ctx<'a>(stores: &'a Stores, delta: &'a ModelDelta) -> ModelContext<'a> {
         ModelContext {
             stores,
@@ -828,21 +834,21 @@ mod tests {
             args: Vec::new(),
             drop_to: None,
             timeout: Duration::from_millis(timeout_ms),
-            // 起動待ちは応答待ちと別にたっぷり取る。テストは並列に走るので、
-            // シェルの起動が数百 ms かかることがある。ここを応答待ちと共有すると
-            // 「応答が来ない」を検証したいテストが「起動が間に合わない」で
-            // 落ちる（実際に落ちた）。
+            // Startup gets a generous wait, separate from the response wait. Tests run in
+            // parallel, so starting the shell can take a few hundred ms. Sharing this with the
+            // response wait makes tests meant to check "no response arrives" fail with "startup
+            // did not make it in time" (they actually did).
             ready_timeout: Duration::from_secs(10),
         }
     }
 
-    /// 与えた本体をシェルに渡すプラグインを作る。
+    /// Builds a plugin that passes the given body to the shell.
     ///
-    /// スクリプトを**ファイルに書かない**。書いた直後に exec すると、他スレッドの
-    /// `fork` がその書き込み用 fd を継承している窓で `ETXTBSY` になる。テストが
-    /// 並列に走るとこれを踏み、「応答が来ない」を検証したいテストが
-    /// 「起動できなかった」で落ちる（実際に 10 回に 1 回ほど落ちた）。
-    /// `sh -c` に渡せばファイルが介在せず、競合そのものが消える。
+    /// The script is **not written to a file**. Exec'ing right after writing hits `ETXTBSY` in
+    /// the window where another thread's `fork` has inherited the write fd. With tests running in
+    /// parallel this happens, and tests meant to check "no response arrives" fail with "could
+    /// not start" (it actually failed about once in 10 runs). Passing it to `sh -c` involves no
+    /// file, so the race disappears altogether.
     fn script(_dir: &std::path::Path, body: &str) -> PluginModelConfig {
         let mut config = config("/bin/sh", 3000);
         config.args = vec!["-c".to_string(), body.to_string()];
@@ -852,7 +858,7 @@ mod tests {
 
     #[test]
     fn a_missing_command_falls_back_without_failing() {
-        // プラグインが動かないことで予測が止まってはいけない。
+        // A plugin that does not work must not stop prediction.
         let stores = stores_with(&["/usr/bin/a"]);
         let mut predictor = PluginModel::new(
             config("/nonexistent/predictor", 100),
@@ -860,20 +866,21 @@ mod tests {
         );
 
         let scores = tick(&mut predictor, ctx(&stores, &ModelDelta::default())).exe_scores;
-        assert_eq!(scores.len(), 1, "退避先のスコアが出る");
+        assert_eq!(scores.len(), 1, "the fallback's scores come out");
         assert_eq!(predictor.status().fallbacks, 1);
         assert_eq!(predictor.status().active, "markov");
         assert_ne!(
             predictor.status().configured,
             predictor.status().active,
-            "食い違いが見えること"
+            "the mismatch is visible"
         );
     }
 
     #[test]
     fn a_plugin_that_cannot_start_is_retried_with_backoff() {
-        // 起動は tick の中で同期的に行う。ready を返さないプラグインに毎 tick
-        // ready_timeout を払わないよう、失敗が続くほど試行の間隔を空ける。
+        // Startup happens synchronously inside the tick. So that a plugin that never returns
+        // ready does not cost ready_timeout every tick, attempts are spaced further apart the
+        // longer failures go on.
         let stores = stores_with(&["/usr/bin/a"]);
         let delta = ModelDelta::default();
         let mut predictor = PluginModel::new(
@@ -881,7 +888,7 @@ mod tests {
             Box::new(Fixed::new("markov", 0.5)),
         );
 
-        // 試行は tick 1, 2, 4, 8, … 。7 tick 回すと 3 回。
+        // Attempts at ticks 1, 2, 4, 8, ... . 7 ticks give 3 attempts.
         for _ in 0..7 {
             tick(&mut predictor, ctx(&stores, &delta));
         }
@@ -889,11 +896,11 @@ mod tests {
         assert_eq!(
             predictor.status().fallbacks,
             7,
-            "見送った tick も退避先で埋める"
+            "skipped ticks are filled by the fallback too"
         );
 
         tick(&mut predictor, ctx(&stores, &delta));
-        assert_eq!(predictor.spawn_failures, 4, "tick 8 で 4 回目");
+        assert_eq!(predictor.spawn_failures, 4, "4th attempt at tick 8");
     }
 
     #[test]
@@ -912,7 +919,7 @@ mod tests {
     #[test]
     fn a_plugin_that_answers_is_used() {
         let dir = tempfile::tempdir().unwrap();
-        // hello を読み、ready を返し、tick ごとにスコアを返す。
+        // Reads hello, returns ready, and returns scores for each tick.
         let cfg = script(
             dir.path(),
             r#"read _hello
@@ -932,7 +939,7 @@ done"#,
         assert_eq!(
             scores.get(&id).copied().map(f16::to_f32),
             Some(0.75),
-            "プラグインのスコアが使われる"
+            "the plugin's scores are used"
         );
         assert_eq!(predictor.status().fallbacks, 0);
         assert_eq!(predictor.status().active, "demo");
@@ -941,7 +948,7 @@ done"#,
     #[test]
     fn a_silent_plugin_times_out_and_falls_back() {
         let dir = tempfile::tempdir().unwrap();
-        // ready は返すが、tick には応答しない。
+        // Returns ready but never answers ticks.
         let mut cfg = script(
             dir.path(),
             r#"read _hello
@@ -961,7 +968,7 @@ sleep 300"#,
         assert_eq!(status.fallbacks, 1, "status={status:?}");
     }
 
-    /// running が `n` 件の差分。tick 1 回分の行がパイプのバッファ（64 KiB）を超える。
+    /// A delta with `n` running entries. One tick's line exceeds the pipe buffer (64 KiB).
     fn big_delta(n: usize) -> ModelDelta {
         ModelDelta {
             running_now: (0..n)
@@ -973,9 +980,9 @@ sleep 300"#,
 
     #[test]
     fn a_plugin_that_stops_reading_does_not_block_the_tick() {
-        // 回帰テスト: stdin へのブロッキング書き込みで、入力を読まないプラグインに
-        // パイプのバッファが埋まると `learn` が戻らなかった。止まったときに
-        // テストごと固まらないよう、別スレッドで回して時間で判定する。
+        // Regression test: with blocking writes to stdin, `learn` never returned once the pipe
+        // buffer filled up for a plugin that does not read its input. So that a hang does not
+        // freeze the whole test, it runs on a separate thread and is judged by time.
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let dir = tempfile::tempdir().unwrap();
@@ -1009,19 +1016,23 @@ exec sleep 300"#,
 
         let (status, pid, stopped) = done_rx
             .recv_timeout(Duration::from_secs(20))
-            .expect("tick が返らない（stdin への書き込みでブロックしている）");
-        assert_eq!(status.stalls, 1, "読まないプラグインは畳む: {status:?}");
+            .expect("tick did not return (blocked writing to stdin)");
+        assert_eq!(
+            status.stalls, 1,
+            "a plugin that does not read is shut down: {status:?}"
+        );
         assert_eq!(
             status.fallbacks, 2,
-            "どちらの tick も退避先で埋める: {status:?}"
+            "both ticks are filled by the fallback: {status:?}"
         );
-        assert!(stopped, "畳んだプラグインを持ち続けない");
-        assert!(!alive(pid), "pid {pid} が生き残っている");
+        assert!(stopped, "a shut-down plugin is not kept");
+        assert!(!alive(pid), "pid {pid} survived");
     }
 
     #[test]
     fn a_tick_larger_than_the_pipe_buffer_still_reaches_a_reading_plugin() {
-        // 書き残しは応答を待つ合間に押し込む。読んでいるプラグインを畳まない。
+        // Unwritten data is pushed between waits for the response. A plugin that is reading is
+        // not shut down.
         let dir = tempfile::tempdir().unwrap();
         let cfg = script(
             dir.path(),
@@ -1043,7 +1054,7 @@ done"#,
         assert_eq!(
             scores.get(&id).copied().map(f16::to_f32),
             Some(0.75),
-            "プラグインのスコアが使われる: {status:?}"
+            "the plugin's scores are used: {status:?}"
         );
         assert_eq!(status.stalls, 0);
         assert_eq!(status.fallbacks, 0);
@@ -1051,7 +1062,7 @@ done"#,
 
     #[test]
     fn an_overlong_line_from_the_plugin_is_skipped() {
-        // 上限を超えた行は捨て、続く応答は普通に受け取る。
+        // A line over the limit is discarded, and the following response is received normally.
         let dir = tempfile::tempdir().unwrap();
         let cfg = script(
             dir.path(),
@@ -1098,7 +1109,7 @@ sleep 300"#,
         assert_eq!(
             predictor.status().active,
             "markov",
-            "版が違うプラグインは使わない"
+            "a plugin with a different version is not used"
         );
         assert!(predictor.status().fallbacks >= 1);
     }
@@ -1121,7 +1132,7 @@ done"#,
         let mut predictor = PluginModel::new(cfg, Box::new(Fixed::new("markov", 0.1)));
 
         let scores = tick(&mut predictor, ctx(&stores, &ModelDelta::default())).exe_scores;
-        assert_eq!(scores.len(), 1, "モデルに無いパスは載らない");
+        assert_eq!(scores.len(), 1, "paths not in the model are left out");
         assert_eq!(predictor.status().unknown_paths, 1);
     }
 
@@ -1159,12 +1170,12 @@ done"#,
             } => {
                 assert_eq!(scan_id, 9);
                 assert_eq!(model_time, 140);
-                assert_eq!(cycle_secs, 20, "サイクル長を伝えること");
+                assert_eq!(cycle_secs, 20, "the cycle length is passed on");
                 assert_eq!(running, vec![PathBuf::from("/usr/bin/a")]);
                 assert_eq!(started, vec![PathBuf::from("/usr/bin/a")]);
                 assert_eq!(stopped, vec![PathBuf::from("/usr/bin/b")]);
                 assert_eq!(new_exes, vec![PathBuf::from("/usr/bin/c")]);
-                // fanotify でしか見えない短命なプログラムも、使われたことは伝わる。
+                // Short-lived programs visible only through fanotify are reported as used too.
                 assert_eq!(
                     seen,
                     vec![PathBuf::from("/usr/bin/a"), PathBuf::from("/usr/bin/git")]
@@ -1176,7 +1187,7 @@ done"#,
 
     #[test]
     fn a_dead_channel_reports_disconnected_rather_than_hanging() {
-        // リーダースレッドが終わっている状態。タイムアウトを待たずに畳む。
+        // The reader thread has finished. Shut down without waiting for the timeout.
         let rx = dead_receiver();
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(30)),
@@ -1191,17 +1202,16 @@ done"#,
     }
 
     // ------------------------------------------------------------------
-    // 子プロセスの回収（ゾンビ・孤児・PID 再利用）
+    // Reaping child processes (zombies, orphans, PID reuse)
     // ------------------------------------------------------------------
 
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
     use nix::unistd::Pid;
 
-    /// このテストプロセスの子がまだ回収されていないか。
+    /// Whether a child of this test process is still unreaped.
     ///
-    /// 回収済み（または元から子ではない）なら `ECHILD` が返る。ゾンビとして
-    /// 残っていれば `Exited` で回収できてしまう。生きたまま残っていれば
-    /// `StillAlive`。
+    /// If already reaped (or never a child) `ECHILD` is returned. If it remains as a zombie,
+    /// `Exited` reaps it. If it remains alive, `StillAlive`.
     fn unreaped(pid: u32) -> bool {
         match waitpid(Pid::from_raw(pid as i32), Some(WaitPidFlag::WNOHANG)) {
             Err(nix::errno::Errno::ECHILD) => false,
@@ -1211,55 +1221,60 @@ done"#,
         }
     }
 
-    /// その PID のプロセスがまだ居るか（ゾンビも含む）。
+    /// Whether a process with that PID still exists (zombies included).
     fn alive(pid: u32) -> bool {
         std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
 
     #[test]
     fn the_start_time_of_a_live_process_is_readable() {
-        // `/proc/<pid>/stat` の 22 番目を取り違えると、生きている相手にも
-        // 「別プロセスだ」と誤って killpg を撃たなくなる。読み方自体を試す。
+        // Misreading the 22nd field of `/proc/<pid>/stat` would make the check wrongly decide
+        // "a different process" even for a live one and never fire killpg. This tests the
+        // reading itself.
         let me = std::process::id();
         assert!(
             process_start_time(me).is_some(),
-            "自分の開始時刻が読めないと何も確かめられない"
+            "nothing can be verified if our own start time cannot be read"
         );
         assert_eq!(process_start_time(u32::MAX), None);
     }
 
     #[test]
     fn a_recycled_pid_is_never_signalled() {
-        // killpg の前に「自分が起動したあのプロセスか」を確かめる検査そのもの。
+        // The check itself, done before killpg: "is this the very process we started?"
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = child.id();
         let start = process_start_time(pid).expect("a live child has a start time");
         assert!(
             group_is_still_ours(pid, Some(start)),
-            "生きている自分の子は撃ってよい"
+            "a live child of ours may be signalled"
         );
         assert!(
             !group_is_still_ours(pid, Some(start + 1)),
-            "開始時刻が違うなら別プロセス。撃ってはいけない"
+            "a different start time means a different process; must not signal"
         );
         assert!(
             !group_is_still_ours(pid, None),
-            "開始時刻を控えていない（確認できない）なら撃たない"
+            "no recorded start time (cannot be verified) means no signal"
         );
 
         let _ = child.kill();
         child.wait().unwrap();
-        assert_eq!(process_start_time(pid), None, "回収すると PID は消える");
+        assert_eq!(
+            process_start_time(pid),
+            None,
+            "the PID disappears once reaped"
+        );
         assert!(
             !group_is_still_ours(pid, Some(start)),
-            "消えた PID へは撃たない（再利用されているかもしれない）"
+            "no signal to a vanished PID (it may have been reused)"
         );
     }
 
     #[test]
     fn dropping_the_model_reaps_a_running_plugin() {
-        // 回帰テスト: `Drop` が `running` を手放すだけで、生きている子は
-        // 回収されずにゾンビとして残っていた。
+        // Regression test: `Drop` only let go of `running`, and live children were left
+        // unreaped as zombies.
         let dir = tempfile::tempdir().unwrap();
         let cfg = script(
             dir.path(),
@@ -1282,17 +1297,17 @@ sleep 300"#,
 
         drop(predictor);
 
-        assert!(!unreaped(pid), "pid {pid} が回収されずに残っている");
-        assert!(!alive(pid), "pid {pid} が生き残っている");
+        assert!(!unreaped(pid), "pid {pid} is left unreaped");
+        assert!(!alive(pid), "pid {pid} survived");
     }
 
     #[test]
     fn a_broken_pipe_reaps_the_plugin_instead_of_orphaning_it() {
-        // 回帰テスト: `send_tick` の失敗時に `running = None` するだけだと、
-        // 生きた子プロセスを捨てることになる。
+        // Regression test: just setting `running = None` when `send_tick` fails throws away a
+        // live child process.
         let dir = tempfile::tempdir().unwrap();
-        // ready を返した少し後に stdin を閉じる。閉じたあとの書き込みは
-        // EPIPE になる。
+        // Close stdin shortly after returning ready. Writes after the close fail with
+        // EPIPE.
         let cfg = script(
             dir.path(),
             r#"read _hello
@@ -1313,18 +1328,21 @@ sleep 300"#,
             .child
             .id();
 
-        // 相手が stdin を閉じるのを待つ（スクリプト側の 0.4 秒より長めに）。
+        // Wait for the other side to close stdin (a bit longer than the script's 0.4 seconds).
         std::thread::sleep(Duration::from_millis(900));
         predictor.learn(ctx(&stores, &delta));
 
-        assert!(predictor.running.is_none(), "パイプが切れたら畳む");
-        assert!(!unreaped(pid), "pid {pid} が回収されずに残っている");
-        assert!(!alive(pid), "pid {pid} が生き残っている");
+        assert!(
+            predictor.running.is_none(),
+            "shut down when the pipe breaks"
+        );
+        assert!(!unreaped(pid), "pid {pid} is left unreaped");
+        assert!(!alive(pid), "pid {pid} survived");
     }
 
     #[test]
     fn a_plugin_that_exits_is_reaped_after_the_channel_closes() {
-        // 子自身が終わり、受信端が切れた場合。終わっていても回収は必要。
+        // The child itself exited and the receiver was closed. It still has to be reaped.
         let dir = tempfile::tempdir().unwrap();
         let cfg = script(
             dir.path(),
@@ -1347,16 +1365,16 @@ read _tick"#,
         let prediction = predictor.predict(ctx(&stores, &delta));
         assert!(
             prediction.exe_scores.values().all(|s| s.to_f32() == 0.5),
-            "応答が無いので退避先が出る"
+            "no response, so the fallback's scores come out"
         );
         assert!(predictor.running.is_none());
-        assert!(!unreaped(pid), "pid {pid} が回収されずに残っている");
+        assert!(!unreaped(pid), "pid {pid} is left unreaped");
     }
 
     #[test]
     fn killpg_still_takes_the_whole_process_group() {
-        // 検査を強めた結果、killpg が効かなくなっていたら意味がない。
-        // シェルの孫（同じプロセスグループの `sleep`）まで消えることを確かめる。
+        // Tightening the check would be pointless if it made killpg stop working. This checks
+        // that even the shell's grandchild (`sleep` in the same process group) goes away.
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("grandchild.pid");
         let body = format!(
@@ -1381,8 +1399,9 @@ sleep 300"#,
             .id();
 
         let mut grandchild = None;
-        // `echo $! > file` はファイルを作ってから書く。その間に読むと空なので、
-        // 読めただけでは抜けない（空を読んで諦め、テストが落ちたことがある）。
+        // `echo $! > file` creates the file and then writes it. Reading in between gives an
+        // empty file, so a successful read alone does not end the loop (it once read the empty
+        // file, gave up, and the test failed).
         for _ in 0..250 {
             grandchild = std::fs::read_to_string(&marker)
                 .ok()
@@ -1396,13 +1415,13 @@ sleep 300"#,
 
         drop(predictor);
 
-        assert!(!alive(pid), "子本体が消えていない");
+        assert!(!alive(pid), "the child itself is still there");
         for _ in 0..50 {
             if !alive(grandchild) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("孫のプロセス {grandchild} が生き残っている（killpg が効いていない）");
+        panic!("grandchild process {grandchild} survived (killpg is not working)");
     }
 }

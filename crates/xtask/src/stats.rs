@@ -1,25 +1,26 @@
-//! 計測値の要約。
+//! Summaries of measurements.
 //!
-//! 平均と標準偏差ではなく中央値と MAD を使う。コールドスタートの計測は、他プロセスの
-//! I/O やスケジューリングの都合で稀に大きく外れた値を含む。平均はその 1 点に
-//! 引きずられ、標準偏差はさらに強く引きずられるので、「速くなった」の判定が
-//! 外れ値次第になってしまう。中央値と MAD はどちらも外れ値に鈍い。
+//! Uses the median and MAD instead of the mean and standard deviation. Cold-start
+//! measurements occasionally contain wild outliers caused by other processes' I/O or by
+//! scheduling. The mean gets dragged by that one point and the standard deviation even more
+//! so, which makes the "it got faster" verdict depend on outliers. The median and MAD are
+//! both insensitive to outliers.
 
 use serde::{Deserialize, Serialize};
 
-/// 標本の要約。単位は呼び出し側の責任（秒でも回数でもよい）。
+/// Summary of a sample. Units are the caller's responsibility (seconds or counts both work).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub samples: usize,
     pub median: f64,
-    /// Median absolute deviation。ばらつきの頑健な尺度。
+    /// Median absolute deviation, a robust measure of spread.
     pub mad: f64,
     pub min: f64,
     pub max: f64,
 }
 
 impl Summary {
-    /// 標本から要約を作る。空なら `None`。
+    /// Builds a summary from a sample. `None` if empty.
     pub fn from_samples(values: &[f64]) -> Option<Self> {
         if values.is_empty() {
             return None;
@@ -40,10 +41,11 @@ impl Summary {
         })
     }
 
-    /// `self` を基準として `other` がどれだけ速いか（1.0 = 変化なし、2.0 = 2 倍速い）。
+    /// How much faster `other` is, with `self` as the baseline (1.0 = no change, 2.0 = twice
+    /// as fast).
     ///
-    /// 分母が 0 のときは `None`。0 を特別扱いせず無限大を返すと、レポートに
-    /// `inf` が並んで比較不能になる。
+    /// `None` when the denominator is 0. Returning infinity instead of special-casing 0
+    /// fills the report with `inf` and makes it impossible to compare.
     pub fn speedup_over(&self, other: &Summary) -> Option<f64> {
         if other.median == 0.0 {
             return None;
@@ -51,12 +53,13 @@ impl Summary {
         Some(self.median / other.median)
     }
 
-    /// 差がノイズ幅を超えているか。
+    /// Whether the difference exceeds the noise.
     ///
-    /// 両者の MAD の和より中央値の差が大きいときだけ「有意」とする。厳密な検定では
-    /// ないが、「MAD が 5ms あるのに中央値が 1ms 動いた」を改善として報告しないため
-    /// の下限としては機能する。回帰判定を誤検知だらけにしないほうが、見逃しを
-    /// 減らすより重要（誤検知が続くと誰も見なくなる）。
+    /// Counts as "significant" only when the difference of the medians is larger than the sum
+    /// of both MADs. It is not a rigorous test, but it works as a floor that keeps "the median
+    /// moved 1ms while the MAD is 5ms" from being reported as an improvement. Keeping the
+    /// regression check free of false positives matters more than missing fewer real changes
+    /// (when false positives keep coming, nobody looks anymore).
     pub fn differs_from(&self, other: &Summary) -> bool {
         (self.median - other.median).abs() > self.mad + other.mad
     }
@@ -94,19 +97,22 @@ mod tests {
 
     #[test]
     fn median_resists_a_single_outlier() {
-        // これが平均ではなく中央値を使う理由。
+        // This is why the median is used instead of the mean.
         let clean = [10.0, 10.0, 10.0, 10.0, 10.0];
         let with_spike = [10.0, 10.0, 10.0, 10.0, 1000.0];
 
         let a = Summary::from_samples(&clean).unwrap();
         let b = Summary::from_samples(&with_spike).unwrap();
-        assert_eq!(a.median, b.median, "1 点の外れ値で中央値は動かない");
+        assert_eq!(
+            a.median, b.median,
+            "a single outlier does not move the median"
+        );
 
         let mean_clean: f64 = clean.iter().sum::<f64>() / clean.len() as f64;
         let mean_spike: f64 = with_spike.iter().sum::<f64>() / with_spike.len() as f64;
         assert!(
             mean_spike > mean_clean * 10.0,
-            "平均なら 10 倍以上動いてしまう"
+            "the mean would move by more than 10x"
         );
     }
 
@@ -120,7 +126,7 @@ mod tests {
 
     #[test]
     fn mad_measures_spread() {
-        // 中央値 5、各偏差 [4,2,0,2,4] → その中央値は 2。
+        // Median 5, deviations [4,2,0,2,4] -> their median is 2.
         let s = Summary::from_samples(&[1.0, 3.0, 5.0, 7.0, 9.0]).unwrap();
         assert_eq!(s.median, 5.0);
         assert_eq!(s.mad, 2.0);
@@ -135,7 +141,7 @@ mod tests {
 
     #[test]
     fn speedup_against_zero_is_undefined_not_infinite() {
-        // `inf` をレポートに書くと比較不能になる。
+        // Writing `inf` into the report makes it impossible to compare.
         let a = Summary::from_samples(&[1.0]).unwrap();
         let zero = Summary::from_samples(&[0.0]).unwrap();
         assert_eq!(a.speedup_over(&zero), None);
@@ -143,12 +149,13 @@ mod tests {
 
     #[test]
     fn a_change_within_noise_is_not_significant() {
-        // MAD 2 同士で中央値が 1 しか動いていない。改善として報告してはいけない。
+        // Both have MAD 2 and the median moved by only 1. This must not be reported as an
+        // improvement.
         let a = Summary::from_samples(&[1.0, 3.0, 5.0, 7.0, 9.0]).unwrap();
         let b = Summary::from_samples(&[2.0, 4.0, 6.0, 8.0, 10.0]).unwrap();
         assert_eq!(a.mad, 2.0);
         assert_eq!(b.mad, 2.0);
-        assert!(!a.differs_from(&b), "1 < 2+2 なのでノイズの範囲");
+        assert!(!a.differs_from(&b), "1 < 2+2, so within the noise");
     }
 
     #[test]

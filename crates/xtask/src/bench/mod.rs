@@ -1,7 +1,7 @@
-//! ベンチの実装。
+//! Benchmark implementations.
 //!
-//! いずれもページキャッシュを落とすので root が要る。`cargo test` から呼ばれる
-//! `#[test]` は純粋なロジック（判定・整形）だけで、drop_caches には触れない。
+//! All of them drop the page cache, so they need root. The `#[test]`s run by `cargo test`
+//! cover only pure logic (judging and formatting) and never touch drop_caches.
 
 pub mod accuracy;
 pub mod backends;

@@ -18,10 +18,10 @@ impl MapStore {
     pub fn ensure_with_flag(&mut self, segment: MapSegment) -> (MapId, bool) {
         let key = segment.key();
         if let Some(id) = self.by_key.get(&key).copied() {
-            // 観測し直したら鮮度を更新する。ここで早期 return していたため
-            // `update_time` は初回観測時刻のまま凍っており、名前に反して
-            // 「最後に見た時刻」ではなかった。鮮度が無いと map は
-            // 古くなったことを表明できず、忘却の判断材料が存在しない。
+            // Refresh the freshness on re-observation. This used to return early here, so
+            // `update_time` stayed frozen at the first-observation time and, despite its
+            // name, was not "the last time it was seen". Without freshness a map cannot
+            // signal that it has gone stale, and there is nothing to base forgetting on.
             if let Some(existing) = self.maps.get_mut(id) {
                 existing.update_time = segment.update_time;
             }

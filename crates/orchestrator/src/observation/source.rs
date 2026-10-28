@@ -1,27 +1,27 @@
 #![forbid(unsafe_code)]
 
-//! 観測の情報源。
+//! Observation sources.
 //!
-//! `/proc` の走査と fanotify の open 監視は、どちらも「何が使われているか」の
-//! 証拠を出す部品であって、片方がもう片方を所有する関係にはない。ここで対等な
-//! trait にし、[`CompositeScanner`](super::CompositeScanner) が束ねる。
+//! Scanning `/proc` and watching opens with fanotify are both components that produce
+//! evidence of "what is being used"; neither owns the other. Here they are peer traits, and
+//! [`CompositeScanner`](super::CompositeScanner) combines them.
 //!
-//! 情報源を差し替え可能にする目的は 3 つある。
+//! Making sources replaceable has three purposes.
 //!
-//! 1. fanotify 単独・procfs 単独・両方、という構成を設定で選べるようにする。
-//! 2. 情報源 1 つの失敗でデーモンを落とさない。
-//! 3. 外部プロセスの情報源（eBPF など）を後から同列に足せるようにする。
+//! 1. Let the configuration choose fanotify only, procfs only, or both.
+//! 2. Do not take the daemon down when one source fails.
+//! 3. Allow external-process sources (eBPF and so on) to be added later on an equal footing.
 
 use crate::error::Error;
 use crate::observation::{ObservationEvent, ScanWarning};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// 1 回の収集の結果。
+/// The result of one collection.
 ///
-/// 警告をイベント列と分けて返すのは、イベントがモデルを更新する事実であるのに対し、
-/// 警告は「観測に穴が開いた」という別種の情報だから。混ぜると `ModelUpdater` が
-/// 警告を無視するための分岐を持つことになる。
+/// Warnings are returned separately from the event stream because events are facts that
+/// update the model, whereas warnings are a different kind of information: "observation has
+/// a hole". Mixing them would make `ModelUpdater` carry a branch just to ignore warnings.
 #[derive(Debug, Default)]
 pub struct SourceOutput {
     pub events: Vec<ObservationEvent>,
@@ -38,44 +38,47 @@ impl SourceOutput {
 }
 
 pub trait ObservationSource: Send + Sync {
-    /// この情報源が観測したイベントを返す。
+    /// Return the events this source observed.
     ///
-    /// `ObsBegin` / `ObsEnd` / `MemStat` は含めない。観測の枠と、システム全体の
-    /// メモリ状態は、個々の情報源ではなく合成側の責務。
+    /// `ObsBegin` / `ObsEnd` / `MemStat` are not included. The observation frame and the
+    /// system-wide memory state are the responsibility of the combining side, not of
+    /// individual sources.
     fn collect(&mut self, time: u64, scan_id: u64) -> Result<SourceOutput, Error>;
 
-    /// 診断用の名前。ログと [`SourceStats`] に出る。
+    /// Name for diagnostics. Appears in logs and in [`SourceStats`].
     fn name(&self) -> &str;
 
-    /// 取りこぼしなどの統計。
+    /// Statistics such as missed events.
     fn stats(&self) -> Option<SourceStats> {
         None
     }
 }
 
-/// 情報源の統計。
+/// Source statistics.
 ///
-/// `events_dropped` を第一級のフィールドにするのは、取りこぼしが観測の穴であり、
-/// 精度メトリクスの分母が欠けていることを意味するため。この意味は情報源が何で
-/// あっても変わらない。一方 fanotify の `marked_mounts` のような固有の値は
-/// [`detail`](Self::detail) に置き、汎用の型に特定実装の語彙を持ち込まない。
+/// `events_dropped` is a first-class field because missed events are holes in observation
+/// and mean the denominator of the accuracy metrics is incomplete. That meaning is the same
+/// whatever the source is. Source-specific values such as fanotify's `marked_mounts`, on the
+/// other hand, go in [`detail`](Self::detail), so that the generic type does not take on the
+/// vocabulary of a particular implementation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourceStats {
     pub name: String,
-    /// 起動以降に出したイベントの**累計**。
+    /// **Cumulative** events emitted since startup.
     ///
-    /// 直近の tick 分ではなく累計にするのは、[`events_dropped`](Self::events_dropped)
-    /// と意味を揃えるため。隣り合う 2 つの数の一方が瞬間値でもう一方が累計だと、
-    /// 並べて読んだときに必ず取り違える。
+    /// It is cumulative rather than the latest tick's count to match the meaning of
+    /// [`events_dropped`](Self::events_dropped). If one of two adjacent numbers were an
+    /// instantaneous value and the other cumulative, they would inevitably be confused when
+    /// read side by side.
     ///
-    /// バースト的に報告する情報源（外部プラグインは典型的にそうなる）では、
-    /// 瞬間値はほとんどの tick で 0 になり、動いていないように見えてしまう。
-    /// 「この情報源は何か出しているか」に答えられるのは累計のほう。
+    /// For sources that report in bursts (external plugins typically do), the instantaneous
+    /// value is 0 on most ticks and the source looks idle. The cumulative count is what can
+    /// answer "is this source producing anything".
     pub events_emitted: u64,
-    /// 取りこぼした数の累計。fanotify のキュー溢れなど。
+    /// Cumulative count of missed events. fanotify queue overflows and the like.
     pub events_dropped: u64,
-    /// 情報源固有の値。
+    /// Source-specific values.
     pub detail: BTreeMap<String, u64>,
 }
 
@@ -99,7 +102,7 @@ mod tests {
 
     #[test]
     fn detail_entries_are_ordered_for_stable_display() {
-        // BTreeMap を選ぶのは、TUI の行が tick ごとに並び替わらないため。
+        // BTreeMap is chosen so that the TUI rows are not reordered every tick.
         let stats = SourceStats::new("fanotify")
             .with_detail("marked_mounts", 10)
             .with_detail("buffered_maps", 41)
@@ -111,7 +114,7 @@ mod tests {
 
     #[test]
     fn stats_roundtrip_through_json() {
-        // status ソケットに載るので往復できること。
+        // It goes over the status socket, so it must round-trip.
         let stats = SourceStats::new("procfs").with_detail("cached_pids", 153);
         let line = serde_json::to_string(&stats).unwrap();
         let back: SourceStats = serde_json::from_str(&line).unwrap();

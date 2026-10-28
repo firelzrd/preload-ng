@@ -1,11 +1,11 @@
-//! 稼働中デーモンの状態を Unix ソケットで公開する。
+//! Publishes the running daemon's state over a Unix socket.
 //!
-//! `preload-ng top` が別プロセスから接続して同じ TUI を出せるようにするためのもの。
-//! systemd 配下で動いているデーモンの状態は、これがないと外から一切見えない。
+//! This lets `preload-ng top` connect from another process and show the same TUI.
+//! Without it, the state of a daemon running under systemd is not visible from outside at all.
 //!
-//! プロトコルは NDJSON: 接続ごとに 1 タスクが `watch` を購読し、更新のたびに
-//! [`StatusSnapshot`] を 1 行の JSON として書く。読み手は行単位で切って
-//! パースするだけでよく、フレーミングの取り決めが要らない。
+//! The protocol is NDJSON: for each connection one task subscribes to the `watch` and, on
+//! every update, writes a [`StatusSnapshot`] as one line of JSON. The reader only has to split
+//! on lines and parse, with no framing convention needed.
 
 use orchestrator::StatusSnapshot;
 use std::io;
@@ -17,12 +17,12 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-/// ソケットのパスを決める。
+/// Decides the socket path.
 ///
-/// root なら `/run/preload-ng/status.sock`、それ以外は
-/// `$XDG_RUNTIME_DIR/preload-ng/status.sock`。どちらも取れなければ `None` を返し、
-/// 呼び出し側はソケットなしで運転を続ける（状態が見えないだけで、デーモンの
-/// 本来の仕事には影響しない）。
+/// `/run/preload-ng/status.sock` for root, otherwise
+/// `$XDG_RUNTIME_DIR/preload-ng/status.sock`. If neither is available it returns `None`,
+/// and the caller keeps running without a socket (the state is just not visible; the
+/// daemon's actual job is not affected).
 pub fn default_socket_path() -> Option<PathBuf> {
     let base = if is_root() {
         PathBuf::from("/run")
@@ -35,13 +35,13 @@ pub fn default_socket_path() -> Option<PathBuf> {
 }
 
 fn is_root() -> bool {
-    // `nix::unistd::geteuid` は cli の依存に入っているので、libc の直呼びは避ける。
+    // `nix::unistd::geteuid` is already a cli dependency, so avoid calling libc directly.
     nix::unistd::geteuid().is_root()
 }
 
-/// ソケットを開いて待ち受けを開始する。
+/// Opens the socket and starts listening.
 ///
-/// 戻り値のタスクはキャンセルされるまで走り続ける。
+/// The returned task keeps running until it is cancelled.
 pub async fn bind(path: &Path) -> io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
         ensure_socket_dir(dir)?;
@@ -50,47 +50,47 @@ pub async fn bind(path: &Path) -> io::Result<UnixListener> {
     clear_stale_socket(path).await?;
 
     let listener = UnixListener::bind(path)?;
-    // bind の後に設定する。bind 前にファイルは存在しないため。
+    // Set after bind, because the file does not exist before bind.
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
 }
 
-/// ソケットを置くディレクトリを用意する。
+/// Prepares the directory that holds the socket.
 ///
-/// **既存ディレクトリの権限は決して変更しない。**
+/// **Never changes the permissions of an existing directory.**
 ///
-/// 以前ここは `create_dir_all` のあと無条件に `chmod 0700` していた。ソケットの
-/// パスは `--status-socket` で任意に指定でき、`parent()` はそのまま既存の共有
-/// ディレクトリになりうる。root で動くデーモンに `--status-socket /tmp/x.sock` を
-/// 渡すと `chmod 700 /tmp` が実行され、システム全体が壊れる。実際にこの開発機で
-/// 起こした（`/tmp` が `drwx------` になり、X11 のソケットも systemd のユーザ単位も
-/// 動かなくなった）。
+/// This used to run `chmod 0700` unconditionally after `create_dir_all`. The socket
+/// path can be set freely with `--status-socket`, and `parent()` can then be an existing
+/// shared directory. Passing `--status-socket /tmp/x.sock` to a daemon running as root
+/// ran `chmod 700 /tmp` and broke the whole system. It actually happened on this
+/// development machine (`/tmp` became `drwx------`, and both the X11 sockets and the
+/// systemd user units stopped working).
 ///
-/// 権限を決めてよいのは**自分が作ったディレクトリだけ**という原則に直した。
-/// 既存のものは触らない。状態を他人に読ませない役目は、ソケット自体の 0600 が
-/// 果たす（ディレクトリの 0700 は多層防御であって、単独の防壁ではない）。
+/// It now follows the rule that permissions may be set **only on directories it created**.
+/// Existing ones are left alone. Keeping the state from other users is the job of the
+/// socket's own 0600 (the directory's 0700 is defence in depth, not a barrier on its own).
 ///
-/// `create_dir_all` ではなく `create_dir` を使うのは、綴りを誤ったパスを渡された
-/// ときにディレクトリ階層を勝手に作り上げないため。既定のパス（`/run/preload-ng`、
-/// `$XDG_RUNTIME_DIR/preload-ng`）はいずれも親が既に存在する。
+/// `create_dir` is used instead of `create_dir_all` so that a misspelled path does not
+/// conjure up a directory hierarchy. The default paths (`/run/preload-ng`,
+/// `$XDG_RUNTIME_DIR/preload-ng`) all have a parent that already exists.
 fn ensure_socket_dir(dir: &Path) -> io::Result<()> {
     match std::fs::create_dir(dir) {
         Ok(()) => {
-            // 自分で作ったものなので安全に設定できる。`mkdir(2)` のモードは
-            // umask で削られるため、作成後に明示的に設定し直す。
+            // It was created here, so setting it is safe. The mode of `mkdir(2)` is
+            // reduced by the umask, so set it again explicitly after creating.
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
         }
-        // 既にある。ここで権限を触ってはいけない。
+        // Already exists. Its permissions must not be touched here.
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(err) => Err(err),
     }
 }
 
-/// 残骸のソケットファイルを片付ける。
+/// Cleans up a leftover socket file.
 ///
-/// 前回が異常終了するとファイルだけが残り、`bind` が `EADDRINUSE` になる。ただし
-/// 本当に別のデーモンが動いている場合もあるので、無条件に消してはいけない。
-/// 接続を試して、繋がるなら生きていると判断してエラーにする。
+/// If the previous run ended abnormally, only the file remains and `bind` fails with
+/// `EADDRINUSE`. But another daemon may really be running, so it must not be removed
+/// unconditionally. Try to connect; if that succeeds, it is alive and this is an error.
 async fn clear_stale_socket(path: &Path) -> io::Result<()> {
     if !path.exists() {
         return Ok(());
@@ -105,7 +105,7 @@ async fn clear_stale_socket(path: &Path) -> io::Result<()> {
             ),
         )),
         Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
-            // 誰も listen していない残骸。消して先へ進む。
+            // A leftover nobody is listening on. Remove it and move on.
             debug!(path = %path.display(), "removing stale status socket");
             std::fs::remove_file(path)?;
             Ok(())
@@ -114,7 +114,7 @@ async fn clear_stale_socket(path: &Path) -> io::Result<()> {
     }
 }
 
-/// 接続を受け付け、各接続へスナップショットを流し続ける。
+/// Accepts connections and keeps streaming snapshots to each one.
 pub async fn serve(
     listener: UnixListener,
     rx: watch::Receiver<StatusSnapshot>,
@@ -135,8 +135,9 @@ pub async fn serve(
                         });
                     }
                     Err(err) => {
-                        // accept の失敗で待ち受けごと畳むと、一過性の EMFILE で
-                        // 状態が永久に見えなくなる。記録して次の接続を待つ。
+                        // Tearing down the listener on an accept failure would make the state
+                        // invisible for good after a transient EMFILE. Log it and wait for the next
+                        // connection.
                         warn!(?err, "failed to accept status connection");
                     }
                 }
@@ -151,11 +152,11 @@ async fn push_snapshots(
     mut rx: watch::Receiver<StatusSnapshot>,
     cancel: CancellationToken,
 ) -> io::Result<()> {
-    // 接続直後に現在値を 1 度送る。次の tick まで（既定 20 秒）空白の画面を
-    // 見せないため。
+    // Send the current value once right after connecting, so the screen is not blank
+    // until the next tick (20 seconds by default).
     //
-    // `borrow_and_update` が返すガードは `Send` ではないので、await をまたがせない。
-    // 一度クローンしてからガードを落とす。
+    // The guard returned by `borrow_and_update` is not `Send`, so it must not be held across an
+    // await. Clone once, then drop the guard.
     let initial = rx.borrow_and_update().clone();
     write_snapshot(&mut stream, &initial).await?;
 
@@ -164,7 +165,7 @@ async fn push_snapshots(
             _ = cancel.cancelled() => return Ok(()),
             changed = rx.changed() => {
                 if changed.is_err() {
-                    // エンジンが終了した。
+                    // The engine has finished.
                     return Ok(());
                 }
                 let snapshot = rx.borrow_and_update().clone();
@@ -177,14 +178,14 @@ async fn push_snapshots(
 async fn write_snapshot(stream: &mut UnixStream, snapshot: &StatusSnapshot) -> io::Result<()> {
     let mut line = serde_json::to_vec(snapshot)?;
     line.push(b'\n');
-    // 書き込みが詰まったクライアントはここでエラーになり、呼び出し側が接続を
-    // 畳む。遅い読み手のためにバッファを溜め続けると、デーモン側のメモリが
-    // 際限なく増える。
+    // A client whose writes are stuck errors out here, and the caller closes the
+    // connection. Buffering on and on for a slow reader would grow the daemon's memory
+    // without bound.
     stream.write_all(&line).await?;
     stream.flush().await
 }
 
-/// ソケットを開いて待ち受けタスクを起動する。失敗しても致命的ではない。
+/// Opens the socket and starts the listening task. Failure is not fatal.
 pub async fn spawn(
     path: PathBuf,
     rx: watch::Receiver<StatusSnapshot>,
@@ -196,7 +197,7 @@ pub async fn spawn(
             Some(tokio::spawn(serve(listener, rx, cancel)))
         }
         Err(err) => {
-            // 状態が見えないだけで prefetch は動く。起動そのものは止めない。
+            // The state is just not visible; prefetch still works. Startup itself is not stopped.
             warn!(?err, path = %path.display(), "status socket unavailable");
             None
         }
@@ -228,7 +229,8 @@ mod tests {
         let stream = UnixStream::connect(&path).await.expect("connect");
         let mut lines = BufReader::new(stream).lines();
 
-        // 接続直後に現在値が来る。次の更新まで空白にしないため。
+        // The current value arrives right after connecting, so there is no blank until the next
+        // update.
         let first = lines.next_line().await.unwrap().expect("first line");
         let first: StatusSnapshot = serde_json::from_str(&first).expect("parse");
         assert_eq!(first.scan_id, 1);
@@ -244,56 +246,56 @@ mod tests {
 
     #[tokio::test]
     async fn binding_never_changes_an_existing_directory() {
-        // 回帰テスト。以前は親ディレクトリを無条件に 0700 にしていたため、
-        // `--status-socket /tmp/x.sock` を root で指定すると `chmod 700 /tmp` に
-        // なり、システム全体が壊れた。共有ディレクトリを模した 1777 を用意し、
-        // bind 後も変わらないことを確かめる。
+        // Regression test. The parent directory used to be set to 0700 unconditionally, so
+        // giving `--status-socket /tmp/x.sock` as root ran `chmod 700 /tmp` and broke the
+        // whole system. Prepare a 1777 directory that mimics a shared one and check that it
+        // is unchanged after bind.
         let dir = tempfile::tempdir().unwrap();
         let shared = dir.path().join("shared");
         std::fs::create_dir(&shared).unwrap();
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
 
         let before = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(before, 0o1777, "前提の確認");
+        assert_eq!(before, 0o1777, "precondition");
 
         let _listener = bind(&shared.join("status.sock")).await.expect("bind");
 
         let after = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777;
         assert_eq!(
             after, 0o1777,
-            "既存ディレクトリの権限を変えてはいけない（{after:o} になった）"
+            "the permissions of an existing directory must not change (they became {after:o})"
         );
     }
 
     #[tokio::test]
     async fn a_directory_we_create_is_private() {
-        // 自分で作ったものには 0700 を設定してよい。
+        // A directory it created itself may be set to 0700.
         let dir = tempfile::tempdir().unwrap();
         let ours = dir.path().join("preload-ng");
 
         let _listener = bind(&ours.join("status.sock")).await.expect("bind");
 
         let mode = std::fs::metadata(&ours).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode, 0o700, "作成したディレクトリは 0700");
+        assert_eq!(mode, 0o700, "a created directory is 0700");
     }
 
     #[tokio::test]
     async fn a_missing_grandparent_is_an_error_not_a_created_tree() {
-        // 綴りを誤ったパスを渡されたときに階層を勝手に作らない。
+        // A misspelled path must not conjure up a hierarchy.
         let dir = tempfile::tempdir().unwrap();
         let deep = dir.path().join("no").join("such").join("place");
 
         let err = match bind(&deep.join("status.sock")).await {
             Err(err) => err,
-            Ok(_) => panic!("親が無いパスで成功してはいけない"),
+            Ok(_) => panic!("must not succeed for a path whose parent is missing"),
         };
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
-        assert!(!dir.path().join("no").exists(), "階層を作っていないこと");
+        assert!(!dir.path().join("no").exists(), "no hierarchy was created");
     }
 
     #[tokio::test]
     async fn socket_and_directory_are_not_world_readable() {
-        // 状態には実行中プロセスのパス一覧が含まれる。
+        // The state includes the list of paths of running processes.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run").join("status.sock");
 
@@ -315,20 +317,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.sock");
 
-        // listen していないソケットファイルを残骸として作る。
+        // Create a socket file nobody listens on, as a leftover.
         {
             let listener = UnixListener::bind(&path).expect("first bind");
             drop(listener);
         }
-        assert!(path.exists(), "残骸が残っている前提のテスト");
+        assert!(path.exists(), "the test assumes the leftover is there");
 
-        // 誰も listen していないので、消して bind し直せる。
+        // Nobody is listening, so it can be removed and bound again.
         let _listener = bind(&path).await.expect("rebind over stale socket");
     }
 
     #[tokio::test]
     async fn live_socket_is_reported_as_already_running() {
-        // 二重起動を残骸と誤認して消すと、動いているデーモンの口を奪う。
+        // Mistaking a second instance for a leftover and removing it would steal the running
+        // daemon's socket.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.sock");
 
@@ -347,12 +350,12 @@ mod tests {
         let listener = bind(&path).await.expect("bind");
         let server = tokio::spawn(serve(listener, rx, cancel.clone()));
 
-        // 1 人目が即座に切断。
+        // The first client disconnects immediately.
         let first = UnixStream::connect(&path).await.expect("connect");
         drop(first);
         tx.send(snapshot(2)).unwrap();
 
-        // 2 人目は問題なく繋がる。
+        // The second one connects without trouble.
         let stream = UnixStream::connect(&path).await.expect("reconnect");
         let mut lines = BufReader::new(stream).lines();
         let line = lines.next_line().await.unwrap().expect("line");

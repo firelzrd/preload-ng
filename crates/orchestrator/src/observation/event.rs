@@ -13,17 +13,17 @@ pub enum ObservationEvent {
     ExeSeen {
         path: Arc<Path>,
         pid: u32,
-        /// この観測が何を言っているか。
+        /// What this observation says.
         ///
-        /// **`ProcMaps` だけが「今このプロセスが存在する」を意味する。**
-        /// `FileOpen` は「観測窓の中でこの exe がファイルを開いた」であって、
-        /// もう終了しているかもしれない。5ms で終わる `git --version` も
-        /// fanotify から見れば「開いた」であり、それを実行中と記帳すると
-        /// **その tick はスコア 0 になって温められない** — 短命で頻繁に走る
-        /// プログラムこそ prefetch の対象なのに、それが最も温まらなくなる。
+        /// **Only `ProcMaps` means "this process exists now".**
+        /// `FileOpen` means "this exe opened a file within the observation window", and it
+        /// may already have exited. A `git --version` that finishes in 5ms is also "opened"
+        /// as far as fanotify is concerned, and accounting it as running means **it scores 0
+        /// that tick and cannot be warmed**: short-lived, frequently run programs are exactly
+        /// what prefetch is for, yet they would be warmed the least.
         ///
-        /// 活動集合（[`crate::stores::ActiveSet`]）にはどちらも入れてよい。
-        /// そちらが問うのは「最近使われたか」で、両方が答えられる。
+        /// Both may go into the active set ([`crate::stores::ActiveSet`]). What it asks is
+        /// "was it used recently", and both can answer that.
         origin: ObservationOrigin,
     },
     MapSeen {
@@ -41,20 +41,20 @@ pub enum ObservationEvent {
     },
 }
 
-/// `MapSeen` がどこから来たか。
+/// Where a `MapSeen` came from.
 ///
-/// モデル更新は両者を同じに扱う（どちらも「この exe はこのファイルを使う」の証拠）
-/// が、精度計測は区別しなければならない。`ProcMaps` は「今マップされている」で
-/// あって「今開かれた」ではないため、既に走っているプロセスのマップを的中と
-/// 数えると precision が実態より高く出る。的中判定に使えるのは `FileOpen` だけ。
+/// Model updates treat both the same (both are evidence that "this exe uses this file"),
+/// but accuracy measurement must tell them apart. `ProcMaps` means "mapped now", not
+/// "opened now", so counting maps of already running processes as hits makes precision come
+/// out higher than it really is. Only `FileOpen` can be used to judge hits.
 ///
-/// **部品としての情報源は [`ObservationSource`](super::ObservationSource)。**
-/// こちらはイベントに付く標識で、どの情報源が出したかを表すに過ぎない。
+/// **The source as a component is [`ObservationSource`](super::ObservationSource).**
+/// This is a tag attached to events and only says which source produced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObservationOrigin {
-    /// `/proc/[pid]/maps` 由来。観測時点でマップされている。
+    /// From `/proc/[pid]/maps`. Mapped at the time of observation.
     ProcMaps,
-    /// fanotify `FAN_OPEN` 由来。観測窓の中で実際に open された。
+    /// From fanotify `FAN_OPEN`. Actually opened within the observation window.
     FileOpen,
 }
 
@@ -66,10 +66,10 @@ pub enum ScanWarning {
         pid: u32,
         reason: String,
     },
-    /// 情報源そのものが収集に失敗した。
+    /// The source itself failed to collect.
     ///
-    /// 観測は縮むが tick は続く。これを `Err` として上へ返すと `tick()` の `?` を
-    /// 経てデーモンが終了するので、一過性の失敗で常駐が落ちることになる。
+    /// Observation shrinks but the tick goes on. Returning this upward as `Err` would end the
+    /// daemon via the `?` in `tick()`, so a transient failure would take the daemon down.
     SourceFailed {
         source: String,
         reason: String,

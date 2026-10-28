@@ -1,19 +1,19 @@
-//! TUI の状態と入力処理。
+//! TUI state and input handling.
 //!
-//! 描画（[`crate::ui`]）から分けてあるのは、入力に対する状態遷移を端末なしで
-//! 検証できるようにするため。`App` は I/O を持たず、キー入力を受けて自分の
-//! 状態を変え、必要なら [`ControlHandle`] へ意図を送るだけ。
+//! It is kept apart from drawing ([`crate::ui`]) so that state transitions on input can be
+//! verified without a terminal. `App` has no I/O; it takes key input, changes its own
+//! state and, when needed, only sends an intent to [`ControlHandle`].
 
 use crate::logs::{LogBuffer, LogLine};
 use crate::source::{ControlHandle, TuiCommand};
 use orchestrator::StatusSnapshot;
 
-/// キー入力を処理した結果、呼び出し側が取るべき行動。
+/// What the caller should do as a result of handling a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// 何もしない。
+    /// Nothing.
     None,
-    /// 終了する。
+    /// Quit.
     Quit,
 }
 
@@ -38,10 +38,10 @@ impl App {
         }
     }
 
-    /// 新しいスナップショットを取り込む。一時停止中は無視する。
+    /// Takes in a new snapshot. Ignored while paused.
     ///
-    /// 停止中に取り込んで表示だけ止めると、解除した瞬間に途中の値が飛ぶ。
-    /// 止めた画面をそのまま読めることのほうが「一時停止」の意図に合う。
+    /// Taking it in while paused and only freezing the display would make the value jump the moment
+    /// it is resumed. Being able to read the frozen screen as is fits the intent of "pause" better.
     pub fn apply(&mut self, snapshot: StatusSnapshot) {
         if !self.paused {
             self.snapshot = snapshot;
@@ -72,10 +72,10 @@ impl App {
         self.logs.recent(limit)
     }
 
-    /// キー入力を処理する。
+    /// Handles a key.
     pub fn on_key(&mut self, key: Key) -> Action {
-        // 前の操作の結果表示は、次のキー入力で消す。残り続けると今の状態と
-        // 取り違える。
+        // The result of the previous action is cleared by the next key. If it stayed, it would be
+        // mistaken for the current state.
         self.status_message = None;
 
         match key {
@@ -98,8 +98,8 @@ impl App {
 
     fn dispatch(&mut self, command: TuiCommand, ok_message: &str) {
         match &self.control {
-            // 押しても何も起きない理由を画面に出す。ソケット越しの接続は
-            // 読み取り専用なので、ここに来るのは想定内の経路。
+            // Show on screen why pressing does nothing. A connection over the socket is
+            // read-only, so reaching here is an expected path.
             None => {
                 self.status_message = Some("this source is read-only; command ignored".to_string());
             }
@@ -115,8 +115,8 @@ impl App {
     }
 }
 
-/// TUI が解釈するキー。crossterm の型をここへ持ち込まないのは、入力処理の
-/// テストに端末イベントの構築を要求しないため。
+/// Keys the TUI interprets. crossterm's types are not brought in here so that input
+/// handling tests do not need to build terminal events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Quit,
@@ -127,12 +127,12 @@ pub enum Key {
 }
 
 impl Key {
-    /// crossterm のキーイベントから変換する。
+    /// Converts from a crossterm key event.
     pub fn from_crossterm(event: crossterm::event::KeyEvent) -> Self {
         use crossterm::event::{KeyCode, KeyModifiers};
 
-        // Ctrl-C は端末の慣習として常に終了。q だけだと、キー入力を奪う TUI から
-        // 抜ける手段が分からなくなることがある。
+        // Ctrl-C always quits, by terminal convention. With only q, users can be left not
+        // knowing how to get out of a TUI that captures key input.
         if event.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(event.code, KeyCode::Char('c'))
         {
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(
             app.snapshot().scan_id,
             1,
-            "停止中の更新は取り込まない。解除時に値が飛ばないため"
+            "updates while paused are not taken in, so the value does not jump on resume"
         );
 
         app.on_key(Key::Pause);
@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(
             app.status_message(),
             None,
-            "古い操作結果が残り続けると現状と取り違える"
+            "a stale action result left on screen would be mistaken for the current state"
         );
     }
 
@@ -269,7 +269,7 @@ mod tests {
         assert_eq!(
             Key::from_crossterm(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Key::Quit,
-            "Ctrl-C は端末の慣習として常に脱出口"
+            "Ctrl-C is always the way out, by terminal convention"
         );
     }
 }

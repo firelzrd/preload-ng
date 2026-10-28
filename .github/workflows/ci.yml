@@ -82,10 +82,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Nightly build
-        # 実在するのは workspace の 5 クレート（cli, config, orchestrator, tui,
-        # xtask）だけ。`-p preload-ng` というクレートは無いので、このジョブは
-        # 毎回ビルドに失敗していた。成果物（デーモンのバイナリ）は `cli` が
-        # 作る `target/release/cli`。
+        # The workspace has only 5 crates (cli, config, orchestrator, tui,
+        # xtask). There is no `preload-ng` crate for `-p preload-ng`, so this job
+        # failed to build every time. The artifact (the daemon binary) is
+        # `target/release/cli`, built by `cli`.
         run: cargo build --workspace --all-features --release
 
       - name: Upload Artifact

@@ -1,106 +1,112 @@
-# プロセス外の予測器プラグイン
+# Out-of-process predictor plugin
 
 Date: 2026-08-20
 Status: Accepted
 Related: `docs/superpowers/specs/2026-08-20-component-boundaries-design.md`
 
-## 位置づけ
+## Context
 
-プラグイン API 4 分割の **#4**。最後の 1 つ。
+**#4** of the four-part plugin API split. The last one.
 
-| # | 内容 | 状態 |
+| # | Content | Status |
 |---|---|---|
-| 1 | 内部境界の是正 | 完了（`a74872f`, `a814cef`） |
-| 2 | 静的プラグイン（prefetch レジストリ） | 完了（`73ca574`） |
-| 3 | プロセス外プラグイン（監視） | 完了（`a32d963`） |
-| **4** | **プロセス外プラグイン（予測）** | **本書** |
+| 1 | Fix the internal boundaries | Done (`a74872f`, `a814cef`) |
+| 2 | Static plugins (prefetch registry) | Done (`73ca574`) |
+| 3 | Out-of-process plugins (monitoring) | Done (`a32d963`) |
+| **4** | **Out-of-process plugins (prediction)** | **This document** |
 
-#3 が用意した輸送（子プロセス、NDJSON、プロセスグループごとの停止、指数
-バックオフでの再起動）をそのまま使う。#4 が足すのは **双方向**であることと、
-**応答が来ないときに内蔵予測器へ退避する**ことの 2 点。
+It reuses the transport that #3 built (child process, NDJSON, stopping by
+process group, restart with exponential backoff) as is. #4 adds two things:
+the protocol is **bidirectional**, and it **falls back to the built-in
+predictor when no response arrives**.
 
-## 検証済みの事実
+## Verified facts
 
-現行コード（`a32d963`）で確認済み。
+Checked against the current code (`a32d963`).
 
-1. `Predictor::predict(&self, stores: &Stores) -> Prediction` は `&Stores` を取る
-   （`prediction/predictor.rs:12`）。`Stores` は slotmap・`Arc<Path>`・`FxHashMap`・
-   f16 の SoA でできており、**プロセス境界を越えられない**。プラグインを作ると
-   いうことは trait を公開することではなく、データ契約を設計すること。
-2. `MarkovPredictor::predict` は 2 つの別種の仕事をしている
-   （`prediction/predictor.rs:79-163`）。
-   - exe のスコア付け（Markov 連鎖 + 相関 + 使用頻度）— 予測本体
-   - **map スコアの導出** — `map_score = 1 - Π(1 - exe_score)` を
-     `exe_maps.exes_for_map()` 上で畳むだけ（`:145-162`）。モデルに一切依存しない。
-3. `ModelDelta`（`observation/model_updater.rs:16-24`）は
+1. `Predictor::predict(&self, stores: &Stores) -> Prediction` takes `&Stores`
+   (`prediction/predictor.rs:12`). `Stores` is made of slotmaps, `Arc<Path>`,
+   `FxHashMap` and an f16 SoA, and **cannot cross a process boundary**. Making a
+   plugin means designing a data contract, not exposing a trait.
+2. `MarkovPredictor::predict` does two different kinds of work
+   (`prediction/predictor.rs:79-163`).
+   - Scoring exes (Markov chain + correlation + usage frequency): the prediction proper
+   - **Deriving map scores**: it only folds `map_score = 1 - Π(1 - exe_score)`
+     over `exe_maps.exes_for_map()` (`:145-162`). It does not depend on the model at all.
+3. `ModelDelta` (`observation/model_updater.rs:16-24`) holds
    `new_exes` / `new_maps` / `new_edges` / `running_now` / `stopped_now` /
-   `rejected` / `partial_exes` を持ち、すべて `ExeKey`（= パス）で表現されている。
-   **その tick で何が変わったかは既にパス基準で揃っている。**
-4. `ModelDelta` は update 段の産物で、predict 段より前に確定する
-   （`engine.rs:150-166`）。エンジンは predict の呼び出し時点でこれを持っている。
-5. 永続化スキーマ `StateSnapshot`（`persistence/snapshot.rs:23-30`）は
-   `markov_edges: Vec<MarkovRecord>` を固定フィールドに持ち、`MarkovRecord` は
-   `time_to_leave: [f32; 4]` / `transition_prob: [[f32; 4]; 4]` という
-   **4 状態 Markov 連鎖固有の形**をしている。他のモデルを置く場所はない。
-6. `PluginSource`（#3）は `Arc<Mutex<Option<Child>>>` で子を共有し、停止時に
-   `killpg` でプロセスグループごと殺す。バックオフ付き再起動、stderr のログ転送、
-   壊れた行の計数を既に持つ。輸送層として再利用できる。
+   `rejected` / `partial_exes`, all expressed as `ExeKey` (= path).
+   **What changed in that tick is already expressed by path.**
+4. `ModelDelta` is the product of the update stage and is final before the predict stage
+   (`engine.rs:150-166`). The engine already has it when it calls predict.
+5. The persistence schema `StateSnapshot` (`persistence/snapshot.rs:23-30`) has
+   `markov_edges: Vec<MarkovRecord>` as a fixed field, and `MarkovRecord` has
+   `time_to_leave: [f32; 4]` / `transition_prob: [[f32; 4]; 4]`, a **shape specific
+   to a 4-state Markov chain**. There is no place to put any other model.
+6. `PluginSource` (#3) shares the child through `Arc<Mutex<Option<Child>>>` and on
+   stop kills the whole process group with `killpg`. It already has restart with
+   backoff, forwarding of stderr to the log, and counting of malformed lines. It can
+   be reused as the transport layer.
 
-## 目的
+## Goals
 
-- 予測アルゴリズムを、デーモンを再ビルドせずに差し替えられるようにする。
-- 差し替えたものを `xtask bench accuracy` で同一条件で比較できるようにする。
-  **これが #4 の主目的**。物差し（#2 で作った学習曲線）は既にあるが、比べる相手を
-  用意する手段がなかった。
-- プラグインが落ちても prefetch を止めない。
+- Make the prediction algorithm replaceable without rebuilding the daemon.
+- Make replacements comparable under identical conditions with `xtask bench accuracy`.
+  **This is the main goal of #4.** The yardstick (the learning curve built in #2)
+  already exists, but there was no way to provide something to compare against.
+- Keep prefetching even when the plugin crashes.
 
-## 非スコープ
+## Non-goals
 
-- プロセス内の代替予測器。trait は既にあり、入れるものが決まっていない段階で
-  さらに階層を足すのは投機的（#1 と同じ判断）。
-- **予測器モデルの永続化をデーモンが引き受けること。** 事実 5 のとおりスキーマは
-  Markov 専用で、他のモデルを置く場所がない。プロセス外の予測器は自分の状態を
-  自分のファイルに保存する。これは妥協ではなく正しい境界で、別プロセスが持つ
-  モデルはそのプロセスの持ち物である。プロセス内の 2 つ目の予測器が現れた時点で、
-  観測とモデルをスキーマ上で分ける作業（前回の議論の案 C）に着手する。
-- 予測器プラグインの言語別 SDK。プロトコルは NDJSON なので標準ライブラリで足りる。
+- An alternative in-process predictor. The trait already exists, and adding another
+  layer before it is decided what goes in is speculative (the same judgement as #1).
+- **Having the daemon take on persistence of the predictor model.** As fact 5 shows,
+  the schema is Markov-only and has no place for another model. An out-of-process
+  predictor saves its own state to its own file. This is not a compromise but the
+  right boundary: a model held by a separate process belongs to that process. When a
+  second in-process predictor appears, we start the work of separating observations
+  and model in the schema (option C from the previous discussion).
+- Per-language SDKs for predictor plugins. The protocol is NDJSON, so the standard
+  library is enough.
 
-## 設計
+## Design
 
-### 段階 A — 予測と導出を分ける
+### Stage A: separate prediction from derivation
 
-事実 2 の 2 つの仕事を分離する。これが無いと、プラグインの契約に `MapKey`
-（パス + オフセット + 長さ）を載せる必要が出る。
+Separate the two kinds of work in fact 2. Without this, the plugin contract would
+have to carry `MapKey` (path + offset + length).
 
 ```rust
 pub trait Predictor: Send + Sync {
-    /// 各 exe が次のサイクルで必要になる確率。
+    /// The probability that each exe will be needed in the next cycle.
     ///
-    /// `delta` はこの tick で何が変わったか。`Stores` を読めない実装
-    /// （プロセス外の予測器）が自前のモデルを保つための唯一の入力なので、
-    /// 全体状態とは別に渡す。`&Stores` を読める実装は無視してよい。
+    /// `delta` is what changed in this tick. It is the only input with which an
+    /// implementation that cannot read `Stores` (an out-of-process predictor) can
+    /// keep its own model, so it is passed separately from the full state.
+    /// Implementations that can read `&Stores` may ignore it.
     fn score_exes(&mut self, stores: &Stores, delta: &ModelDelta) -> FxHashMap<ExeId, f16>;
 
-    /// 診断用の名前。実際に動いている実装を status に出すため。
+    /// Name for diagnostics, to show the implementation actually running in status.
     fn name(&self) -> &str;
 }
 
-/// exe スコアから map スコアを導く。
+/// Derive map scores from exe scores.
 ///
-/// `map_score = 1 - Π(1 - exe_score)` を、その map を使う exe 全体で畳む。
-/// 予測アルゴリズムに一切依存しない機械的な変換なので、予測器の実装ごとに
-/// 書き直す理由がない。プラグインに map まで返させると `MapKey` を線に載せる
-/// ことになり、契約が跳ね上がる。
+/// Folds `map_score = 1 - Π(1 - exe_score)` over all exes that use the map.
+/// It is a mechanical transformation that does not depend on the prediction
+/// algorithm at all, so there is no reason to rewrite it for each predictor
+/// implementation. Having plugins return maps too would put `MapKey` on the
+/// wire, and the contract would grow sharply.
 pub fn derive_map_scores(
     stores: &Stores,
     exe_scores: &FxHashMap<ExeId, f16>,
 ) -> FxHashMap<MapId, f16>;
 ```
 
-`&self` から `&mut self` へ変えるのは、プラグイン予測器がパイプと往復状態を持つ
-ため。`MarkovPredictor` は状態を持たないままでよい。
+`&self` changes to `&mut self` because a plugin predictor holds a pipe and
+round-trip state. `MarkovPredictor` can stay stateless.
 
-エンジン側:
+Engine side:
 
 ```rust
 let exe_scores = self.services.predictor.score_exes(&self.stores, &model_delta);
@@ -110,136 +116,144 @@ let prediction = Prediction {
 };
 ```
 
-### 段階 B — プロトコル
+### Stage B: protocol
 
-輸送は #3 と同じ。役割が違うので `hello` の `role` で区別する。
-
-```
-daemon → plugin:  {"type":"hello","protocol":1,"role":"predictor"}
-plugin → daemon:  {"type":"ready","name":"recency","protocol":1}
-```
-
-以降、tick ごとに 1 往復。
+The transport is the same as #3. The role differs, so it is distinguished by `role` in `hello`.
 
 ```
-daemon → plugin:  {"type":"tick","scan_id":42,"model_time":840,"cycle_secs":20,
+daemon -> plugin: {"type":"hello","protocol":1,"role":"predictor"}
+plugin -> daemon: {"type":"ready","name":"recency","protocol":1}
+```
+
+After that, one round trip per tick.
+
+```
+daemon -> plugin: {"type":"tick","scan_id":42,"model_time":840,"cycle_secs":20,
                    "running":["/usr/bin/firefox"],
                    "started":["/usr/bin/firefox"],
                    "stopped":["/usr/bin/git"],
                    "new_exes":["/usr/bin/node"]}
 
-plugin → daemon:  {"type":"scores","scan_id":42,
+plugin -> daemon: {"type":"scores","scan_id":42,
                    "exes":[["/usr/bin/firefox",0.94],["/usr/bin/git",0.11]]}
 ```
 
-決めごと:
+Rules:
 
-- **`scan_id` を往復で照合する。** 一致しない応答は捨てる。タイムアウトした tick の
-  応答が次の tick に届いたとき、古いスコアで prefetch するのを防ぐ。
-- **パス基準。** 内部 ID は境界を越えない。応答に含まれる未知のパスは無視し、
-  数える（プラグインが存在しない exe を返し続けている状況を数字で見せる）。
-- **スコアは 0.0..=1.0。** 範囲外はクランプせず**その要素だけ捨てる**。クランプは
-  壊れた予測器を正常に見せてしまう。
-- **プラグインは初期同期を受け取らない。** 冷えた状態から `tick` の積み重ねで学ぶ。
-  初期スナップショットを送る設計にすると、`Stores` 全体（実測 13693 map）を
-  線に載せることになり、しかも自前で永続化するプラグインには 2 回目以降不要。
-- 全 exe ではなく `running` / `started` / `stopped` / `new_exes` を送るのは、
-  差分が事実 3 のとおり既にパス基準で揃っており、全量を毎 tick 送る必要が
-  ないため。プラグインは自分の側に累積を持つ。
+- **`scan_id` is matched across the round trip.** Responses that do not match are
+  discarded. This prevents prefetching with stale scores when the response to a
+  timed-out tick arrives during the next tick.
+- **Path-based.** Internal IDs do not cross the boundary. Unknown paths in a response
+  are ignored and counted (to show in numbers a plugin that keeps returning exes that
+  do not exist).
+- **Scores are 0.0..=1.0.** Out-of-range values are not clamped; **only that element
+  is discarded**. Clamping would make a broken predictor look healthy.
+- **The plugin does not receive an initial sync.** It learns from a cold state through
+  accumulated `tick`s. Sending an initial snapshot would put the whole of `Stores`
+  (13693 maps measured) on the wire, and a plugin that persists its own state does not
+  need it from the second start on.
+- We send `running` / `started` / `stopped` / `new_exes` rather than all exes because,
+  as fact 3 shows, the delta is already expressed by path, and there is no need to send
+  everything every tick. The plugin keeps its own accumulated state.
 
-### 段階 C — 退避と可視化
+### Stage C: fallback and visibility
 
 ```rust
 pub struct PluginPredictor {
-    plugin: PluginProcess,          // #3 の輸送を再利用
-    fallback: Box<dyn Predictor>,   // 既定は MarkovPredictor
+    plugin: PluginProcess,          // reuses the #3 transport
+    fallback: Box<dyn Predictor>,   // MarkovPredictor by default
     timeout: Duration,
     stats: PredictorStats,
 }
 ```
 
-- 応答が `timeout` 内に来なければ、その tick は `fallback` を使う。
-- プラグインが落ちたら #3 と同じバックオフで再起動し、その間 `fallback` を使う。
-- **既定のタイムアウトは cycle の 1/4。** cycle 20 秒なら 5 秒。tick 全体の予算を
-  予測器が食い潰さないための上限であって、プラグインの応答時間の目安ではない。
+- If no response arrives within `timeout`, that tick uses `fallback`.
+- If the plugin crashes, it is restarted with the same backoff as #3, and `fallback`
+  is used in the meantime.
+- **The default timeout is 1/4 of the cycle.** For a 20-second cycle, 5 seconds. It is
+  an upper bound that keeps the predictor from eating the whole tick budget, not a
+  target for the plugin's response time.
 
-**退避したことは必ず見えるようにする。** これが無いと、プラグインが死んで内蔵の
-Markov が動いているのに、利用者は自分の予測器を評価しているつもりでベンチの
-数字を読むことになる。`StatusSnapshot` に足す:
+**A fallback must always be visible.** Without this, the plugin could be dead with the
+built-in Markov running while the user reads the bench numbers believing they are
+evaluating their own predictor. Add to `StatusSnapshot`:
 
 ```rust
 pub struct PredictorStatus {
-    /// 設定で指定された予測器の名前。
+    /// Name of the predictor specified in the configuration.
     pub configured: String,
-    /// 直近の tick で実際にスコアを出した実装の名前。
+    /// Name of the implementation that actually produced the scores in the last tick.
     pub active: String,
-    /// 退避した回数の累計。
+    /// Total number of fallbacks.
     pub fallbacks: u64,
-    /// タイムアウトした回数の累計。
+    /// Total number of timeouts.
     pub timeouts: u64,
-    /// プラグインが返した未知のパスの累計。
+    /// Total number of unknown paths returned by the plugin.
     pub unknown_paths: u64,
 }
 ```
 
-TUI のヘッダに `predictor markov` / `predictor lstm→markov (12 fallbacks)` の形で
-出す。`configured != active` のときは目立たせる。
+Show it in the TUI header in the form `predictor markov` /
+`predictor lstm->markov (12 fallbacks)`. Highlight it when `configured != active`.
 
-`xtask bench accuracy` の結果にもこれを載せ、退避が起きた実行の数値を
-「プラグインの精度」として読まないようにする。
+Include it in the `xtask bench accuracy` results too, so that numbers from a run in
+which fallbacks occurred are not read as "the plugin's accuracy".
 
-### 設定
+### Configuration
 
 ```toml
 [system.predictor]
 command = "/usr/libexec/preload-ng/recency.py"
 args = []
 user = "nobody"
-timeout_ms = 5000        # 省略時は cycle/4
+timeout_ms = 5000        # cycle/4 when omitted
 ```
 
-`[[system.plugin]]`（配列）と違い単数。予測器は 1 つしか選べない。
+Unlike `[[system.plugin]]` (an array), it is singular. Only one predictor can be chosen.
 
-### 参照実装
+### Reference implementation
 
-`examples/plugins/recency.py` — 「最近使ったものほど次も使う」という LRU 的な
-予測器。Markov より単純で、**比較対象として意味のある下限**になる。Markov が
-これに勝てないなら、Markov 連鎖を維持する根拠が無いことになる。
+`examples/plugins/recency.py`: an LRU-like predictor based on "what was used most
+recently will be used next". It is simpler than Markov and is a **lower bound that is
+meaningful as a baseline**. If Markov cannot beat it, there is no justification for
+keeping the Markov chain.
 
-## 段階と検証
+## Stages and verification
 
-| 段階 | 完了条件 |
+| Stage | Done when |
 |---|---|
-| A | `score_exes` / `derive_map_scores` へ分割。既存 293 テストが通り、`derive_map_scores` の単体テストが入る |
-| B | プロトコルの単体テスト（照合・範囲外・未知パス・版不一致） |
-| C | 退避の単体テスト（タイムアウト・プラグイン死亡・応答遅延）と status 反映 |
-| D | 実機で `recency.py` を動かし、`bench accuracy` で Markov と比較 |
+| A | Split into `score_exes` / `derive_map_scores`. The existing 293 tests pass, and unit tests for `derive_map_scores` are added |
+| B | Unit tests for the protocol (matching, out of range, unknown paths, version mismatch) |
+| C | Unit tests for fallback (timeout, plugin death, delayed response) and reflection in status |
+| D | Run `recency.py` on a real machine and compare it with Markov using `bench accuracy` |
 
-### テスト
+### Tests
 
-新規に必要なもの:
+New tests needed:
 
-- `derive_map_scores` が分割前の `predict` と同じ map スコアを出すこと（段階 A の
-  回帰）。既存の proptest（`predictor_scores_are_bounded`）も引き続き通ること。
-- `scan_id` が一致しない応答を捨てること。**タイムアウトした tick の応答が次の
-  tick に混ざらないこと。**
-- 範囲外のスコアがその要素だけ捨てられ、他は通ること。
-- タイムアウト時に fallback のスコアが使われ、`fallbacks` が増えること。
-- プラグインが死んでいる間も tick が回り続けること。
-- `configured != active` が status に現れること。
+- `derive_map_scores` produces the same map scores as `predict` before the split
+  (regression for stage A). The existing proptest (`predictor_scores_are_bounded`)
+  still passes.
+- Responses with a non-matching `scan_id` are discarded. **The response to a timed-out
+  tick does not leak into the next tick.**
+- An out-of-range score discards only that element, and the others go through.
+- On timeout, the fallback's scores are used and `fallbacks` increases.
+- Ticks keep running while the plugin is dead.
+- `configured != active` appears in status.
 
-## 未解決の懸念
+## Open concerns
 
-- **同期的な往復が tick を止める。** `predict` は同期なので、プラグインの応答待ちは
-  そのまま tick の所要時間になる。cycle 20 秒に対しタイムアウト 5 秒なら許容範囲
-  だが、`TickTimings.predict` を見て実測で確かめる必要がある。非同期化
-  （前 tick の応答を次 tick で使う）は 1 サイクル分の遅れを持ち込むので、
-  実測で問題が出るまでは採らない。
-- **プラグインが嘘のスコアを返すことは防げない。** 全 exe に 1.0 を返せば予算を
-  食い潰せる。プランナの予算上限が最終的な歯止めになるが、精度メトリクスは
-  無意味になる。これは信用の問題で、技術的に防ぐものではない（プラグインを
-  入れる判断は運用者がする）。`unknown_paths` と `fallbacks` は誤動作の検出に
-  役立つが、悪意には効かない。
-- **`recency.py` が Markov に勝った場合。** 参照実装が本命に勝つ可能性はある。
-  その場合は Markov 連鎖の維持理由を問い直す材料になる — それも #4 の成果として
-  受け入れる。
+- **The synchronous round trip blocks the tick.** `predict` is synchronous, so waiting
+  for the plugin's response adds directly to the tick's duration. A 5-second timeout
+  against a 20-second cycle is acceptable, but it must be confirmed by measurement via
+  `TickTimings.predict`. Going asynchronous (using the previous tick's response in the
+  next tick) introduces one cycle of lag, so we do not adopt it until measurements show
+  a problem.
+- **A plugin returning false scores cannot be prevented.** Returning 1.0 for every exe
+  can exhaust the budget. The planner's budget cap is the final safeguard, but the
+  accuracy metrics become meaningless. This is a matter of trust, not something to
+  prevent technically (the operator decides to install the plugin). `unknown_paths` and
+  `fallbacks` help detect malfunctions but do nothing against malice.
+- **If `recency.py` beats Markov.** The reference implementation may beat the main
+  one. In that case it becomes material for questioning why the Markov chain is kept,
+  and we accept that as an outcome of #4 too.

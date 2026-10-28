@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! 複数の情報源を束ねて 1 本の観測イベント列にする。
+//! Combines several sources into a single stream of observation events.
 //!
-//! 枠（`ObsBegin` / `ObsEnd`）とシステムのメモリ状態は、個々の情報源ではなく
-//! ここが付ける。
+//! The frame (`ObsBegin` / `ObsEnd`) and the system memory state are added here, not by the
+//! individual sources.
 
 use crate::domain::MemStat;
 use crate::error::Error;
@@ -16,15 +16,16 @@ use tracing::{debug, info, trace, warn};
 
 pub struct CompositeScanner {
     sources: Vec<Box<dyn ObservationSource>>,
-    /// 情報源ごとの連続失敗回数。同じ警告でログを埋めないために持つ。
+    /// Consecutive failure count per source. Kept so that the same warning does not flood the
+    /// log.
     failures: FxHashMap<String, u32>,
 }
 
 impl CompositeScanner {
     pub fn new(sources: Vec<Box<dyn ObservationSource>>) -> Self {
         if sources.is_empty() {
-            // 観測なしでも tick は回るが、モデルは永遠に空のままで prefetch も
-            // 起きない。黙って動き続けるより気づけたほうがよい。
+            // The tick runs even without observation, but the model stays empty forever and
+            // no prefetch happens. Better to notice than to silently keep running.
             warn!(
                 "no observation sources configured; the model will stay empty and \
                  nothing will be prefetched"
@@ -36,18 +37,19 @@ impl CompositeScanner {
         }
     }
 
-    /// `/proc` の走査だけを行う構成。テストと、fanotify が使えない環境の既定。
+    /// A setup that only scans `/proc`. For tests, and the default where fanotify is not
+    /// available.
     pub fn procfs_only() -> Self {
         Self::new(vec![Box::new(super::ProcfsSource::new())])
     }
 
-    /// システム全体のメモリ状態を読む。
+    /// Read the system-wide memory state.
     ///
-    /// これを情報源にしないのは、「プロセスが何をしたか」ではなく「今どれだけ
-    /// メモリがあるか」という別種の問いであり、かつ `GreedyPrefetchPlanner` が
-    /// 予算を出すための前提条件だから。情報源にすると、fanotify 単独構成にした
-    /// 瞬間に予算が算出できず計画が空になる。前提条件は差し替え可能な部品では
-    /// ない。
+    /// This is not a source because it answers a different kind of question, "how much
+    /// memory is there now" rather than "what did a process do", and because it is a
+    /// precondition for `GreedyPrefetchPlanner` to produce a budget. As a source, the moment
+    /// a fanotify-only setup was chosen the budget could not be computed and the plan would
+    /// be empty. A precondition is not a replaceable component.
     fn read_memstat() -> Result<MemStat, Error> {
         let mem = Meminfo::current()?;
         let vm = vmstat()?;
@@ -72,10 +74,10 @@ impl CompositeScanner {
         })
     }
 
-    /// 情報源の失敗を記録し、ログの段階を決める。
+    /// Record a source failure and decide the log level.
     ///
-    /// 恒常的な失敗で毎 tick warn が出ないよう、1 回目だけ `warn!`、以降は
-    /// `debug!` に落とす。
+    /// So that a persistent failure does not log a warning every tick, only the first time
+    /// is `warn!`; after that it drops to `debug!`.
     fn record_failure(&mut self, name: &str, err: &Error) {
         let count = self.failures.entry(name.to_string()).or_insert(0);
         *count += 1;
@@ -109,7 +111,8 @@ impl Scanner for CompositeScanner {
         let mut events = vec![ObservationEvent::ObsBegin { time, scan_id }];
         let mut warnings = Vec::new();
 
-        // 登録順に回す。順序が揺れるとモデル更新の結果が再現しなくなる。
+        // Go in registration order. If the order wobbled, model updates would not be
+        // reproducible.
         for index in 0..self.sources.len() {
             let name = self.sources[index].name().to_string();
             match self.sources[index].collect(time, scan_id) {
@@ -124,9 +127,8 @@ impl Scanner for CompositeScanner {
                     warnings.extend(output.warnings);
                 }
                 Err(err) => {
-                    // 1 つが落ちても観測が縮むだけで、prefetch を止める理由には
-                    // ならない。ここで `?` を返すと `tick()` を経てデーモンが
-                    // 終了する。
+                    // One failing only shrinks observation and is no reason to stop
+                    // prefetch. Returning `?` here would end the daemon via `tick()`.
                     self.record_failure(&name, &err);
                     warnings.push(ScanWarning::SourceFailed {
                         source: name,
@@ -139,8 +141,9 @@ impl Scanner for CompositeScanner {
         match Self::read_memstat() {
             Ok(mem) => events.push(ObservationEvent::MemStat { mem }),
             Err(err) => {
-                // memstat が無いと予算が出ず計画が空になる。観測は続くので
-                // tick は失敗させないが、静かに済ませてよいことでもない。
+                // Without memstat there is no budget and the plan is empty. Observation goes
+                // on, so the tick does not fail, but this is not something to pass quietly
+                // either.
                 warn!(
                     ?err,
                     "failed to read memory statistics; no prefetch budget this cycle"
@@ -282,7 +285,7 @@ mod tests {
         assert_eq!(
             map_paths(&obs),
             vec!["/a", "/b", "/c"],
-            "登録順で決定的に並ぶこと。揺れるとモデル更新が再現しない"
+            "ordered deterministically by registration; if it wobbled, model updates would not reproduce"
         );
     }
 
@@ -298,20 +301,20 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, ObservationEvent::MemStat { .. }))
             .count();
-        assert_eq!(count, 1, "情報源の数によらず 1 回");
+        assert_eq!(count, 1, "once, regardless of the number of sources");
     }
 
     #[test]
     fn a_failing_source_does_not_stop_the_others() {
-        // 現状は procfs の一過性の失敗がデーモンを終了させる。1 つ落ちても
-        // 観測が縮むだけで、prefetch を止める理由にはならない。
+        // Currently a transient procfs failure ends the daemon. One failing should only
+        // shrink observation and is no reason to stop prefetch.
         let mut scanner = CompositeScanner::new(vec![
             Box::new(FakeSource::failing("broken")),
             Box::new(FakeSource::emitting("healthy", &["/a"])),
         ]);
 
-        let obs = scanner.scan(0, 1).expect("tick は成功する");
-        assert_eq!(map_paths(&obs), vec!["/a"], "生きている情報源は残る");
+        let obs = scanner.scan(0, 1).expect("the tick succeeds");
+        assert_eq!(map_paths(&obs), vec!["/a"], "the living sources remain");
 
         let warnings = warnings_of(&obs);
         assert!(
@@ -319,13 +322,13 @@ mod tests {
                 w,
                 ScanWarning::SourceFailed { source, .. } if source == "broken"
             )),
-            "失敗が記録される: {warnings:?}"
+            "the failure is recorded: {warnings:?}"
         );
     }
 
     #[test]
     fn repeated_failures_are_logged_once_then_demoted() {
-        // ログを埋めないこと。挙動としては失敗回数の記録で確認する。
+        // Do not flood the log. The behaviour is checked through the recorded failure count.
         let mut scanner = CompositeScanner::new(vec![Box::new(FakeSource::failing("broken"))]);
         for _ in 0..5 {
             let _ = scanner.scan(0, 1);
@@ -361,14 +364,15 @@ mod tests {
         assert_eq!(
             scanner.failures.get("flaky"),
             None,
-            "復帰したら記録を捨てる"
+            "the record is dropped once it recovers"
         );
     }
 
     #[test]
     fn no_sources_still_produces_a_well_formed_observation() {
-        // 情報源ゼロでも枠と memstat は出る。プランナが memstat を必要とするので、
-        // ここが崩れると「観測を全部切ったら予算も消える」ことになる。
+        // Even with zero sources the frame and memstat are produced. The planner needs
+        // memstat, so if this broke, "turning off all observation would also remove the
+        // budget".
         let mut scanner = CompositeScanner::new(Vec::new());
         let obs = scanner.scan(0, 1).expect("scan");
 
@@ -380,7 +384,7 @@ mod tests {
         assert!(
             obs.iter()
                 .any(|e| matches!(e, ObservationEvent::MemStat { .. })),
-            "memstat は情報源とは独立に出る"
+            "memstat is produced independently of the sources"
         );
     }
 
@@ -412,7 +416,7 @@ mod tests {
             warnings_of(&obs)
                 .iter()
                 .any(|w| matches!(w, ScanWarning::MapScanFailed { pid: 42, .. })),
-            "情報源が出した警告も枠に載る"
+            "warnings produced by sources also go into the frame"
         );
     }
 }

@@ -1,27 +1,27 @@
-//! TUI へ状態を供給する経路の抽象。
+//! Abstraction over the paths that feed state to the TUI.
 //!
-//! 描画コードは 1 本しか書きたくない。プロセス内でエンジンを抱えている場合と、
-//! 稼働中のデーモンをソケット越しに覗いている場合とで、違うのは「どこから
-//! [`StatusSnapshot`] が来るか」と「操作を送り返せるか」の 2 点だけなので、
-//! そこだけを trait にする。
+//! The drawing code should be written only once. Holding the engine in process and peeking
+//! at a running daemon over a socket differ in just 2 points, "where the [`StatusSnapshot`]
+//! comes from" and "whether commands can be sent back", so only those
+//! go into a trait.
 
 use orchestrator::StatusSnapshot;
 use tokio::sync::mpsc;
 
-/// TUI からエンジンへ送る操作。
+/// A command sent from the TUI to the engine.
 ///
-/// `ControlEvent` をそのまま使わないのは、`ControlEvent::Reload` が
-/// `ReloadBundle`（= 設定の読み込みとサービス構築）を要求し、それは CLI 側の
-/// 責務だから。TUI が config クレートに依存せずに済むよう、意図だけを送る。
+/// `ControlEvent` is not used directly because `ControlEvent::Reload` requires a
+/// `ReloadBundle` (= loading the config and building services), which is the CLI's
+/// job. Only the intent is sent, so the TUI does not have to depend on the config crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiCommand {
-    /// 状態を即座に保存する（SIGUSR2 相当）。
+    /// Saves the state immediately (equivalent to SIGUSR2).
     Save,
-    /// 設定を再読み込みする（SIGHUP 相当）。
+    /// Reloads the config (equivalent to SIGHUP).
     Reload,
 }
 
-/// エンジンへ操作を送る口。
+/// The handle for sending commands to the engine.
 #[derive(Debug, Clone)]
 pub struct ControlHandle {
     tx: mpsc::UnboundedSender<TuiCommand>,
@@ -32,27 +32,30 @@ impl ControlHandle {
         Self { tx }
     }
 
-    /// 送信に失敗したら（受け手が落ちている）false。
+    /// false if sending failed (the receiver is down).
     pub fn send(&self, command: TuiCommand) -> bool {
         self.tx.send(command).is_ok()
     }
 }
 
-/// スナップショットの供給元。
+/// The source of snapshots.
 pub trait StatusSource: Send {
-    /// 次の更新を待つ。`None` は供給が終わったこと（デーモン終了・接続断）。
+    /// Waits for the next update. `None` means the supply has ended (daemon exited, connection
+    /// lost).
     fn next(&mut self) -> impl std::future::Future<Output = Option<StatusSnapshot>> + Send;
 
-    /// 操作を送り返せる場合はその口。ソケット経由の読み取り専用接続では `None`。
+    /// The handle for sending commands back, if possible. `None` for a read-only connection over
+    /// the socket.
     fn control(&self) -> Option<&ControlHandle> {
         None
     }
 
-    /// 供給元の説明。接続先が分からないまま数字だけ見せられても困るので出す。
+    /// A description of the source. Shown because numbers without knowing what they come from are
+    /// of little use.
     fn describe(&self) -> String;
 }
 
-/// 同一プロセスのエンジンから直接受け取る。
+/// Receives directly from an engine in the same process.
 pub struct EmbeddedSource {
     rx: tokio::sync::watch::Receiver<StatusSnapshot>,
     control: Option<ControlHandle>,
@@ -69,8 +72,8 @@ impl EmbeddedSource {
 
 impl StatusSource for EmbeddedSource {
     async fn next(&mut self) -> Option<StatusSnapshot> {
-        // `changed()` は前回 borrow 以降の更新を待つ。エンジンが終了して
-        // Sender が落ちると Err になり、供給終了として扱う。
+        // `changed()` waits for an update since the last borrow. When the engine exits and
+        // the Sender is dropped it returns Err, which is treated as the end of the supply.
         self.rx.changed().await.ok()?;
         Some(self.rx.borrow_and_update().clone())
     }

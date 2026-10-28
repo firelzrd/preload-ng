@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! エンジンが tick ごとに [`StatusSnapshot`] を publish することの検証。
+//! Verifies that the engine publishes a [`StatusSnapshot`] every tick.
 //!
-//! TUI・status ソケット・ベンチハーネスはすべてこの publish に乗るので、ここが
-//! 止まると三者が同時に沈黙する。単体テスト（`status::tests`）はスナップショットの
-//! 中身を検証するが、エンジンが実際に送っているかはここでしか確かめられない。
+//! The TUI, the status socket and the bench harness all ride on this publish, so if it
+//! stops, all three go silent at once. The unit tests (`status::tests`) check the snapshot's
+//! contents, but whether the engine actually sends it can only be checked here.
 
 use config::{Config, MemoryPolicy};
 use orchestrator::clock::SystemClock;
@@ -51,8 +51,8 @@ impl Prefetcher for CountingPrefetcher {
         plan: &PrefetchPlan,
         stores: &orchestrator::stores::Stores,
     ) -> PrefetchReport {
-        // 「全部実際に読んだ」ふりをする spy。パス別の実読みちも同じ扱いにする
-        // （同じファイルの複数セグメントは合算される）。
+        // A spy that pretends "everything was actually read". Per-path actual reads are treated
+        // the same way (multiple segments of the same file are summed).
         let mut fetched_per_path: rustc_hash::FxHashMap<Arc<Path>, u64> =
             rustc_hash::FxHashMap::default();
         for map_id in &plan.maps {
@@ -150,7 +150,7 @@ async fn tick_publishes_a_status_snapshot() {
     assert_eq!(
         rx.borrow().scan_id,
         0,
-        "tick 前は既定値。scan_id 0 は「まだ一度も回っていない」を意味する"
+        "defaults before the tick. scan_id 0 means \"has not run even once\""
     );
 
     engine.tick().await.expect("tick");
@@ -158,28 +158,35 @@ async fn tick_publishes_a_status_snapshot() {
     let snap = rx.borrow_and_update().clone();
     assert_eq!(snap.schema_version, STATUS_SCHEMA_VERSION);
     assert_eq!(snap.scan_id, 1);
-    assert_eq!(snap.backend, "counting", "実際に動いている実装の名前が載る");
+    assert_eq!(
+        snap.backend, "counting",
+        "the name of the implementation actually running is shown"
+    );
     assert_eq!(snap.counts.exes, 1);
     assert_eq!(snap.counts.maps, 1);
     assert_eq!(snap.counts.new_exes, 1);
     assert_eq!(snap.cycle, config.model.cycle);
 
     let mem = snap.memory.expect("memstat was observed");
-    assert_eq!(mem.total_bytes, 1024 * 1024, "MemStat は KB、出力はバイト");
+    assert_eq!(
+        mem.total_bytes,
+        1024 * 1024,
+        "MemStat is in KB, the output in bytes"
+    );
     assert_eq!(mem.available_bytes, 512 * 1024);
 
     assert!(
         snap.timings.total >= snap.timings.scan,
-        "total は各段の合計以上でなければならない: {:?}",
+        "total must be at least the sum of the stages: {:?}",
         snap.timings
     );
 }
 
 #[tokio::test]
 async fn accuracy_stays_unavailable_without_file_open_events() {
-    // procfs 由来の MapSeen しか来ない = fanotify が動いていない。
-    // このとき精度を 0% と表示すると「測れない」と「当たっていない」の区別が
-    // つかなくなるので、available が false のままであることを保証する。
+    // Only MapSeen from procfs arrives = fanotify is not running.
+    // Showing accuracy as 0% here would make "cannot measure" indistinguishable from
+    // "not hitting", so this guarantees that available stays false.
     let config = test_config();
     let observations = (1..=3)
         .map(|id| observation(id, ObservationOrigin::ProcMaps))
@@ -196,7 +203,7 @@ async fn accuracy_stays_unavailable_without_file_open_events() {
     let snap = rx.borrow().clone();
     assert!(
         !snap.accuracy.available,
-        "procfs の MapSeen は open ではないので計測は成立しない"
+        "procfs MapSeen is not an open, so the measurement does not hold"
     );
     assert_eq!(snap.accuracy.eligible_opens, 0);
 }
@@ -219,18 +226,18 @@ async fn accuracy_becomes_available_once_file_opens_are_observed() {
     let snap = rx.borrow().clone();
     assert!(
         snap.accuracy.available,
-        "fanotify 由来の open を観測したら計測可能になる"
+        "observing an open from fanotify makes it measurable"
     );
     assert!(
         snap.accuracy.eligible_opens > 0,
-        "mapprefix が許すパスなので recall の分母に入る"
+        "the path is allowed by mapprefix, so it counts in the recall denominator"
     );
 }
 
 #[tokio::test]
 async fn snapshot_survives_ndjson_roundtrip() {
-    // status ソケットは NDJSON を流す。エンジンが実際に作るスナップショット
-    // （既定値ではない）が往復できることを確かめる。
+    // The status socket streams NDJSON. Check that a snapshot the engine actually builds
+    // (not the defaults) round-trips.
     let config = test_config();
     let observations = vec![observation(1, ObservationOrigin::FileOpen)];
     let mut engine = PreloadEngine::new(config.clone(), services(observations, &config))

@@ -1,8 +1,8 @@
-//! ベンチ結果の保存形式と比較。
+//! Storage format and comparison of benchmark results.
 //!
-//! 結果にホスト情報を必ず添えるのは、別マシンの数値を誤って比較しないため。
-//! NVMe の結果と回転体の結果を並べて「10 倍遅くなった」と判断するのは、
-//! 記録形式の側で防ぐべき事故。
+//! Results always carry host information so that numbers from different machines are not
+//! compared by mistake. Putting an NVMe result next to a spinning-disk result and concluding
+//! "it got 10x slower" is an accident the record format should prevent.
 
 use crate::stats::Summary;
 use anyhow::{Context, Result};
@@ -10,16 +10,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// 1 回のベンチ実行の記録。
+/// Record of one benchmark run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub kind: String,
-    /// ISO8601。`Date::now` を使わない方針のため呼び出し側が渡す。
+    /// ISO8601. The caller passes it, since the policy is not to use `Date::now`.
     pub timestamp: String,
     pub git_describe: String,
     pub host: HostInfo,
     pub metrics: BTreeMap<String, Summary>,
-    /// 数値にならない付随情報（選ばれたバックエンド、除外した対象など）。
+    /// Accompanying information that is not numeric (the chosen backend, excluded targets,
+    /// etc.).
     pub notes: Vec<String>,
 }
 
@@ -30,7 +31,8 @@ pub struct HostInfo {
     pub cpu_count: usize,
     pub mem_total_kb: u64,
     pub root_fs: String,
-    /// ルートを支えるデバイスが回転体か。SSD と HDD では桁が変わる。
+    /// Whether the device backing the root is a spinning disk. SSDs and HDDs differ by orders
+    /// of magnitude.
     pub root_rotational: Option<bool>,
 }
 
@@ -48,9 +50,10 @@ impl HostInfo {
         }
     }
 
-    /// 比較しても意味がある相手かどうか。
+    /// Whether comparing with the other is meaningful.
     ///
-    /// ここが違うと数値の桁が変わるので、比較そのものを止める。
+    /// A difference here changes the numbers by orders of magnitude, so the comparison itself
+    /// is stopped.
     pub fn comparable_to(&self, other: &HostInfo) -> bool {
         self.kernel == other.kernel
             && self.cpu_model == other.cpu_model
@@ -83,11 +86,12 @@ impl Report {
     }
 }
 
-/// 2 つの記録の差分。
+/// Difference between two records.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Comparison {
     pub rows: Vec<ComparisonRow>,
-    /// 比較を妨げる事情（ホストが違う、片方にしかない指標がある等）。
+    /// Circumstances that get in the way of comparison (different hosts, a metric present in
+    /// only one of them, etc.).
     pub warnings: Vec<String>,
 }
 
@@ -96,16 +100,16 @@ pub struct ComparisonRow {
     pub metric: String,
     pub before: f64,
     pub after: f64,
-    /// 相対変化。`after / before - 1`。負なら減少。
+    /// Relative change, `after / before - 1`. Negative means a decrease.
     pub delta_ratio: Option<f64>,
-    /// ノイズ幅を超えているか。超えないものを改善として報告しない。
+    /// Whether it exceeds the noise. Changes that do not are not reported as improvements.
     pub significant: bool,
 }
 
-/// 2 つの記録を比較する。
+/// Compares two records.
 ///
-/// 片方にしかない指標は落とさず警告に出す。黙って落とすと、指標を消した変更が
-/// 「差分なし」に見える。
+/// A metric present in only one of them is not dropped but reported as a warning. Dropping
+/// it silently would make a change that removed a metric look like "no difference".
 pub fn compare(before: &Report, after: &Report) -> Comparison {
     let mut warnings = Vec::new();
 
@@ -158,7 +162,7 @@ pub fn compare(before: &Report, after: &Report) -> Comparison {
     Comparison { rows, warnings }
 }
 
-/// 比較結果を人が読む表にする。
+/// Renders a comparison as a human-readable table.
 pub fn render_comparison(comparison: &Comparison) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -173,7 +177,8 @@ pub fn render_comparison(comparison: &Comparison) -> String {
             Some(ratio) => format!("{:+.1}%", ratio * 100.0),
             None => "n/a".to_string(),
         };
-        // 有意でない差を「改善」と書かない。誤検知が続くと誰も見なくなる。
+        // Do not call an insignificant difference an "improvement". When false positives
+        // keep coming, nobody looks anymore.
         let verdict = if !row.significant {
             "within noise"
         } else if row.after < row.before {
@@ -227,7 +232,7 @@ fn root_mount_source() -> Option<(String, String)> {
         if *mount_point != "/" {
             continue;
         }
-        // マウントオプションの後ろに " - " があり、その次が fs_type、その次が source。
+        // After the mount options comes " - ", then fs_type, then source.
         let sep = fields.iter().position(|f| *f == "-")?;
         let fs_type = fields.get(sep + 1)?.to_string();
         let source = fields.get(sep + 2)?.to_string();
@@ -240,10 +245,10 @@ fn root_fs_type() -> Option<String> {
     root_mount_source().map(|(fs_type, _)| fs_type)
 }
 
-/// ルートを支えるブロックデバイスが回転体か。
+/// Whether the block device backing the root is a spinning disk.
 ///
-/// `/dev/nvme0n1p2` のようなパーティションから親デバイス名を作り、
-/// `/sys/block/<dev>/queue/rotational` を読む。判定できなければ `None`。
+/// Derives the parent device name from a partition such as `/dev/nvme0n1p2` and reads
+/// `/sys/block/<dev>/queue/rotational`. `None` if it cannot tell.
 fn root_rotational() -> Option<bool> {
     let (_, source) = root_mount_source()?;
     let name = source.strip_prefix("/dev/")?;
@@ -256,42 +261,43 @@ fn root_rotational() -> Option<bool> {
     }
 }
 
-/// パーティション名から親ブロックデバイス名を求める。
+/// Finds the parent block device name for a partition name.
 ///
-/// sysfs に問い合わせる。カーネルはパーティションにだけ
-/// `/sys/class/block/<name>/partition` を作り、その実体は親デバイスのディレクトリ
-/// 直下に置く。つまり親子関係はカーネルが持っており、名前から推測する必要はない。
+/// Asks sysfs. The kernel creates `/sys/class/block/<name>/partition` only for partitions,
+/// and places their real directory directly under the parent device's directory. In other
+/// words the kernel holds the parent-child relation, and there is no need to guess it from
+/// names.
 ///
-/// 推測に頼ると規則が 1 系統では済まないことが実際に問題になる。`sda2` は末尾の
-/// 数字がパーティション番号だが、`nvme0n1`・`mmcblk0`・`loop0`・`zram0` はいずれも
-/// 本体名が数字で終わる。同じ規則を当てると `nvme0n` や `zram` という実在しない
-/// 名前になり、`rotational` の読み取りが黙って失敗して、ホストの比較可否判定が
-/// 甘くなる。
+/// Relying on guesses is a real problem because one set of rules is not enough. In `sda2`
+/// the trailing digits are the partition number, but `nvme0n1`, `mmcblk0`, `loop0` and
+/// `zram0` all have base names that end in a digit. Applying the same rule produces
+/// nonexistent names such as `nvme0n` and `zram`, the read of `rotational` fails silently,
+/// and the check of whether hosts are comparable becomes lax.
 ///
-/// sysfs が読めないときだけ [`parent_block_device_by_name`] に落ちる。
+/// Falls back to [`parent_block_device_by_name`] only when sysfs cannot be read.
 pub fn parent_block_device(name: &str) -> String {
     parent_block_device_via_sysfs(name).unwrap_or_else(|| parent_block_device_by_name(name))
 }
 
 fn parent_block_device_via_sysfs(name: &str) -> Option<String> {
     let real = std::fs::canonicalize(format!("/sys/class/block/{name}")).ok()?;
-    // `partition` があるのはパーティションだけ。無ければこれ自体がデバイス本体。
+    // Only partitions have `partition`. Without it, this is the device itself.
     if !real.join("partition").exists() {
         return Some(name.to_string());
     }
     real.parent()?.file_name()?.to_str().map(String::from)
 }
 
-/// sysfs が使えないときの名前ベースの推測。
+/// Name-based guess for when sysfs is unavailable.
 ///
-/// 末尾の数字をパーティション番号として落とすのは `sd` / `vd` / `hd` / `xvd` の
-/// 系統だけ。この 4 つは閉じた既知の集合で、他は本体名が数字で終わりうるため、
-/// 「数字で終わる本体名」を列挙するより安全側に倒れる。それ以外は `p<N>` 接尾辞
-/// だけをパーティションとみなす。
+/// Trailing digits are stripped as a partition number only for the `sd` / `vd` / `hd` /
+/// `xvd` families. These four are a closed, known set, while other base names can end in a
+/// digit, so this errs on the safe side compared with listing "base names that end in a
+/// digit". Otherwise only a `p<N>` suffix is treated as a partition.
 pub fn parent_block_device_by_name(name: &str) -> String {
-    // `p<N>` 接尾辞。`loop0` の `p` を誤って拾わないよう、`p` の直前が数字で
-    // あることまで確かめる（`loop0p1` の `loop0` は数字で終わるが、`loop0` の
-    // `loo` は終わらない）。
+    // A `p<N>` suffix. To avoid mistaking the `p` in `loop0`, it also checks that the
+    // character before `p` is a digit (`loop0` in `loop0p1` ends in a digit, but `loo` in
+    // `loop0` does not).
     if let Some(idx) = name.rfind('p') {
         let (head, rest) = name.split_at(idx);
         let tail = &rest[1..];
@@ -363,7 +369,7 @@ mod tests {
         assert_eq!(
             parent_block_device_by_name("nvme0n1"),
             "nvme0n1",
-            "本体名が数字で終わる。末尾を削ると実在しない名前になる"
+            "the base name ends in a digit; stripping it gives a nonexistent name"
         );
     }
 
@@ -383,8 +389,8 @@ mod tests {
 
     #[test]
     fn name_heuristic_leaves_digit_suffixed_whole_devices_alone() {
-        // `loop0` の `p` を接尾辞と誤認すると `loo` になる。zram も同様に
-        // 本体名が数字で終わる。
+        // Mistaking the `p` in `loop0` for a suffix gives `loo`. zram likewise has a base
+        // name that ends in a digit.
         assert_eq!(parent_block_device_by_name("loop0"), "loop0");
         assert_eq!(parent_block_device_by_name("loop10"), "loop10");
         assert_eq!(parent_block_device_by_name("loop0p1"), "loop0");
@@ -395,11 +401,12 @@ mod tests {
 
     #[test]
     fn every_block_device_resolves_to_an_existing_parent() {
-        // 規則の正しさの最終確認: このホストに実在する全ブロックデバイスについて、
-        // 変換先が実在すること。存在しない名前を引くと rotational の判定が黙って
-        // None になり、ホストの比較可否判定が甘くなる。
+        // Final check that the rules are right: for every block device that exists on this
+        // host, the result must exist. Looking up a nonexistent name silently turns the
+        // rotational check into None, and the check of whether hosts are comparable becomes
+        // lax.
         let Ok(entries) = std::fs::read_dir("/sys/class/block") else {
-            return; // /sys が無い環境ではこの検査は成立しない
+            return; // this check does not apply in an environment without /sys
         };
         let mut checked = 0;
         for entry in entries.flatten() {
@@ -407,21 +414,21 @@ mod tests {
             let parent = parent_block_device(&name);
             assert!(
                 std::path::Path::new(&format!("/sys/class/block/{parent}")).exists(),
-                "{name} -> {parent} は /sys/class/block に存在しない"
+                "{name} -> {parent} does not exist in /sys/class/block"
             );
             checked += 1;
         }
-        assert!(checked > 0, "ブロックデバイスが 1 つも見つからない");
+        assert!(checked > 0, "no block devices found at all");
     }
 
     #[test]
     fn host_info_collects_something_real() {
-        // Linux 上で走る前提。フィールドが "?" のままなら読み取りが壊れている。
+        // Assumes it runs on Linux. A field left as "?" means reading it is broken.
         let info = HostInfo::collect();
-        assert_ne!(info.kernel, "?", "カーネル版が読めていない");
+        assert_ne!(info.kernel, "?", "kernel version was not read");
         assert!(info.cpu_count > 0);
-        assert!(info.mem_total_kb > 0, "MemTotal が読めていない");
-        assert_ne!(info.root_fs, "?", "ルートの fs 種別が読めていない");
+        assert!(info.mem_total_kb > 0, "MemTotal was not read");
+        assert_ne!(info.root_fs, "?", "root fs type was not read");
     }
 
     #[test]
@@ -449,7 +456,7 @@ mod tests {
 
     #[test]
     fn different_hosts_produce_a_warning() {
-        // NVMe の結果と回転体の結果を並べて判断させない。
+        // Do not invite judgments that put an NVMe result next to a spinning-disk result.
         let before = report("startup", &[("wall_secs", 1.0, 0.1)]);
         let mut after = report("startup", &[("wall_secs", 1.0, 0.1)]);
         after.host.root_rotational = Some(true);
@@ -464,7 +471,8 @@ mod tests {
 
     #[test]
     fn a_removed_metric_is_not_silently_dropped() {
-        // 黙って落とすと、指標を消した変更が「差分なし」に見える。
+        // Dropping it silently would make a change that removed a metric look like "no
+        // difference".
         let before = report(
             "startup",
             &[("wall_secs", 1.0, 0.1), ("majflt", 100.0, 5.0)],
@@ -525,7 +533,7 @@ mod tests {
 
     #[test]
     fn saved_filename_has_no_colons() {
-        // ISO8601 の `:` はファイル名として扱いにくい環境がある。
+        // Some environments handle the `:` of ISO8601 poorly in file names.
         let dir = tempfile::tempdir().unwrap();
         let path = report("startup", &[]).save(dir.path()).unwrap();
         let name = path.file_name().unwrap().to_str().unwrap();
