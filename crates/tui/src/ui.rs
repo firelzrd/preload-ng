@@ -182,7 +182,7 @@ fn render_memory(frame: &mut Frame, area: Rect, app: &App) {
             // Show alongside how much of the plan was actually read from disk. The bigger the gap,
             // the more of the budget is spent on things already resident.
             .label(format!(
-                "plan {} / budget {}   fetched {}   already cached {}{}",
+                "plan {} / budget {}  fetched {}  already cached {}{}{}",
                 format::bytes(mem.planned_bytes),
                 format::bytes(mem.budget_bytes),
                 format::bytes(p.fetched_bytes),
@@ -191,7 +191,17 @@ fn render_memory(frame: &mut Frame, area: Rect, app: &App) {
                 // That is exactly what happened when `O_NOATIME` rejected every file for non-root,
                 // and the only trace was in `debug!`.
                 if p.failures > 0 {
-                    format!("   FAILED {}/{}", p.failures, p.planned_maps)
+                    format!("  FAILED {}/{}", p.failures, p.planned_maps)
+                } else {
+                    String::new()
+                },
+                // Memory ran short while reading: say how much of the plan was left, and how
+                // often the budget was checked on the way. Short, to fit 100 columns.
+                if p.not_reached > 0 {
+                    format!(
+                        "  unread {}/{} ({} chk)",
+                        p.not_reached, p.planned_maps, p.memory_checks
+                    )
                 } else {
                     String::new()
                 },

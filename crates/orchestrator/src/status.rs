@@ -196,6 +196,11 @@ pub struct PrefetchView {
     /// page cache rather than the plan (the amount not warmed but loaded).
     pub skipped_resident_bytes: u64,
     pub failures: usize,
+    /// Maps of the plan left unread because memory ran short while reading.
+    pub not_reached: usize,
+    /// How many times the budget was checked again while reading (about
+    /// `16 ln(budget / read size)` when the budget is drained, none when it never runs low).
+    pub memory_checks: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -319,6 +324,8 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> StatusSnapshot {
             skipped_resident_maps: plan.skipped_resident.len(),
             skipped_resident_bytes: skipped_resident_bytes(plan, stores),
             failures: report.failures.len(),
+            not_reached: report.not_reached.len(),
+            memory_checks: report.memory_checks,
         },
         accuracy,
         top_exes: top_scored_exes(stores, prediction, top_n),

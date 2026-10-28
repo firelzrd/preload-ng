@@ -92,6 +92,8 @@ fn populated_snapshot() -> StatusSnapshot {
             skipped_resident_maps: 1_031,
             skipped_resident_bytes: 3 * 1024 * 1024 * 1024,
             failures: 0,
+            not_reached: 0,
+            memory_checks: 0,
         },
         accuracy: AccuracyView {
             available: true,
@@ -518,6 +520,25 @@ fn a_plan_that_entirely_fails_is_shown() {
     assert!(
         text.contains("FAILED 33/33"),
         "the fully failed plan is not shown on screen:\n{text}"
+    );
+}
+
+/// A plan cut short because memory ran out while reading is shown, with how much was left.
+#[test]
+fn a_plan_stopped_for_memory_is_shown() {
+    let mut snapshot = populated_snapshot();
+    snapshot.prefetch.not_reached = 120;
+    snapshot.prefetch.memory_checks = 41;
+
+    let text = draw(&app_with(snapshot));
+    assert!(
+        text.contains("unread 120/214 (41 chk)"),
+        "the stop is not shown on screen:\n{text}"
+    );
+    let text = draw(&app_with(populated_snapshot()));
+    assert!(
+        !text.contains("stopped"),
+        "shown although nothing stopped:\n{text}"
     );
 }
 
