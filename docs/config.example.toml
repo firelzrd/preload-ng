@@ -76,11 +76,16 @@ fanotify = true
 prefetch_backend = "auto"
 # Note: preload-ng automatically sets nice(19) and ionice IDLE class at
 # startup to minimize impact on foreground applications.
-# Order in which the maps of one segment (1/16 of the remaining memory budget)
-# are read: none | path | block | inode. Segments themselves follow the score.
+# Order in which the maps of one segment (1/16 of the remaining memory budget,
+# at most prefetch_segment_mib) are read: none | path | block | inode. Segments themselves follow the score.
 # block: physical disk order on a rotating disk (FIEMAP; inode order where the
 #        filesystem cannot say), score order on SSD/NVMe where order gains nothing.
 sortstrategy = "block"
+# The most one segment may hold, in MiB. Memory is looked at again only
+# between segments, so this bounds how long a slow disk reads without checking
+# it (256 MiB: about 5 s at 50 MiB/s). Larger sorts over more files on a
+# rotating disk. 0 removes the cap.
+prefetch_segment_mib = 256
 # Prefetch worker concurrency. Default: 1 — and an omitted key keeps that
 # default too, it does not mean "use all CPU cores". 0 disables prefetch.
 # Higher values prefetch more files in parallel but use more I/O bandwidth.

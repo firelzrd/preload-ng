@@ -239,7 +239,7 @@ follows memory taken by other programs meanwhile.
 - `sortstrategy`: `none | path | block | inode` (default `block`). The order in
   which the maps of one **segment** are read. The plan is read in score order,
   one segment at a time, each segment being 1/16 of the memory budget as it
-  stands when the segment starts; within a segment every map is read before
+  stands when the segment starts, and never more than `prefetch_segment_mib`; within a segment every map is read before
   memory is looked at again, so reordering it never lets a lower score displace
   a higher one. `block` reads in physical disk order (`FIEMAP`) on a rotating
   disk, falling back to inode order where a filesystem cannot report extents,
@@ -247,6 +247,13 @@ follows memory taken by other programs meanwhile.
   order gains nothing. `inode` and `path` approximate disk order without the
   lookup. Measured on a 2 TB HDD (btrfs), 3,000 files / 578 MiB read cold:
   none 21–23 MiB/s, path 41 MiB/s, inode 46 MiB/s, block 49–50 MiB/s.
+- `prefetch_segment_mib`: The most one segment may hold, in MiB (default
+  `256`; `0` removes the cap). Memory is looked at again only between
+  segments, so with a large budget (right after boot) an uncapped segment
+  would be gigabytes: half a minute of reading on a hard disk without checking
+  memory once. 256 MiB is about 5 seconds on a disk reading 50 MiB/s and
+  0.2 seconds on NVMe. A larger value sorts over more files on a rotating disk
+  (see `sortstrategy`) at the price of checking memory less often.
 - `prefetch_concurrency`: Number of parallel prefetch workers. The default is
   **1**, and omitting the field keeps that default — it does not mean "use all
   CPU cores". Write a number to go wider. `0` disables prefetch entirely.
